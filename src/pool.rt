@@ -4,7 +4,7 @@
 //! or a close arrive, the shared readiness set reports it to one worker.
 
 use crate::readiness::{self, Readiness, BELL};
-use crate::server::{poll_one, ServerConfig};
+use crate::server::ServerConfig;
 use crate::{close_budget, discard_unread, exchange_message, Input, Next, Service, CLOSE_DRAIN_BYTES};
 use std::collections::VecDeque;
 use std::io;
@@ -23,9 +23,8 @@ const TURN_MICROS: u64 = 100;
 /// worker, although a busy one could often take it a moment later. With one
 /// watcher, every report on a quiet server would also need a handover.
 const WATCHERS: usize = 2;
-/// How long a worker waits for the first bytes of a new connection before the
-/// connection waits without a worker.
-const FIRST_WAIT_MILLIS: u32 = 20;
+/// Experiment only: extra CPU time for every request.
+const EXTRA_MICROS: u64 = 10;
 
 struct Connection {
     stream: TcpStream,
@@ -35,8 +34,6 @@ struct Connection {
     /// Completed responses.
     served: usize,
     registered: bool,
-    /// A worker has not waited for the first bytes yet.
-    fresh: bool,
 }
 
 /// Keeps a connection while it waits and no thread owns it.
@@ -212,7 +209,7 @@ impl<'a> Pool<'a> {
         self.park(Lease {
             index,
             turn,
-            connection: Connection { stream, since: now, served: 0, registered: false, fresh: true },
+            connection: Connection { stream, since: now, served: 0, registered: false },
         });
     }
 
@@ -242,7 +239,7 @@ impl<'a> Pool<'a> {
         // Holding the slot keeps the descriptor open until its report is armed,
         // and keeps a worker that gets the report from finding an empty slot.
         if !self.closed.load(Ordering::Acquire) {
-            let armed = if connection.registered { self.readiness.arm(fd, token) } else { self.readiness.announce(fd, token) };
+            let armed = if connection.registered { self.readiness.arm(fd, token) } else { self.readiness.add(fd, token) };
             if armed.is_ok() {
                 connection.registered = true;
                 slot.parked = Some(connection);
@@ -254,11 +251,6 @@ impl<'a> Pool<'a> {
     }
 
     fn serve(&self, mut lease: Lease, input: &mut Input) {
-        if lease.connection.fresh {
-            lease.connection.fresh = false;
-            // The answer is a hint. The receive below decides.
-            let _ = poll_one(lease.connection.stream.as_raw_fd(), 1, FIRST_WAIT_MILLIS);
-        }
         if !self.may_start() { return self.finish(lease); }
         input.next = 0;
         input.end = match readiness::receive(&lease.connection.stream, &mut input.bytes) {
@@ -278,6 +270,11 @@ impl<'a> Pool<'a> {
     /// the first one, and the end of the drain also ends a follow-up that is incomplete.
     fn exchange(&self, mut lease: Lease, input: &mut Input) {
         let mut followup = false;
+        if let Ok(begin) = Instant::try_now() {
+            while let Ok(now) = Instant::try_now() {
+                if now.duration_since(begin) >= Duration::from_micros(EXTRA_MICROS) { break; }
+            }
+        }
         loop {
             let served = lease.connection.served;
             let start = lease.connection.since;
