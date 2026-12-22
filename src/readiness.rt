@@ -10,6 +10,7 @@ const NONBLOCKING: u32 = 0x800;
 const CONTROL_ADD: u32 = 1;
 const CONTROL_MODIFY: u32 = 3;
 const READABLE: u32 = 1;
+const WRITABLE: u32 = 4;
 const ONE_SHOT: u32 = 0x4000_0000;
 const NO_TIMEOUT: u32 = 0xffff_ffff;
 const DONT_WAIT: u32 = 0x40;
@@ -43,6 +44,12 @@ impl Readiness {
     /// Register a descriptor for one report.
     pub(super) fn add(&self, fd: RawFd, token: u64) -> io::Result<()> {
         self.register(fd, READABLE | ONE_SHOT, token)
+    }
+
+    /// Register a new connection. It can be written to, so it reports at once, and
+    /// connections report in the order of these calls.
+    pub(super) fn announce(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.register(fd, READABLE | WRITABLE | ONE_SHOT, token)
     }
 
     fn register(&self, fd: RawFd, interest: u32, token: u64) -> io::Result<()> {
