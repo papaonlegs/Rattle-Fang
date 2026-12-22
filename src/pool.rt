@@ -24,7 +24,7 @@ const TURN_MICROS: u64 = 100;
 /// watcher, every report on a quiet server would also need a handover.
 const WATCHERS: usize = 2;
 /// Experiment only: extra CPU time for every request.
-const EXTRA_MICROS: u64 = 20;
+const EXTRA_MICROS: u64 = 40;
 
 struct Connection {
     stream: TcpStream,
