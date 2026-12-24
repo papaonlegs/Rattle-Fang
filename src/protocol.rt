@@ -2141,6 +2141,7 @@ fn host_label_edges_and_decimal_ports_keep_their_own_grammar() {
     let suffixes: &[(&[u8], bool)] = &[
         (b"\t", true), (b"65535 \t", true), (b"65536", false), (b"655350", false),
         (b"0:1", false), (b"0 0", false), (b"-1", false), (b"1099511627776", false),
+        (b"18446744073709551616", false), (b"18446744073709551616x", false),
     ];
     for &(suffix, valid) in suffixes {
         let mut host = padded.clone();
