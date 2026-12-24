@@ -117,15 +117,15 @@ pub(super) fn note_deferred_publication() {
     let _ = DEFERRED_PUBLICATIONS.fetch_update(Ordering::Release, Ordering::Relaxed, |count| count.checked_add(1));
 }
 
-pub fn initialize_core_trace() { initialize_trace(TRACE_RATE); }
+pub fn initialize_core_trace() { initialize_trace(TRACE_RATE, TRACE_CAPACITY); }
 
 /// Generated fixture-only entry point: retain every eligible span subject to the
 /// same fixed capacity and non-waiting writer gate.
-pub fn initialize_core_trace_all() { initialize_trace(1); }
+pub fn initialize_core_trace_all() { initialize_trace(1, TRACE_CAPACITY); }
 
-fn initialize_trace(rate: usize) {
+fn initialize_trace(rate: usize, capacity: usize) {
     if rate == 0 || rate > MAX_SAMPLE_RATE { return; }
-    if let Some(timeline) = Timeline::new(TRACE_CAPACITY) {
+    if let Some(timeline) = Timeline::new(capacity) {
         ACTIVE_TRACE_RATE.store(rate, Ordering::Relaxed);
         *TRACE.lock().unwrap() = Some(TraceState { origin: Instant::try_now().ok(), timeline });
         ENABLED.store(true, Ordering::Release);
@@ -216,6 +216,45 @@ fn print_trace() {
                 id.generation, id.ordinal, event.start_ns, event.duration_ns, event.logical_bytes, completion, domain),
             None => println!("TRACE_EVENT {} 0 0 0 {} {} {} {} {}", event.stage, event.start_ns, event.duration_ns, event.logical_bytes, completion, domain),
         }
+    }
+}
+
+#[test]
+fn invalid_text_counts_only_the_prefix_appended_in_the_failing_feed() {
+    // The masked payload is ASCII. Only unmasking exposes the invalid byte.
+    let wire = [0x81, 0x84, 1, 2, 0xc0, 4, b'a' ^ 1, b'b' ^ 2, 0xff ^ 0xc0, b'c' ^ 4];
+    let session = Correlation { slot: 2, generation: 99, ordinal: 0 };
+    let _context = enter_ws(session.slot, Some(session.generation));
+    // Offer the whole masked frame or buffer one or both valid bytes first.
+    for (cut, growth) in [(0usize, 2usize), (7, 1), (8, 0)] {
+        let mut decoder = crate::websocket::Decoder::new();
+        if cut != 0 {
+            let (used, event) = decoder.feed(&wire[..cut]).unwrap();
+            assert_eq!(used, cut);
+            assert!(event.is_none());
+        }
+        initialize_trace(1, 2);
+        assert!(matches!(decoder.feed(&wire[cut..]), Err(crate::websocket::FrameError::InvalidUtf8)));
+        ENABLED.store(false, Ordering::Release);
+
+        let mut state = TRACE.lock().unwrap();
+        let timeline = state.take().unwrap().timeline;
+        let events = timeline.events();
+        assert_eq!(timeline.overflow(), 0);
+        assert_eq!(timeline.missing_clock(), 0);
+        assert_eq!(BUSY_DROPS.load(Ordering::Relaxed), 0);
+        assert_eq!(events.len(), 2);
+        // The inner payload span finishes before the enclosing feed.
+        let payload = events[0];
+        let feed = events[1];
+        assert_eq!(payload.stage, ID_WS_PAYLOAD_COPY);
+        assert_eq!(payload.logical_bytes, growth);
+        assert_eq!(feed.stage, ID_WS_DECODER_FEED);
+        assert_eq!(feed.logical_bytes, wire.len() - cut);
+        assert!(payload.domain == Domain::WebSocket && feed.domain == Domain::WebSocket);
+        assert!(payload.correlation == Some(session) && feed.correlation == Some(session));
+        assert!(feed.start_ns <= payload.start_ns);
+        assert!(payload.start_ns + payload.duration_ns <= feed.start_ns + feed.duration_ns);
     }
 }
 
