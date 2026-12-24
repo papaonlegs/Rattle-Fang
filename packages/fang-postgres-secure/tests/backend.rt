@@ -1,14 +1,91 @@
 #![dialect(Rust)]
 
 use fang_postgres::{Error, Field, Parameter, TransactionStatus};
-use fang_postgres_secure::{Config, connect, pool};
+use fang_postgres_secure::{Config, connect, pool, pool_extended};
 use std::fs;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::{thread, time::{Duration, Instant}};
 
 fn config(port: u16, identity: &str, ca: &str, password: &[u8]) -> Result<Config, Error> {
     let address: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
     Config::new(address, identity, ca, "fang", "fang", password)
+}
+
+fn wait_for_sessions(observer: &mut fang_postgres_secure::Connection, expected: i64) -> Result<(), Error> {
+    let start = Instant::now();
+    loop {
+        let count = observer.query("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename=current_user AND backend_type='client backend'", &[])?.rows;
+        if count == vec![vec![Field::I64(expected)]] { return Ok(()); }
+        if start.elapsed() >= Duration::from_secs(10) { return Err(Error::Timeout); }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// Hold all leases concurrently, even though checkout and short query probes
+// are deliberately sequential. This is a capacity witness, not a load test.
+fn extended_capacity(ca: &str, password: &[u8], capacity: usize) -> Result<(), Error> {
+    let timeout = Duration::from_secs(5);
+    let mut observer = connect(&config(15434, "localhost", ca, password)?, timeout, timeout)?;
+    assert_eq!(observer.query("SELECT current_setting('max_connections')::int4", &[])?.rows,
+        vec![vec![Field::I32(140)]]);
+    assert_eq!(observer.query("SELECT current_setting('superuser_reserved_connections')::int4", &[])?.rows,
+        vec![vec![Field::I32(3)]]);
+    wait_for_sessions(&mut observer, 1)?;
+    let pool = pool_extended(config(15434, "localhost", ca, password)?, capacity, timeout)?;
+    // Empty construction must not create sessions on the backend.
+    wait_for_sessions(&mut observer, 1)?;
+    let mut leases = Vec::new();
+    let mut pids = Vec::new();
+    for _ in 0..capacity {
+        let mut lease = pool.checkout(timeout)?;
+        let result = lease.query("SELECT pg_backend_pid(), ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()", &[])?;
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].len(), 2);
+        let Field::I32(pid) = &result.rows[0][0] else { panic!("expected backend pid"); };
+        assert_eq!(result.rows[0][1], Field::Bool(true));
+        assert!(!pids.contains(pid));
+        pids.push(*pid);
+        leases.push(lease);
+    }
+    wait_for_sessions(&mut observer, (capacity + 1) as i64)?;
+    assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+
+    let mut reset = leases.pop().unwrap();
+    let reset_pid = pids.pop().unwrap();
+    reset.query("CREATE TEMP TABLE extended_pool_reset(n int4)", &[])?;
+    reset.release()?;
+    let mut reused = pool.checkout(timeout)?;
+    assert_eq!(reused.query("SELECT pg_backend_pid(), to_regclass('pg_temp.extended_pool_reset') IS NULL", &[])?.rows,
+        vec![vec![Field::I32(reset_pid), Field::Bool(true)]]);
+    reused.begin()?;
+    drop(reused);
+    wait_for_sessions(&mut observer, capacity as i64)?;
+    let mut fresh = pool.checkout(timeout)?;
+    let result = fresh.query("SELECT pg_backend_pid()", &[])?;
+    let Field::I32(pid) = &result.rows[0][0] else { panic!("expected replacement pid"); };
+    assert_ne!(*pid, reset_pid);
+    assert!(!pids.contains(pid));
+    assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+    fresh.begin()?;
+    assert_eq!(fresh.release(), Err(Error::TransactionState));
+    wait_for_sessions(&mut observer, capacity as i64)?;
+    let mut timed = pool.checkout(timeout)?;
+    assert_eq!(timed.query_with_timeout("SELECT pg_sleep(2)", &[], Duration::from_millis(100)),
+        Err(Error::Timeout));
+    assert_eq!(timed.transaction_status(), None);
+    // Closed sessions retain their charge until the actual lease is dropped.
+    assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+    drop(timed);
+    wait_for_sessions(&mut observer, capacity as i64)?;
+    let replacement = pool.checkout(timeout)?;
+    assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+    drop(replacement);
+    drop(leases);
+    wait_for_sessions(&mut observer, 1)?;
+    drop(pool);
+    observer.close()?;
+    println!("Verified PostgreSQL TLS/SCRAM pool: {} distinct simultaneously held leases, exact saturation, reset, retirement and cleanup", capacity);
+    Ok(())
 }
 
 fn main() -> Result<(), Error> {
@@ -56,6 +133,13 @@ fn main() -> Result<(), Error> {
     let mut lease = pool.checkout(timeout)?;
     assert_eq!(lease.query("SELECT pg_backend_pid()", &[])?.rows, pid);
     lease.release()?;
+    drop(pool);
+    assert!(pool_extended(config(15434, "localhost", &ca, &password)?, 0, timeout).is_err());
+    assert!(pool_extended(config(15434, "localhost", &ca, &password)?, 129, timeout).is_err());
+    // Existing pool() is intentionally still compatible with the 1–32 profile.
+    assert!(fang_postgres_secure::pool(config(15434, "localhost", &ca, &password)?, 33, timeout).is_err());
+    extended_capacity(&ca, &password, 100)?;
+    extended_capacity(&ca, &password, 128)?;
     println!("Verified PostgreSQL TLS/SCRAM connection and pool passed");
     Ok(())
 }

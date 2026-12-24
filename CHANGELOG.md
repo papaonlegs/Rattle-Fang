@@ -13,6 +13,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
+- `fang_postgres` and `fang_postgres_secure` 0.1.0 add the opt-in `SessionPool::with_extended_connector`, `Pool::loopback_trust_extended` and authenticated `pool_extended` capacity profile (1–128, including 100). Existing constructors retain 1–32; the same lazy reservation/lease/reset/deadline path is used. No automatic server reconfiguration, global resource bound or new dependency. See the [capacity profile](packages/fang-postgres/README.md#explicit-larger-pool-profile) and [#463](https://github.com/hvckfy/Rattle-Fang/issues/463).
+
 - `fang_postgres` 0.1.0 adds the opt-in `Session::query_command_with_timeout` and `CommandResult`, requiring genuine NoData, an exact bounded command tag and the expected synchronized successful transaction state. A malformed or mismatched response closes the session; synchronized SQLSTATE recovery is not a command result. Existing query and pool APIs are unchanged. See [the command acknowledgement reference](packages/fang-postgres/README.md#strict-command-acknowledgements) and [#490](https://github.com/hvckfy/Rattle-Fang/issues/490).
 
 - `fang_api_auth` 0.1.0 adds optional fixed-profile opaque token generation and spelling admission, plus full domain-bound keyed digest for a distinct new API-token profile. Newly issued Atuin CLI token spelling is separate from historical lookup and recoverable storage. No authorization, session store, expiry/rotation/revocation or signed webhook is included. See [the package reference](packages/fang-api-auth/README.md) and [#377](https://github.com/hvckfy/Rattle-Fang/issues/377).

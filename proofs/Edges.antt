@@ -1,9 +1,14 @@
-from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, same_or_not
 from Rattle.core.specs.Sequences.Slice use HasAt
-from Rattle.fang.specs.Edges use Cut, Trimmed
-from native.List use drop, take, take-append-drop
-from std.List use List, [], ◌++◌, ◌∷◌
-from std.Path use ap, sym, ◌∙◌, ◌≡◌
+from Rattle.fang.specs.Edges use Cut, Leading, NoDelimiter, Trailing, Trimmed, ows
+from native.Bool use eqb
+from native.List use
+    drop, get_elem?, length, lengths, take, take-append-drop, take-append_of_le, take-nil, take_of_length-le
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], reverse, reverse-cons, reverse-reverse, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub put_back_byte : (bytes : List ℕ) (i byte : ℕ)
     → HasAt bytes i byte
@@ -33,3 +38,83 @@ trim_rejoins bytes kept trimmed =
     ∙ ap (λ rest. take trimmed.1.0 bytes ++ rest)
         (sym trimmed.1.3 ∙ sym (take-append-drop trimmed.2.0 trimmed.0)
          ∙ ap (λ part. part ++ drop trimmed.2.0 trimmed.0) (sym trimmed.2.4))
+
+-- The converse of `cut_rejoins`: two parts with the delimiter between them are cut there, when the first part
+-- has no delimiter of its own.
+
+-- No byte is the delimiter.
+abbrev pub free_of : ℕ → List ℕ → Bool
+free_of delimiter [] = true
+free_of delimiter (b ∷ rest) = cond (eqb b delimiter) false (free_of delimiter rest)
+
+no_delimiter_after_a_byte : (delimiter b : ℕ) (bytes : List ℕ) (i : ℕ) → eqb b delimiter ≡ false
+    → NoDelimiter bytes delimiter i
+    → (j x : ℕ) → j < suc i → HasAt (b ∷ bytes) j x → eqb x delimiter ≡ false
+no_delimiter_after_a_byte delimiter b bytes i other before zero x less found = grind (other, found)
+no_delimiter_after_a_byte delimiter b bytes i other before (suc j) x less found =
+    before j x (grind only less) found
+
+pub cut_of_parts : (delimiter : ℕ) (front back : List ℕ) → free_of delimiter front ≡ true
+    → Cut (front ++ (delimiter ∷ back)) delimiter front back
+cut_of_parts delimiter [] back free =
+    (0, grind, (λ j x less found. absurd (omega only less)), refl, grind, grind)
+cut_of_parts delimiter (b ∷ front) back free =
+    extend (cut_of_parts delimiter front back (grind (free)))
+  where
+    extend : Cut (front ++ (delimiter ∷ back)) delimiter front back
+        → Cut ((b ∷ front) ++ (delimiter ∷ back)) delimiter (b ∷ front) back
+    extend (i, inside, before, here, first, second) =
+        (suc i, grind (inside),
+         no_delimiter_after_a_byte delimiter b (front ++ (delimiter ∷ back)) i (grind (free)) before,
+         here, ap (λ part. b ∷ part) first, grind (second))
+
+-- What `trim_ows` keeps is one value, given by the bytes alone: they lose the spaces and tabs at their start, and
+-- then those at their end. So nothing else is removed, and no space or tab is left at either end.
+abbrev pub without_leading : List ℕ → List ℕ
+without_leading [] = []
+without_leading (byte ∷ rest) = cond (ows byte) (without_leading rest) (byte ∷ rest)
+
+pub leading_is_dropped : (bytes rest : List ℕ) → Leading bytes rest → rest ≡ without_leading bytes
+leading_is_dropped [] _ (zero, _, _, is) = is
+leading_is_dropped [] _ (suc _, _, _, is) = is
+leading_is_dropped (byte ∷ _) _ (zero, _, stops, is) = rw (stops byte refl) is
+leading_is_dropped (byte ∷ bytes) rest (suc start, blank, stops, is) =
+    let later = leading_is_dropped bytes rest (start, λ i x below. blank (suc i) x (omega only below), stops, is) in
+    rw (blank 0 byte omega refl) later
+
+-- The bytes are given from their end.
+dropped_from_the_end : (back rest : List ℕ) → Trailing (reverse back) rest → rest ≡ reverse (without_leading back)
+dropped_from_the_end [] _ (end, _, _, _, is) = is ∙ take-nil end
+dropped_from_the_end (byte ∷ back) rest drops =
+    let front = reverse back in
+    let later = dropped_from_the_end back rest in
+    let (end, inside, blank, stops, is) = subst (λ text. Trailing text rest) (reverse-cons byte back) drops in
+    let size : length (front ++ [ byte ]) ≡ suc (length front) = grind only lengths in
+    elim (same_or_not end (suc (length front))) [
+      | inl all ↦
+          let last : length front ≡ end - 1 = omega only all in
+          let found = ap (get_elem? (front ++ [ byte ])) (sym last) ∙ at_end front byte in
+          rw (stops byte (omega only all) found) (
+            is
+            ∙ take_of_length-le (front ++ [ byte ]) {i = end} (omega only (all, size))
+            ∙ sym (reverse-cons byte back))
+      | inr fewer ↦
+          let within : end ≤ length front = omega only (fewer, inside, size) in
+          rw (blank (length front) byte within (at_end front byte)) (
+            later (end, within,
+              λ i x from found. blank i x from (at_front front [ byte ] i (at_bound front i found) ∙ found),
+              λ x some found. stops x some (at_front front [ byte ] _ (at_bound front _ found) ∙ found),
+              is ∙ take-append_of_le end front [ byte ] within))
+    ]
+
+pub trailing_is_dropped : (bytes rest : List ℕ) → Trailing bytes rest
+    → rest ≡ reverse (without_leading (reverse bytes))
+trailing_is_dropped bytes rest drops =
+    dropped_from_the_end (reverse bytes) rest
+        (subst (λ text. Trailing text rest) (sym (reverse-reverse bytes)) drops)
+
+pub exact_trim : (bytes kept : List ℕ) → Trimmed bytes kept
+    → kept ≡ reverse (without_leading (reverse (without_leading bytes)))
+exact_trim bytes kept (middle, leading, trailing) =
+    trailing_is_dropped middle kept trailing
+    ∙ ap (λ text. reverse (without_leading (reverse text))) (leading_is_dropped bytes middle leading)

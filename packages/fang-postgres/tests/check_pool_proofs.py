@@ -9,10 +9,15 @@ from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1]
 
-# Only the first edit preserves the contract. Each edit starts from pristine source.
+# The two None cases preserve the contracts. Each edit starts from pristine source.
 CASES = [
     (None, "!idle || !timely { return None;", "!timely || !idle { return None;"),
     ("new", "capacity > MAX_CONNECTIONS", "capacity >= MAX_CONNECTIONS"),
+    ("new", "capacity > MAX_CONNECTIONS", "capacity > MAX_EXTENDED_CONNECTIONS"),
+    (None, "capacity == 0 || capacity > MAX_EXTENDED_CONNECTIONS", "capacity > MAX_EXTENDED_CONNECTIONS || capacity == 0"),
+    ("new_extended", "capacity > MAX_EXTENDED_CONNECTIONS", "capacity >= MAX_EXTENDED_CONNECTIONS"),
+    ("new_extended", "capacity > MAX_EXTENDED_CONNECTIONS", "capacity > MAX_CONNECTIONS"),
+    ("new_extended", "capacity == 0 || capacity > MAX_EXTENDED_CONNECTIONS", "capacity > MAX_EXTENDED_CONNECTIONS"),
     ("live", "self.idle.len() + self.leased + self.reserved", "self.idle.len() + self.leased"),
     ("acquire", "self.reserved += 1;", "self.leased += 1;"),
     ("publish", "!idle || !timely { return None;", "!idle { return None;"),
@@ -42,7 +47,15 @@ def build(work, expected=None):
         # Refuse an unrelated tool failure, syntax error or wrong method.
         hit = re.search("^error: " + re.escape(expected) + r"\n +--> src/slots\.rt:\d+:\d+$",
                         run.stdout, re.MULTILINE)
-        if hit:
+        # For constructor mutations demand the precise owning theorem and
+        # refuse additional unrelated diagnostics. The old transition controls
+        # retain their original acceptance checks.
+        constructor = expected.startswith(("`slots-impl-Slots-T-new`", "`slots-impl-Slots-T-new_extended`"))
+        errors = re.findall(r"^error: .+$", run.stdout, re.MULTILINE)
+        exact = re.findall("^error: " + re.escape(expected) + r"\n +--> src/slots\.rt:\d+:\d+$",
+                           run.stdout, re.MULTILINE)
+        qualified = bool(errors) and all(error == "error: " + expected for error in errors) and len(exact) == len(errors)
+        if hit and (not constructor or qualified):
             print(hit.group())
             return
     print(run.stdout)
@@ -65,6 +78,9 @@ def main():
             source.write_text(original.replace(old, new))
             build(work, f"`slots-impl-Slots-T-{method}` has goals that its tactic doesn't prove" if method else None)
         source.write_text(original)
+        if source.read_text() != original:
+            raise SystemExit("Failed to restore pristine pool source")
+        build(work)
         (work / "proofs/Invariants.antt").rename(work / "omitted.antt")
         build(work, "a type whose invariant depends on a type parameter's values needs `slots-Slots-is_parametric`")
 

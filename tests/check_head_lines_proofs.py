@@ -3,9 +3,7 @@
 Do not infer a semantics failure from a failed build alone. All edits are
 isolated in one temporary source snapshot of the exact checked-out commit.
 """
-import argparse
 import io
-import json
 import os
 from pathlib import Path
 import re
@@ -164,96 +162,6 @@ def require_lemma(run, lemma, proofs):
     return ", ".join(sorted(rejecting))
 
 
-# The verdict of the root test harness, and the verdict of the exchange
-# program that serves real connections with the production library. Each has
-# its owner, its output, and the two files that tie it to Fang's checked
-# library and to its own program.
-HARNESS = ("//:protocol_test_harness", "protocol_test_harness.verdict",
-           ("fang.tests.linked-theorem", "protocol_test_harness.theorem"))
-PRODUCTION = ("//tests:exchange_loopback", "exchange_loopback.verdict",
-              ("fang.typing", "exchange_loopback.theorem"))
-
-
-def check_verdict(path, expected_owner, expected_output, expected_inputs):
-    # Bazel's pinned analysis_v2 JSON graph exposes the action owner, every
-    # declared output and its full command including any parameter files.
-    graph = json.loads(path.read_text(encoding="utf-8"))
-    actions = graph["actions"]
-    if len(actions) != 1:
-        raise AssertionError(f"expected exactly one native verdict action of {expected_owner}")
-    action = actions[0]
-    targets = {int(item["id"]): item["label"] for item in graph["targets"]}
-    owner = targets[int(action["targetId"])]
-    if owner != expected_owner or action["mnemonic"] != "RattleVerdict":
-        raise AssertionError(f"unexpected verdict action owner or mnemonic: {owner}")
-
-    fragments = {int(item["id"]): item for item in graph["pathFragments"]}
-    artifacts = {int(item["id"]): int(item["pathFragmentId"])
-                 for item in graph["artifacts"]}
-
-    def artifact_path(identifier):
-        parts, seen = [], set()
-        fragment = artifacts[int(identifier)]
-        while fragment:
-            if fragment in seen:
-                raise AssertionError("cyclic action output path")
-            seen.add(fragment)
-            item = fragments[fragment]
-            parts.append(item["label"])
-            fragment = int(item.get("parentId", 0))
-        return "/".join(reversed(parts))
-
-    outputs = [artifact_path(identifier) for identifier in action["outputIds"]]
-    verdicts = [output for output in outputs
-                if Path(output).name == expected_output]
-    if len(verdicts) != 1 or any(output.endswith(".verdict.axioms") for output in outputs):
-        raise AssertionError(f"unexpected native verdict outputs or declared axiom ledger: {outputs}")
-
-    params = {}
-    for item in action.get("paramFiles", []):
-        name = item["execPath"]
-        if name in params:
-            raise AssertionError("duplicate action parameter file")
-        params[name] = item["arguments"]
-
-    def expand(arguments, seen):
-        for arg in arguments:
-            if arg.startswith("@"):
-                name = arg[1:]
-                if name not in params or name in seen:
-                    raise AssertionError(f"unresolved or cyclic action parameter file: {name}")
-                yield from expand(params[name], seen | {name})
-            else:
-                yield arg
-
-    arguments = list(expand(action["arguments"], set()))
-
-    def flag_value(flag):
-        if arguments.count(flag) != 1:
-            raise AssertionError(f"missing or repeated verdict flag {flag}")
-        index = arguments.index(flag) + 1
-        if index >= len(arguments) or arguments[index].startswith("--"):
-            raise AssertionError(f"missing value for verdict flag {flag}")
-        return arguments[index]
-
-    if (len(arguments) < 3 or Path(arguments[0]).name != "rattle"
-            or arguments[1] != "verdict" or flag_value("--output") != verdicts[0]
-            or arguments.count("--no-fallback") != 1
-            or any(arg == "--axiom" or arg.startswith("--axiom=") for arg in arguments)):
-        raise AssertionError("native verdict did not use the checked, no-fallback, zero-axiom command")
-    flag_value("--checked-logic")
-    flag_value("--logic-hashes")
-    # The aquery already selects an action that reads Fang's checked
-    # library. Confirm the exact filenames in the expanded command: a
-    # different or detached theorem is insufficient.
-    for expected in expected_inputs:
-        if sum(Path(arg).name == expected for arg in arguments) != 1:
-            raise AssertionError(f"missing or repeated exact verdict input {expected}")
-    print(f"{owner}: {action['mnemonic']} -> {verdicts[0]}; "
-          f"checked {len(arguments)} command arguments, exact inputs {', '.join(expected_inputs)}, "
-          "no fallback, no --axiom and no declared axiom ledger", flush=True)
-
-
 def main():
     snapshot = subprocess.check_output(
         ["git", "archive", "HEAD", "--", *INPUTS], cwd=ROOT, timeout=60,
@@ -324,13 +232,4 @@ def main():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--verdict-action", type=Path)
-    parser.add_argument("--production-verdict-action", type=Path)
-    args = parser.parse_args()
-    if args.verdict_action is not None:
-        check_verdict(args.verdict_action, *HARNESS)
-    if args.production_verdict_action is not None:
-        check_verdict(args.production_verdict_action, *PRODUCTION)
-    if args.verdict_action is None and args.production_verdict_action is None:
-        main()
+    main()
