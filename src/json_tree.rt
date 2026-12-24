@@ -1,5 +1,6 @@
 use crate::json::{parse_integer, Cursor, JsonNode, NO_NODE};
-use crate::{InputError, InputErrorKind, JsonError, JsonIntegerError, JsonText, BODY_LIMIT};
+use crate::{InputError, InputErrorKind, JsonError, JsonIntegerError, JsonLimits, JsonText};
+use crate::json_bounds;
 
 /// One JSON document with an index of its values. Reading a field or an element
 /// uses the index and does not parse the document again.
@@ -12,7 +13,13 @@ impl<'a> JsonTree<'a> {
     /// Accept what `JsonText::parse` accepts, with at most 8,192 values. Every object,
     /// array and scalar counts. More values return `JsonError::TooLarge`.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, JsonError> {
-        if bytes.len() > BODY_LIMIT { return Err(JsonError::TooLarge); }
+        Self::parse_with_limits(bytes, JsonLimits::standard())
+    }
+
+    /// Index a complete document under an explicit byte ceiling; the 8,192-value
+    /// and 32-container-level limits still apply.
+    pub fn parse_with_limits(bytes: &'a [u8], limits: JsonLimits) -> Result<Self, JsonError> {
+        if !json_bounds::admits(bytes.len(), limits.max_bytes()) { return Err(JsonError::TooLarge); }
         std::str::from_utf8(bytes).map_err(|_| JsonError::Invalid)?;
         let mut nodes = Vec::new();
         Cursor { bytes, pos: 0 }.document(Some(&mut nodes))?;
@@ -237,4 +244,31 @@ fn tree_bounds_values_and_depth() {
     assert!(matches!(JsonTree::parse(&deep), Err(JsonError::TooDeep)));
     assert!(matches!(JsonTree::parse(b"[1,]"), Err(JsonError::Invalid)));
     assert!(matches!(JsonTree::parse(b"{\"a\":[}"), Err(JsonError::Invalid)));
+}
+
+#[test]
+fn explicit_tree_budget_retains_index_and_depth_limits() {
+    let limits = JsonLimits::new(131072).unwrap();
+    let mut bytes = b"{\"a\":[\"".to_vec();
+    bytes.resize(65544, b'x');
+    bytes.extend_from_slice(b"\",{\"n\":12}]}");
+    assert!(matches!(JsonTree::parse(&bytes), Err(JsonError::TooLarge)));
+    let tree = JsonTree::parse_with_limits(&bytes, limits).unwrap();
+    let items = tree.root().field("a").unwrap().items().unwrap();
+    assert_eq!(items[0].string().unwrap().len(), 65537);
+    assert_eq!(items[1].field("n").unwrap().integer().unwrap(), 12);
+    assert_eq!(items[1].field("n").unwrap().path().as_slice(), b"a[1].n");
+    assert!(matches!(JsonTree::parse_with_limits(&bytes, JsonLimits::new(bytes.len() - 1).unwrap()),
+        Err(JsonError::TooLarge)));
+    let mut many = b"[0".to_vec();
+    for _ in 1..8191 { many.extend_from_slice(b",0"); }
+    many.push(b']');
+    assert_eq!(JsonTree::parse_with_limits(&many, limits).unwrap().root().items().unwrap().len(), 8191);
+    many.pop();
+    many.extend_from_slice(b",0]");
+    assert!(matches!(JsonTree::parse_with_limits(&many, limits), Err(JsonError::TooLarge)));
+    let mut deep = vec![b'['; 33];
+    deep.resize(66, b']');
+    assert!(matches!(JsonTree::parse_with_limits(&deep, limits), Err(JsonError::TooDeep)));
+    assert!(matches!(JsonTree::parse_with_limits(b"\"\xed\xa0\x80\"", limits), Err(JsonError::Invalid)));
 }

@@ -1,0 +1,48 @@
+#![dialect(Rust)]
+
+// Private synthetic CI protocol. Only fixed public fixture inputs; PHC
+// rows travel over a captured pipe, not logs, arguments or artifacts.
+use fang_password::{Error, PasswordGate, MAX_PASSWORD_BYTES, MEMORY_KIB, PHC_BYTES};
+use std::io::{self, Read, Write};
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let Some(mode) = args.next_bytes() else { return Err(io::ErrorKind::InvalidInput.into()); };
+    if args.next_bytes().is_some() || (mode != b"--cross" && mode != b"--unavailable") {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let gate = PasswordGate::new(1, MEMORY_KIB).unwrap();
+    let long = [b'x'; MAX_PASSWORD_BYTES];
+    let passwords: [&[u8]; 4] = [b"synthetic password", b"fixture-\xc3\xa9\0\xe2\x98\x83", b"", &long];
+    let mut input = io::stdin();
+    let mut output = io::stdout();
+    for password in passwords {
+        let mut row = [0; PHC_BYTES + 1];
+        input.read_exact(&mut row)?;
+        assert!(row[PHC_BYTES] == b'\n');
+        let phc = &row[..PHC_BYTES];
+        if mode == b"--unavailable" {
+            // A strict administrator policy may also deny random generation.
+            // No generated hash or successful verification is permitted.
+            assert!(matches!(gate.hash(password), Err(Error::Unavailable) | Err(Error::Backend)));
+            assert_eq!(gate.verify(password, phc), Err(Error::Unavailable));
+        } else {
+            assert_eq!(gate.verify(password, phc), Ok(true));
+            assert_eq!(gate.verify(b"not this password", phc), Ok(false));
+            let mut altered = [0; PHC_BYTES];
+            altered.copy_from_slice(phc);
+            altered[54] = if altered[54] == b'A' { b'B' } else { b'A' };
+            assert_eq!(gate.verify(password, &altered), Ok(false));
+            let new_hash = gate.hash(password).unwrap();
+            assert!(new_hash.as_bytes() != phc);
+            assert_eq!(gate.verify(password, new_hash.as_bytes()), Ok(true));
+            output.write_all(new_hash.as_bytes())?;
+            output.write_all(b"\n")?;
+        }
+    }
+    let mut extra = [0u8; 1];
+    assert_eq!(input.read(&mut extra)?, 0);
+    assert_eq!(gate.verify(b"fixture", b"bad"), Err(Error::InvalidHash));
+    Ok(())
+}

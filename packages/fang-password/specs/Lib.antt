@@ -1,0 +1,11 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb
+from std.Bool use cond, ◌&&◌
+
+abbrev pub base64_digit : ℕ → Option ℕ
+base64_digit byte =
+    cond (leb 65 byte && leb byte 90) (Some (byte - 65))
+        (cond (leb 97 byte && leb byte 122) (Some (byte - 97 + 26))
+            (cond (leb 48 byte && leb byte 57) (Some (byte - 48 + 52))
+                (cond (eqb byte 43) (Some 62) (cond (eqb byte 47) (Some 63) None))))

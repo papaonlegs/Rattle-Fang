@@ -1,0 +1,149 @@
+name: Fang controlled comparison
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Full commit hash of the base
+        type: string
+        required: true
+      head:
+        description: Full commit hash of the head
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  controlled:
+    name: Controlled comparison
+    # The label is an explicit request, and another label does not start this job. The concurrency group
+    # belongs to the job, so that a run that skips it leaves a running comparison alone.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (contains(github.event.pull_request.labels.*.name, 'benchmark-controlled') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'benchmark-controlled'))
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GOTOOLCHAIN: local
+      GOOS: linux
+      GOARCH: amd64
+      GOAMD64: v1
+      CGO_ENABLED: '0'
+      BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
+      CANDIDATE: ${{ inputs.head || github.event.pull_request.head.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require two different full commit hashes
+        run: |
+          for revision in "$BASE" "$CANDIDATE"; do
+            if ! [[ "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Use full lowercase commit hashes."
+              exit 1
+            fi
+          done
+          if [[ "$BASE" == "$CANDIDATE" ]]; then
+            echo "::error::Base and head must differ."
+            exit 1
+          fi
+      # Only the harness comes from here. On a pull request this is its merge with the base branch, like this
+      # workflow, so the harness is there even if the branch is older. Both servers are built from BASE and CANDIDATE.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the harness checkout and test it
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/controlled-output" "$RUNNER_TEMP/controlled-bin"
+          python3 -I -m unittest discover -s benchmarks -p 'test_[cr]*.py'
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore the standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Let Bazel reuse the restored proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: benchmarks/gin/go.mod
+          cache: false
+      - name: Test and build the Go request generator
+        run: |
+          log="$RUNNER_TEMP/controlled-output/go-build.log"
+          # A failure exits inside the redirected block, so print the log to the step's own output.
+          exec 3>&1
+          trap 'cat "$log" >&3' EXIT
+          {
+            go version
+            test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
+            go test benchmarks/client/main.go benchmarks/client/main_test.go
+            go build -trimpath -o "$RUNNER_TEMP/controlled-bin/client" benchmarks/client/main.go
+          } > "$log" 2>&1
+      - name: Build the proof-enabled O3 server of both commits
+        run: |
+          log="$RUNNER_TEMP/controlled-output/fang-build.log"
+          exec 3>&1
+          trap 'cat "$log" >&3' EXIT
+          {
+            tree="$RUNNER_TEMP/revision"
+            git worktree add --detach "$tree" HEAD
+            for revision in "$BASE" "$CANDIDATE"; do
+              git fetch --no-tags --depth=1 origin "$revision"
+              git -C "$tree" checkout --detach "$revision"
+              test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
+              (
+                cd "$tree/benchmarks"
+                test "$(cat .bazelversion)" = "$(cat ../.bazelversion)"
+                test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+                bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+                  --sandbox_default_allow_network=false //:fang_server
+                install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/controlled-bin/$revision"
+              )
+            done
+            sha256sum "$RUNNER_TEMP/controlled-bin/"*
+          } > "$log" 2>&1
+      - name: Run the balanced samples in an isolated loopback namespace
+        run: |
+          set -o pipefail
+          sudo ip netns add controlled
+          sudo ip -n controlled link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/controlled --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/controlled.py measure \
+              --base "$BASE" --head "$CANDIDATE" \
+              --bin-dir "$RUNNER_TEMP/controlled-bin" --output "$RUNNER_TEMP/controlled-output" \
+              2>&1 | tee "$RUNNER_TEMP/controlled-output/harness.log"
+      - name: Publish the step summary
+        if: ${{ always() }}
+        run: |
+          if [[ -f "$RUNNER_TEMP/controlled-output/summary.md" ]]; then
+            cat "$RUNNER_TEMP/controlled-output/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'No samples were collected. See the failed step and any build logs.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Retain structured results and raw logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fang-controlled-comparison-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/controlled-output/
+          retention-days: 30
+          if-no-files-found: ignore

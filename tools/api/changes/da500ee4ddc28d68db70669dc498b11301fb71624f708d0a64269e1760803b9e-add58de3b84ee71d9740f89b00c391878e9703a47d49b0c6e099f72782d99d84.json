@@ -1,0 +1,8 @@
+{
+  "base_manifest_sha256": "da500ee4ddc28d68db70669dc498b11301fb71624f708d0a64269e1760803b9e",
+  "candidate_manifest_sha256": "add58de3b84ee71d9740f89b00c391878e9703a47d49b0c6e099f72782d99d84",
+  "classification": "additive",
+  "issue": 484,
+  "reason": "Add explicit bounded JSON configuration and opt-in codec and HTTP/1 helpers while preserving existing signatures, 64 KiB defaults, grammar, depth, indexed node limit, media and status behavior. Existing HTTP admission limits still apply.",
+  "schema_version": 1
+}

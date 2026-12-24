@@ -1,0 +1,9 @@
+#![dialect(Rust)]
+
+// One bounded borrowed-call assumption. No retained pointer, callback,
+// provider context, algorithm selector, or raw native handle is exposed.
+// Output is initialized by the caller and wiped on a failure of an
+// admitted call. The foreign verdict does not prove a cryptographic property.
+unsafe extern "C" {
+    pub safe fn fang_password_argon2id_atuin(password: &[u8], salt: &[u8], output: &mut [u8]) -> u32;
+}

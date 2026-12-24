@@ -1,0 +1,9 @@
+module(name = "fang_sql_postgres_consumer")
+bazel_dep(name = "rattle")
+bazel_dep(name = "fang_sql", version = "0.1.0")
+bazel_dep(name = "fang_postgres", version = "0.1.0")
+local_path_override(module_name = "fang_sql", path = "../..")
+local_path_override(module_name = "fang_postgres", path = "../../../fang-postgres")
+
+bazel_dep(name = "fang_sql_postgres", version = "0.1.0")
+local_path_override(module_name = "fang_sql_postgres", path = "../../postgres")

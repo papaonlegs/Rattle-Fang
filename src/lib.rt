@@ -18,6 +18,7 @@ mod hpack;
 mod hpack_integer;
 mod hpack_table;
 mod json;
+mod json_bounds;
 mod json_record;
 mod json_tree;
 mod mime;
@@ -47,7 +48,7 @@ pub use crate::http2_server::{Http2Config, Http2Server};
 pub use crate::http2_session::Http2Context;
 pub use crate::mime::mime_type_for_name;
 pub use crate::input_error::{InputError, InputErrorKind, InputErrors};
-pub use crate::json::{quote_json_string, JsonError, JsonFieldError, JsonIntegerError, JsonText};
+pub use crate::json::{quote_json_string, quote_json_string_with_limits, JsonError, JsonFieldError, JsonIntegerError, JsonLimits, JsonText};
 pub use crate::json_record::{JsonArray, JsonObject, JsonRecordError, JsonWriter};
 pub use crate::json_tree::{JsonTree, JsonValue};
 pub use crate::protocol::{Interruption, MultipartError, MultipartLimits, MultipartPart, QueryIntegerError, Redirect,

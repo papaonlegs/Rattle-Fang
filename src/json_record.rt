@@ -1,8 +1,11 @@
 use crate::json::DEPTH_LIMIT;
+use crate::json_bounds;
 #[cfg(test)]
 use crate::JsonTree;
-use crate::{quote_json_string, ApplicationError, JsonError, JsonFieldError, JsonIntegerError, JsonText, Response,
-    Status, BODY_LIMIT};
+use crate::{quote_json_string_with_limits, ApplicationError, JsonError, JsonFieldError, JsonIntegerError, JsonLimits, JsonText,
+    Response, Status};
+#[cfg(test)]
+use crate::BODY_LIMIT;
 
 /// Why a JSON object is not a valid record. Field names come from the application;
 /// submitted names and values are never included.
@@ -139,7 +142,7 @@ fn decode_boolean(name: &'static str, value: &JsonText) -> Result<bool, JsonReco
     }
 }
 
-/// Writes one JSON object of at most 65,536 bytes, with fields in call order.
+/// Writes one JSON object, with fields in call order. The default ceiling is 65,536 bytes.
 /// A failed call consumes the writer, so a partial document cannot be sent.
 /// Repeated names are not detected.
 pub struct JsonWriter {
@@ -147,11 +150,14 @@ pub struct JsonWriter {
 }
 
 impl JsonWriter {
-    pub fn new() -> Self { Self { members: Container::new(b'{') } }
+    pub fn new() -> Self { Self::with_limits(JsonLimits::standard()) }
+
+    /// Use an explicit complete-document byte ceiling. The existing depth limit still applies.
+    pub fn with_limits(limits: JsonLimits) -> Self { Self { members: Container::new(b'{', limits) } }
 
     /// Quote UTF-8 bytes.
     pub fn string(self, name: &str, value: &[u8]) -> Result<Self, JsonError> {
-        let text = quote_json_string(value)?;
+        let text = quote_json_string_with_limits(value, self.members.limits)?;
         self.member(name, &text)
     }
 
@@ -186,9 +192,8 @@ impl JsonWriter {
     pub fn finish(self) -> Vec<u8> { self.members.close(b'}') }
 
     fn member(mut self, name: &str, value: &[u8]) -> Result<Self, JsonError> {
-        let mut key = quote_json_string(name.as_bytes())?;
-        key.push(b':');
-        self.members.append(&key, value)?;
+        let key = quote_json_string_with_limits(name.as_bytes(), self.members.limits)?;
+        self.members.append(Some(&key), value)?;
         Ok(self)
     }
 }
@@ -199,11 +204,14 @@ pub struct JsonArray {
 }
 
 impl JsonArray {
-    pub fn new() -> Self { Self { elements: Container::new(b'[') } }
+    pub fn new() -> Self { Self::with_limits(JsonLimits::standard()) }
+
+    /// Use an explicit complete-document byte ceiling. The existing depth limit still applies.
+    pub fn with_limits(limits: JsonLimits) -> Self { Self { elements: Container::new(b'[', limits) } }
 
     /// Quote UTF-8 bytes.
     pub fn string(self, value: &[u8]) -> Result<Self, JsonError> {
-        let text = quote_json_string(value)?;
+        let text = quote_json_string_with_limits(value, self.elements.limits)?;
         self.element(&text)
     }
 
@@ -233,7 +241,7 @@ impl JsonArray {
     pub fn finish(self) -> Vec<u8> { self.elements.close(b']') }
 
     fn element(mut self, value: &[u8]) -> Result<Self, JsonError> {
-        self.elements.append(b"", value)?;
+        self.elements.append(None, value)?;
         Ok(self)
     }
 }
@@ -243,23 +251,30 @@ struct Container {
     out: Vec<u8>,
     // Container levels, this one included.
     depth: usize,
+    limits: JsonLimits,
 }
 
 impl Container {
-    fn new(open: u8) -> Self { Self { out: vec![open], depth: 1 } }
+    fn new(open: u8, limits: JsonLimits) -> Self { Self { out: vec![open], depth: 1, limits } }
 
     fn nest(&mut self, inner: &Container) -> Result<(), JsonError> {
-        if inner.depth == DEPTH_LIMIT { return Err(JsonError::TooDeep); }
-        self.depth = self.depth.max(inner.depth + 1);
+        let depth = json_bounds::nested_depth(inner.depth, DEPTH_LIMIT).ok_or(JsonError::TooDeep)?;
+        self.depth = self.depth.max(depth);
         Ok(())
     }
 
-    fn append(&mut self, key: &[u8], value: &[u8]) -> Result<(), JsonError> {
+    fn append(&mut self, key: Option<&[u8]>, value: &[u8]) -> Result<(), JsonError> {
         let is_first = self.out.len() == 1;
         let comma = if is_first { 0 } else { 1 };
-        if key.len() + value.len() + comma > BODY_LIMIT - 1 - self.out.len() { return Err(JsonError::TooLarge); }
+        let (key_bytes, colon) = match key { Some(name) => (name.len(), 1), None => (0, 0) };
+        if !json_bounds::fits_append(self.limits.max_bytes(), self.out.len(), key_bytes, value.len(), comma + colon) {
+            return Err(JsonError::TooLarge);
+        }
         if !is_first { self.out.push(b','); }
-        self.out.extend_from_slice(key);
+        if let Some(name) = key {
+            self.out.extend_from_slice(name);
+            self.out.push(b':');
+        }
         self.out.extend_from_slice(value);
         Ok(())
     }
@@ -400,4 +415,51 @@ fn nested_output_keeps_the_document_limits() {
     let value = vec![b'x'; BODY_LIMIT - 5];
     let inner = JsonArray::new().string(&value).unwrap();
     assert!(matches!(JsonArray::new().array(inner), Err(JsonError::TooLarge)));
+}
+
+#[test]
+fn explicit_writer_budget_covers_keys_values_commas_and_close() {
+    let limits = JsonLimits::new(131072).unwrap();
+    let mut raw = vec![b'x'; limits.max_bytes() - 14];
+    let text = JsonWriter::with_limits(limits).string("a", &raw).unwrap().integer("b", 0).unwrap().finish();
+    assert_eq!(text.len(), limits.max_bytes());
+    assert!(matches!(JsonText::parse(&text), Err(JsonError::TooLarge)));
+    let tree = JsonTree::parse_with_limits(&text, limits).unwrap();
+    assert_eq!(tree.root().field("a").unwrap().string().unwrap(), raw);
+    assert_eq!(tree.root().field("b").unwrap().integer().unwrap(), 0);
+    assert!(matches!(JsonWriter::with_limits(limits).string("a", &raw).unwrap().integer("b", 10),
+        Err(JsonError::TooLarge)));
+    // Eight bytes of object syntax, and one input byte expands to six.
+    raw.resize(limits.max_bytes() - 14, b'x');
+    raw.push(1);
+    let text = JsonWriter::with_limits(limits).string("a", &raw).unwrap().finish();
+    assert_eq!(text.len(), limits.max_bytes());
+    raw.push(b'x');
+    assert!(matches!(JsonWriter::with_limits(limits).string("a", &raw), Err(JsonError::TooLarge)));
+    let small = JsonLimits::new(2).unwrap();
+    assert_eq!(JsonWriter::with_limits(small).finish().as_slice(), b"{}");
+    assert_eq!(JsonArray::with_limits(small).finish().as_slice(), b"[]");
+    assert!(matches!(JsonArray::with_limits(small).null(), Err(JsonError::TooLarge)));
+    let key = "\x01\x01";
+    let exact = JsonLimits::new(21).unwrap();
+    assert_eq!(JsonWriter::with_limits(exact).null(key).unwrap().finish().len(), 21);
+    assert!(matches!(JsonWriter::with_limits(JsonLimits::new(20).unwrap()).null(key), Err(JsonError::TooLarge)));
+}
+
+#[test]
+fn explicit_nested_writer_checks_parent_not_child_budget() {
+    let limits = JsonLimits::new(131072).unwrap();
+    let raw = vec![b'x'; limits.max_bytes() - 6];
+    let inner = JsonArray::with_limits(limits).string(&raw).unwrap();
+    let text = JsonArray::with_limits(limits).array(inner).unwrap().finish();
+    assert_eq!(text.len(), limits.max_bytes());
+    let tree = JsonTree::parse_with_limits(&text, limits).unwrap();
+    assert_eq!(tree.root().items().unwrap()[0].items().unwrap()[0].string().unwrap(), raw);
+    let inner = JsonArray::with_limits(limits).string(&raw).unwrap();
+    assert!(matches!(JsonArray::new().array(inner), Err(JsonError::TooLarge)));
+    let inner = JsonArray::with_limits(limits).string(&vec![b'x'; limits.max_bytes() - 5]).unwrap();
+    assert!(matches!(JsonArray::with_limits(limits).array(inner), Err(JsonError::TooLarge)));
+    let mut inner = JsonArray::with_limits(limits);
+    for _ in 1..DEPTH_LIMIT { inner = JsonArray::with_limits(limits).array(inner).unwrap(); }
+    assert!(matches!(JsonWriter::with_limits(limits).array("a", inner), Err(JsonError::TooDeep)));
 }

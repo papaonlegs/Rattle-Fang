@@ -1,0 +1,47 @@
+#![dialect(Rust)]
+
+// Identical source is built against the exact base and candidate, using only
+// pre-existing API declarations and default buffered HTTP/1 caps.
+use fang::{App, ApplicationError, ConcurrentConfig, JsonWriter, Request, RequestValues, Response,
+    Server, ServerConfig, Status};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn record(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let tree = request.json_tree().map_err(|_| ApplicationError::BadRequest)?;
+    let value = tree.root().field("text").map_err(|_| ApplicationError::BadRequest)?
+        .string().map_err(|_| ApplicationError::BadRequest)?;
+    let body = JsonWriter::new().string("text", &value).map_err(|_| ApplicationError::Internal)?.finish();
+    Response::json(Status::Ok, body).map_err(|_| ApplicationError::Internal)
+}
+
+fn string(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let value = request.json().map_err(|_| ApplicationError::BadRequest)?
+        .decode_string().map_err(|_| ApplicationError::BadRequest)?;
+    Response::json_string(Status::Ok, &value).map_err(|_| ApplicationError::Internal)
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.post(b"/record", record)?;
+    app.post(b"/string", string)?;
+    let router = app.into_router()?;
+    let config = ServerConfig::default();
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", config, 100)?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_concurrent(&router, &stop,
+            ConcurrentConfig { workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO });
+        control.join().unwrap()?;
+        served
+    })
+}

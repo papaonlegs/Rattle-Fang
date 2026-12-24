@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+
+//! PostgreSQL-only, additive migration manifests. No application startup hook.
+mod policy;
+mod postgres;
+pub use crate::postgres::{apply, plan};
+
+pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+pub const MAX_MIGRATIONS: usize = 64;
+const HEADER: &str = "fang-migrate-v1";
+const HISTORY_NAME: &str = "__fang_migrations";
+
+/// Errors never include database credentials, script text, or diagnostic payloads.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Error { Format, Limit, Identifier, Version, Drift, Busy, Backend, State }
+
+#[derive(Clone, Copy)]
+enum Operation { Create, Add }
+
+#[derive(Clone, Copy)]
+enum Kind { Bool, I32, I64, Text, Bytes }
+impl Kind {
+    fn parse(token: &str) -> Result<Self, Error> {
+        match token {
+            "bool" => Ok(Self::Bool), "i32" => Ok(Self::I32), "i64" => Ok(Self::I64),
+            "text" => Ok(Self::Text), "bytes" => Ok(Self::Bytes), _ => Err(Error::Format),
+        }
+    }
+    fn sql(self) -> &'static str {
+        match self { Self::Bool=>"boolean", Self::I32=>"integer", Self::I64=>"bigint", Self::Text=>"text", Self::Bytes=>"bytea" }
+    }
+}
+
+/// A validated single ASCII identifier; case is preserved by double quoting.
+struct Name<'a>(&'a str);
+impl<'a> Name<'a> {
+    fn parse(s: &'a str) -> Result<Self, Error> {
+        let b=s.as_bytes();
+        if !policy::identifier_length(b.len()) { return Err(Error::Identifier); }
+        if !(b[0].is_ascii_alphabetic() || b[0]==b'_') { return Err(Error::Identifier); }
+        if !b.iter().all(|v| v.is_ascii_alphanumeric() || *v==b'_') { return Err(Error::Identifier); }
+        Ok(Self(s))
+    }
+    fn quoted(&self) -> String { format!("\"{}\"", self.0) }
+}
+
+struct Migration<'a> {
+    version: i32,
+    source: &'a str,
+    operation: Operation,
+    table: Name<'a>,
+    column: Name<'a>,
+    kind: Kind,
+}
+impl Migration<'_> {
+    fn ddl(&self) -> String {
+        match self.operation {
+            Operation::Create => format!("CREATE TABLE public.{} ({} {})", self.table.quoted(), self.column.quoted(), self.kind.sql()),
+            Operation::Add => format!("ALTER TABLE public.{} ADD COLUMN {} {}",self.table.quoted(), self.column.quoted(), self.kind.sql()),
+        }
+    }
+}
+
+pub struct Manifest<'a> { entries: Vec<Migration<'a>> }
+impl<'a> Manifest<'a> {
+    /// UTF-8/ASCII, exact header and LF. Rows are neither reordered nor normalized.
+    pub fn parse(source: &'a str) -> Result<Self, Error> {
+        if source.len() > MAX_MANIFEST_BYTES { return Err(Error::Limit); }
+        if !source.is_ascii() || !source.ends_with('\n') || source.contains('\r') { return Err(Error::Format); }
+        let mut lines=source.split_terminator('\n');
+        if lines.next()!=Some(HEADER) { return Err(Error::Format); }
+        let mut entries=Vec::new();
+        for row in lines {
+            let expected=policy::next_version(entries.len()).ok_or(Error::Limit)?;
+            let mut fields=row.split(' ');
+            let n=fields.next().ok_or(Error::Format)?;
+            if n!=expected.to_string() { return Err(Error::Version); }
+            let operation=match fields.next() { Some("create")=>Operation::Create, Some("add")=>Operation::Add, _=>return Err(Error::Format) };
+            let table=Name::parse(fields.next().ok_or(Error::Format)?)?;
+            if table.0==HISTORY_NAME { return Err(Error::Identifier); }
+            let column=Name::parse(fields.next().ok_or(Error::Format)?)?;
+            let kind=Kind::parse(fields.next().ok_or(Error::Format)?)?;
+            if fields.next().is_some() { return Err(Error::Format); }
+            entries.push(Migration {version: expected as i32, source:row, operation, table, column, kind});
+        }
+        if entries.is_empty() { return Err(Error::Format); }
+        Ok(Self {entries})
+    }
+    pub fn len(&self) -> usize { self.entries.len() }
+}
+
+#[cfg(test)]
+mod tests;

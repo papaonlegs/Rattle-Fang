@@ -1,0 +1,6 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+rattle_library(
+    name = "fang_sql_postgres",
+    deps = ["@fang_postgres//:fang_postgres", "@fang_sql//:fang_sql", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)

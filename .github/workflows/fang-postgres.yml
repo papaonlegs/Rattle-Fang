@@ -40,6 +40,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 0
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -58,6 +62,7 @@ jobs:
       - name: Build and verify the independent package
         working-directory: packages/fang-postgres
         run: |
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_postgres //:backend_test //:peer_test
@@ -67,6 +72,27 @@ jobs:
             'mnemonic("RattleVerdict", //:backend_test + //:peer_test)' > "$RUNNER_TEMP/postgres-verdicts.txt"
           for target in backend_test peer_test; do
             grep -E "^[[:space:]]*Target: //:${target}$" "$RUNNER_TEMP/postgres-verdicts.txt"
+          done
+          # Actual direct inputs and outputs, plus the fully expanded verdict
+          # command. The pinned compiler omits the native axiom ledger when
+          # there is no declared axiom. Absence of that file alone proves nothing.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'mnemonic("RattleVerdict", outputs(".*/protocol_test_harness[.]verdict", inputs(".*/fang_postgres[.]tests[.]linked-theorem", deps(//:protocol_test))))' > "$RUNNER_TEMP/postgres-test-verdict.json"
+          python3 -I tests/check_command_verdict.py test "$RUNNER_TEMP/postgres-test-verdict.json"
+          for fixture in backend peer; do
+            bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+              --sandbox_default_allow_network=false --output=jsonproto \
+              --include_commandline=true --include_artifacts=true --include_param_files=true \
+              "mnemonic(\"RattleVerdict\", outputs(\".*/${fixture}_test[.]verdict\", inputs(\".*/fang_postgres[.]typing\", deps(//:${fixture}_test))))" > "$RUNNER_TEMP/postgres-${fixture}-verdict.json"
+            python3 -I tests/check_command_verdict.py "$fixture" "$RUNNER_TEMP/postgres-${fixture}-verdict.json"
+          done
+          for ledger in bazel-bin/protocol_test_harness.verdict.axioms bazel-bin/backend_test.verdict.axioms bazel-bin/peer_test.verdict.axioms; do
+            if test -e "$ledger" || test -L "$ledger"; then
+              test -f "$ledger"
+              test ! -s "$ledger"
+            fi
           done
       - name: Exercise malformed peer and deadline cases
         working-directory: packages/fang-postgres

@@ -9,11 +9,13 @@ rattle_library(
 
 rattle_test(
     name = "protocol_test",
+    fallback = False,
     crate = ":fang_postgres",
 )
 
 rattle_binary(
     name = "backend_test",
+    fallback = False,
     # This binary has no authored proofs. The package goals belong to fang_postgres.
     proofs = [],
     const_eval = True,
@@ -24,6 +26,7 @@ rattle_binary(
 
 rattle_binary(
     name = "peer_test",
+    fallback = False,
     const_eval = True,
     # Keep the binary verdict without importing library-specific generated goals.
     proofs = [],

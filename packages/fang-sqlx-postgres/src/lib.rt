@@ -1,0 +1,304 @@
+#![dialect(Rust)]
+
+//! Optional reusable PostgreSQL SQLx adapter: read-only metadata preflight
+//! and separate explicit trusted immutable migration apply. No default writer,
+//! startup mutation, application-data authorization or runtime SQL builder.
+mod policy;
+mod catalog;
+mod apply;
+pub use apply::{apply, ApplyFailure, ApplyProblem, ApplyReport, CommitStage, DdlCommand, LedgerStart, ReviewedMigration, TrustedPlan};
+
+use fang_postgres::{Field, Parameter, QueryResult, Session, TransactionStatus, Transport};
+use fang_sqlx_profile::{self, Applied, Digest384, DigestProvider, Migration};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+// Resolved before any search_path configuration. Every function/type and
+// equality operator is fixed to pg_catalog, even when a newly connected role
+// inherits an explicitly reordered path with an untrusted schema first.
+const IDENTITY: &str = "SELECT pg_catalog.current_database()::pg_catalog.text AS database_name, CURRENT_USER::pg_catalog.text AS role_name, SESSION_USER::pg_catalog.text AS session_role, pg_catalog.current_setting('server_version_num') AS server_version, pg_catalog.current_setting('client_encoding') AS client_encoding, pg_catalog.current_setting('server_encoding') AS server_encoding, pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.=) 0::pg_catalog.oid AS no_temp, NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid() AND locktype OPERATOR(pg_catalog.=) 'advisory'::pg_catalog.text) AS no_advisory";
+const LOCK: &str = "SELECT pg_catalog.pg_try_advisory_lock($1::pg_catalog.int8) AS locked";
+const UNLOCK: &str = "SELECT pg_catalog.pg_advisory_unlock($1::pg_catalog.int8) AS unlocked";
+const DIGEST: &str = "SELECT pg_catalog.sha384($1::pg_catalog.bytea) AS digest";
+const SETTINGS: &str = "SELECT pg_catalog.current_setting('transaction_isolation') AS isolation, pg_catalog.current_setting('transaction_read_only') AS read_only, pg_catalog.current_setting('search_path') AS path, pg_catalog.current_setting('row_security') AS row_security";
+const PRESENT: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname='_sqlx_migrations') AS present";
+const LEDGER: &str = "SELECT version, description, success, checksum, execution_time FROM public._sqlx_migrations ORDER BY version LIMIT 65";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    InvalidScope,
+    SessionState,
+    Cancelled,
+    Deadline,
+    Profile(fang_sqlx_profile::Error),
+    Backend,
+    UnexpectedReply,
+    Identity,
+    LockBusy,
+    LockUnknown,
+    MissingLedger,
+    LedgerCatalog,
+    /// Failed to acknowledge cleanup or release; owned session is discarded.
+    Finish,
+}
+
+/// Caller-trusted expected identity of a newly established, authenticated,
+/// dedicated session to PostgreSQL 17.6. A name match is not authentication.
+/// No arbitrary role/schema/connection options are changed by this scope.
+pub struct Scope<'a> {
+    database: &'a str,
+    role: &'a str,
+}
+
+impl<'a> Scope<'a> {
+    pub fn from_trusted_identity(database: &'a str, role: &'a str) -> Result<Self, Error> {
+        fang_sqlx_profile::database_lock_id(database).map_err(Error::Profile)?;
+        if !policy::identity_bytes(role.len()) || role.as_bytes().contains(&0) {
+            return Err(Error::InvalidScope);
+        }
+        Ok(Self { database, role })
+    }
+}
+
+/// Read-only metadata observation from one held-lock snapshot. The lock is
+/// released and session discarded before this report is returned. It may
+/// become stale immediately and cannot be used as permission to execute SQL.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Report {
+    applied: usize,
+    total: usize,
+}
+
+impl Report {
+    pub fn applied(&self) -> usize { self.applied }
+    pub fn total(&self) -> usize { self.total }
+}
+
+struct Budget<'a> {
+    start: Instant,
+    limit: Duration,
+    cancelled: &'a AtomicBool,
+}
+
+impl<'a> Budget<'a> {
+    fn new(limit: Duration, cancelled: &'a AtomicBool) -> Result<Self, Error> {
+        if limit == Duration::from_secs(0) || limit > Duration::from_secs(60) {
+            return Err(Error::Deadline);
+        }
+        Ok(Self { start: Instant::now(), limit, cancelled })
+    }
+
+    fn remaining(&self, cleanup: bool) -> Result<Duration, Error> {
+        if !cleanup && self.cancelled.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+        let spent = self.start.elapsed();
+        if spent >= self.limit { return Err(Error::Deadline); }
+        Ok(self.limit - spent)
+    }
+}
+
+struct Run<'a, T: Transport> {
+    db: Session<T>,
+    budget: Budget<'a>,
+}
+
+impl<T: Transport> Run<'_, T> {
+    fn query(&mut self, sql: &str, params: &[Parameter<'_>], state: TransactionStatus, cleanup: bool)
+        -> Result<QueryResult, Error> {
+        let timeout = self.budget.remaining(cleanup)?;
+        let result = self.db.query_with_timeout(sql, params, timeout).map_err(|_| Error::Backend)?;
+        if self.db.transaction_status() != Some(state) { return Err(Error::UnexpectedReply); }
+        Ok(result)
+    }
+
+    fn transaction(&mut self, sql: &str, tag: &[u8], state: TransactionStatus, cleanup: bool)
+        -> Result<(), Error> {
+        let result = self.query(sql, &[], state, cleanup)?;
+        if !result.columns.is_empty() || !result.rows.is_empty() || result.command.as_slice()!=tag {
+            return Err(Error::UnexpectedReply);
+        }
+        Ok(())
+    }
+
+    // The read-only path uses only fixed queries. The separate apply module
+    // may execute expressly authorized reviewed spans through #490.
+    fn identity(&mut self, scope: &Scope<'_>) -> Result<i64, Error> {
+        if self.db.transaction_status()!=Some(TransactionStatus::Idle) { return Err(Error::SessionState); }
+        let reply = self.query(IDENTITY, &[], TransactionStatus::Idle, false)?;
+        let row = one(&reply, &[(b"database_name".as_slice(),25),(b"role_name".as_slice(),25),(b"session_role".as_slice(),25),
+            (b"server_version".as_slice(),25),(b"client_encoding".as_slice(),25),(b"server_encoding".as_slice(),25),
+            (b"no_temp".as_slice(),16),(b"no_advisory".as_slice(),16)])?;
+        match row {
+            [Field::Text(database),Field::Text(role),Field::Text(session_role),Field::Text(version),
+                Field::Text(client),Field::Text(server),Field::Bool(true),Field::Bool(true)]
+                if database.as_slice()==scope.database.as_bytes() && role.as_slice()==scope.role.as_bytes()
+                && session_role.as_slice()==scope.role.as_bytes() && version.as_slice()==b"170006"
+                && client.as_slice()==b"UTF8" && server.as_slice()==b"UTF8" => (),
+            _=>return Err(Error::Identity),
+        }
+        fang_sqlx_profile::database_lock_id(scope.database).map_err(Error::Profile)
+    }
+
+    fn acquire(&mut self, key: i64) -> Result<(), Error> {
+        // Exactly one nonblocking acquisition; false never retries or waits.
+        // On any uncertain reply the consumed session is dropped.
+        self.budget.remaining(false)?;
+        let reply = self.query(LOCK, &[Parameter::I64(key)], TransactionStatus::Idle, false)
+            .map_err(|_| Error::LockUnknown)?;
+        if boolean(&reply,b"locked").map_err(|_| Error::LockUnknown)? { Ok(()) }
+        else { Err(Error::LockBusy) }
+    }
+
+    fn release(&mut self, key: i64) -> Result<(), Error> {
+        if self.db.transaction_status()!=Some(TransactionStatus::Idle) { return Err(Error::Finish); }
+        let reply = self.query(UNLOCK, &[Parameter::I64(key)], TransactionStatus::Idle, true)
+            .map_err(|_| Error::Finish)?;
+        if boolean(&reply,b"unlocked").map_err(|_| Error::Finish)? { Ok(()) }
+        else { Err(Error::Finish) }
+    }
+
+    fn rollback(&mut self) -> Result<(), Error> {
+        match self.db.transaction_status() {
+            Some(TransactionStatus::InTransaction)|Some(TransactionStatus::Failed)=>(),
+            _=>return Err(Error::Finish),
+        };
+        self.transaction("ROLLBACK", b"ROLLBACK", TransactionStatus::Idle, true).map_err(|_| Error::Finish)
+    }
+
+    fn configure(&mut self) -> Result<(), Error> {
+        self.transaction("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+            b"SET", TransactionStatus::InTransaction, false)?;
+        self.transaction("SET LOCAL search_path TO pg_catalog", b"SET", TransactionStatus::InTransaction, false)?;
+        self.transaction("SET LOCAL row_security TO off", b"SET", TransactionStatus::InTransaction, false)?;
+        let reply = self.query(SETTINGS, &[], TransactionStatus::InTransaction, false)?;
+        match one(&reply, &[(b"isolation".as_slice(),25),(b"read_only".as_slice(),25),(b"path".as_slice(),25),(b"row_security".as_slice(),25)])? {
+            [Field::Text(iso),Field::Text(readonly),Field::Text(path),Field::Text(rls)]
+                if iso.as_slice()==b"repeatable read" && readonly.as_slice()==b"on"
+                && path.as_slice()==b"pg_catalog" && rls.as_slice()==b"off"=>Ok(()),
+            _=>Err(Error::UnexpectedReply),
+        }
+    }
+
+    fn verify_digests(&mut self, migrations: &[Migration<'_>]) -> Result<(), Error> {
+        // Execute actual PG-native SHA-384 on every exact source/span byte
+        // inside the read-only snapshot, before touching ledger rows.
+        let (verified,failure) = {
+            let mut provider = PostgresDigest { run:self, failure:None };
+            let verified = fang_sqlx_profile::verify_manifest(migrations,&mut provider);
+            (verified, provider.failure)
+        };
+        if let Some(reason)=failure { return Err(reason); }
+        verified.map_err(Error::Profile)
+    }
+
+    fn read_ledger(&mut self, migrations: &[Migration<'_>]) -> Result<Option<usize>, Error> {
+        let present = self.query(PRESENT,&[],TransactionStatus::InTransaction,false)?;
+        if !boolean(&present,b"present")? { return Ok(None); }
+        let shape = self.query(catalog::LEDGER_SHAPE,&[],TransactionStatus::InTransaction,false)?;
+        if !boolean(&shape,b"admitted")? { return Err(Error::LedgerCatalog); }
+        let reply = self.query(LEDGER,&[],TransactionStatus::InTransaction,false)?;
+        Ok(Some(validate_prefix(&reply,migrations)?))
+    }
+
+    fn inspect(&mut self, migrations: &[Migration<'_>]) -> Result<usize, Error> {
+        self.configure()?;
+        self.verify_digests(migrations)?;
+        self.read_ledger(migrations)?.ok_or(Error::MissingLedger)
+    }
+}
+
+struct PostgresDigest<'run,'budget,T:Transport> {
+    run:&'run mut Run<'budget,T>,
+    failure:Option<Error>,
+}
+
+impl<T:Transport> DigestProvider for PostgresDigest<'_,'_,T> {
+    fn sha384(&mut self, source:&[u8]) -> Option<Digest384> {
+        if self.failure.is_some() {return None;}
+        let result = self.run.query(DIGEST,&[Parameter::Bytes(source)],TransactionStatus::InTransaction,false)
+            .and_then(|reply| digest_reply(&reply));
+        match result {
+            Ok(value)=>Some(value),
+            Err(reason)=>{self.failure=Some(reason);None}
+        }
+    }
+}
+
+fn columns(reply:&QueryResult,expected:&[(&[u8],u32)]) -> bool {
+    reply.columns.len()==expected.len() && reply.columns.iter().zip(expected.iter())
+        .all(|(column,spec)|column.name.as_slice()==spec.0 && column.oid==spec.1)
+}
+
+fn one<'a>(reply:&'a QueryResult,expected:&[(&[u8],u32)]) -> Result<&'a [Field],Error> {
+    if !columns(reply,expected)||reply.command.as_slice()!=b"SELECT 1"||!policy::one_row(reply.rows.len()) {
+        return Err(Error::UnexpectedReply);
+    }
+    match reply.rows.as_slice() {
+        [row] if row.len()==expected.len()=>Ok(row.as_slice()),
+        _=>Err(Error::UnexpectedReply),
+    }
+}
+
+fn boolean(reply:&QueryResult,name:&[u8]) -> Result<bool,Error> {
+    match one(reply,&[(name,16)])? {
+        [Field::Bool(value)]=>Ok(*value),
+        _=>Err(Error::UnexpectedReply),
+    }
+}
+
+fn digest_reply(reply:&QueryResult) -> Result<Digest384,Error> {
+    match one(reply,&[(b"digest".as_slice(),17)])? {
+        [Field::Bytes(value)]=>Digest384::try_from_bytes(value).map_err(Error::Profile),
+        _=>Err(Error::UnexpectedReply),
+    }
+}
+
+fn validate_prefix(reply:&QueryResult,migrations:&[Migration<'_>])->Result<usize,Error> {
+    let count=reply.rows.len();
+    if !policy::ledger_rows(count) {return Err(Error::Profile(fang_sqlx_profile::Error::LedgerLength));}
+    if !columns(reply,&[(b"version".as_slice(),20),(b"description".as_slice(),25),(b"success".as_slice(),16),(b"checksum".as_slice(),17),(b"execution_time".as_slice(),20)])
+        || reply.command.as_slice()!=format!("SELECT {}",count).as_bytes() {
+        return Err(Error::UnexpectedReply);
+    }
+    let mut applied=Vec::new();
+    for row in &reply.rows {
+        match row.as_slice() {
+            [Field::I64(version),Field::Text(description),Field::Bool(success),Field::Bytes(digest),Field::I64(elapsed)]=>{
+                let desc=std::str::from_utf8(description).map_err(|_|Error::UnexpectedReply)?;
+                let digest=Digest384::try_from_bytes(digest).map_err(Error::Profile)?;
+                applied.push(Applied{version:*version,description:desc,success:*success,digest,execution_time:*elapsed});
+            },
+            _=>return Err(Error::UnexpectedReply),
+        }
+    }
+    fang_sqlx_profile::check_prefix(migrations,&applied).map_err(Error::Profile)
+}
+
+/// Read-only, held-session-lock preflight for an existing SQLx ledger in
+/// public on PostgreSQL 17.6 UTF-8. Requires a NEW, dedicated, caller-owned,
+/// independently authenticated session with trustworthy transport/drop
+/// semantics and maintenance quiescence. It is consumed on every outcome,
+/// never returned to a pool. No SQL source is executed; only bound bytes
+/// are hashed. No application schema or production authorization is inferred.
+pub fn inspect<T:Transport>(session:Session<T>,scope:&Scope<'_>,migrations:&[Migration<'_>],
+    timeout:Duration,cancelled:&AtomicBool)->Result<Report,Error> {
+    fang_sqlx_profile::check_manifest(migrations).map_err(Error::Profile)?;
+    let mut run=Run{db:session,budget:Budget::new(timeout,cancelled)?};
+    let key=run.identity(scope)?;
+    run.acquire(key)?;
+    let started=run.transaction("BEGIN",b"BEGIN",TransactionStatus::InTransaction,false);
+    let began=started.is_ok();
+    let result=match started {Ok(())=>run.inspect(migrations),Err(reason)=>Err(reason)};
+    match run.db.transaction_status() {
+        Some(TransactionStatus::InTransaction)|Some(TransactionStatus::Failed)=>run.rollback()?,
+        Some(TransactionStatus::Idle) if !began=>(),
+        _=>return Err(Error::Finish),
+    };
+    // Never return a report unless rollback and explicit session unlock are
+    // acknowledged. A failed cleanup drops the session instead; no retry.
+    run.release(key)?;
+    run.budget.remaining(false)?;
+    result.map(|applied|Report{applied,total:migrations.len()})
+}
+
+#[cfg(test)]
+mod tests;

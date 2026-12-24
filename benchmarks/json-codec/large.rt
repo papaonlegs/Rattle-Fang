@@ -1,0 +1,67 @@
+#![dialect(Rust)]
+
+// The old buffered HTTP JSON helpers cannot accept these encoded documents.
+// This binary is candidate-only, with explicit transport and codec ceilings.
+use fang::{App, ApplicationError, ConcurrentConfig, JsonLimits, JsonWriter, Request, RequestValues, Response,
+    Server, ServerConfig, Status};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+const BODY: usize = 1048576;
+const WORKERS: usize = 8;
+
+fn limits() -> Result<JsonLimits, ApplicationError> {
+    JsonLimits::new(BODY).ok_or(ApplicationError::Internal)
+}
+
+fn record(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let limits = limits()?;
+    let tree = request.json_tree_with_limits(limits).map_err(|_| ApplicationError::BadRequest)?;
+    let value = tree.root().field("text").map_err(|_| ApplicationError::BadRequest)?
+        .string().map_err(|_| ApplicationError::BadRequest)?;
+    let body = JsonWriter::with_limits(limits).string("text", &value).map_err(|_| ApplicationError::Internal)?.finish();
+    Response::json_with_limits(Status::Ok, body, limits).map_err(|_| ApplicationError::Internal)
+}
+
+fn string(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let limits = limits()?;
+    let value = request.json_with_limits(limits).map_err(|_| ApplicationError::BadRequest)?
+        .decode_string().map_err(|_| ApplicationError::BadRequest)?;
+    Response::json_string_with_limits(Status::Ok, &value, limits).map_err(|_| ApplicationError::Internal)
+}
+
+fn nodes(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let tree = request.json_tree_with_limits(limits()?).map_err(|_| ApplicationError::BadRequest)?;
+    let items = tree.root().items().map_err(|_| ApplicationError::BadRequest)?;
+    for item in &items {
+        if item.integer().map_err(|_| ApplicationError::BadRequest)? != 0 { return Err(ApplicationError::BadRequest); }
+    }
+    Response::text(&items.len().to_string())
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.post(b"/record", record)?;
+    app.post(b"/string", string)?;
+    app.post(b"/nodes", nodes)?;
+    let router = app.into_router()?;
+    let config = ServerConfig { request_body_limit: BODY, response_body_limit: BODY,
+        request_body_budget: Some(WORKERS * BODY), ..ServerConfig::default() };
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", config, 100)?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_concurrent(&router, &stop,
+            ConcurrentConfig { workers: WORKERS, queue_capacity: 1024, drain_timeout: Duration::ZERO });
+        control.join().unwrap()?;
+        served
+    })
+}

@@ -1,0 +1,334 @@
+#![dialect(Rust)]
+
+//! Exact disposable PostgreSQL backend fixture. Not a production tool.
+use fang_postgres::{AuthResponse, Authenticator, Connection, Field, Parameter, Session, Transport};
+use fang_sqlx_postgres::{apply, inspect, ApplyProblem, ApplyFailure, CommitStage, DdlCommand, LedgerStart, ReviewedMigration, Scope, TrustedPlan, Error};
+use fang_sqlx_profile::{self,Digest384, Span, Migration};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr,TcpStream};
+use std::sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}};
+use std::time::Duration;
+
+const ONE:&[u8]=b"CREATE TABLE apply_rows(id bigint PRIMARY KEY,label text NOT NULL);\n";
+const D_ONE:[u8;48]=[0x96, 0x79, 0x35, 0xd9, 0x77, 0xb7, 0x29, 0x28, 0x9e, 0xdb, 0x7c, 0xe7, 0xd8, 0x5f, 0x44, 0x3c, 0x3a, 0x99, 0x0e, 0x28, 0xb0, 0x0b, 0x47, 0xfb, 0x70, 0x0c, 0xfe, 0x7c, 0xb4, 0x59, 0x05, 0x11, 0x19, 0xf9, 0x9d, 0xf9, 0x1c, 0x83, 0x80, 0x90, 0xc6, 0xaa, 0xc8, 0x4a, 0x87, 0x58, 0x0a, 0xb5];
+const TWO:&[u8]=b"ALTER TABLE apply_rows ADD COLUMN flag boolean;\n";
+const D_TWO:[u8;48]=[0x1f, 0x7f, 0xe5, 0x39, 0x68, 0xaa, 0x54, 0x98, 0x42, 0x89, 0x9f, 0xb8, 0xc2, 0x60, 0x29, 0x19, 0xc1, 0x0e, 0xbd, 0x4d, 0xb6, 0x85, 0x3b, 0x26, 0x5c, 0xa9, 0x6e, 0x8e, 0x83, 0xb0, 0xe6, 0x5f, 0x64, 0x24, 0xc2, 0xc9, 0xb2, 0xbd, 0xdd, 0x76, 0xcc, 0x4d, 0x75, 0xee, 0xdb, 0x24, 0x82, 0x24];
+const FAIL1:&[u8]=b"CREATE TABLE rollback_witness(id integer);\n";
+const D_FAIL1:[u8;48]=[0x9a, 0x1a, 0x35, 0xb3, 0x93, 0x49, 0x54, 0xb0, 0x35, 0x39, 0x76, 0xee, 0x73, 0xc5, 0x2b, 0x0a, 0x76, 0x32, 0xf5, 0xec, 0x4c, 0xe8, 0x68, 0x0a, 0x20, 0x6d, 0xcc, 0xd9, 0xd6, 0xa9, 0x3f, 0x57, 0xb2, 0x9e, 0x66, 0xf1, 0x82, 0xc9, 0xa2, 0xc9, 0x31, 0x87, 0x10, 0x17, 0x49, 0x50, 0xde, 0xbc];
+const FAIL2:&[u8]=b"ALTER TABLE missing_target ADD COLUMN x integer;\n";
+const D_FAIL2:[u8;48]=[0x04, 0xe0, 0xf0, 0xbb, 0xc3, 0xb3, 0x30, 0x66, 0xb2, 0xe6, 0x25, 0x19, 0x57, 0x01, 0x2f, 0xa8, 0xfa, 0x8d, 0x39, 0x74, 0xfb, 0xe5, 0x61, 0xf5, 0xc0, 0x66, 0x60, 0x67, 0xe1, 0xa3, 0xdc, 0xc5, 0x1d, 0x0f, 0xbd, 0xd5, 0x9f, 0x48, 0x73, 0x64, 0xeb, 0x19, 0x3f, 0x89, 0xfe, 0xc9, 0x18, 0xfb];
+const THREE:&[u8]=b"CREATE TABLE done_witness(id integer);\n";
+const D_THREE:[u8;48]=[0xe3, 0xe1, 0x09, 0xe6, 0x8f, 0x1c, 0x04, 0x44, 0x80, 0xea, 0x79, 0x3c, 0xf1, 0x90, 0xa6, 0x82, 0x93, 0x23, 0xdf, 0x7d, 0xfa, 0xdd, 0xce, 0xb1, 0x96, 0x7b, 0xea, 0x54, 0x77, 0x85, 0x13, 0x36, 0xb7, 0xbf, 0x6b, 0xe3, 0x54, 0xfb, 0xe7, 0x02, 0x0f, 0x2c, 0x37, 0x5a, 0x99, 0x3b, 0x0d, 0x2c];
+const FOUR:&[u8]=b"CREATE TABLE shadow_witness(id integer);\n";
+const D_FOUR:[u8;48]=[0x45, 0x0e, 0xb5, 0x0a, 0xb1, 0x7b, 0xf6, 0xb2, 0xc9, 0x2e, 0x9b, 0x77, 0x9d, 0xc3, 0x96, 0x05, 0xb0, 0xb4, 0xf1, 0x03, 0x88, 0xbb, 0x3c, 0xeb, 0x29, 0xb7, 0x2f, 0x1a, 0xc2, 0xbf, 0xb0, 0xe1, 0x24, 0xa4, 0x26, 0xd0, 0xa7, 0x8a, 0x18, 0x13, 0x20, 0xb1, 0x0c, 0xa9, 0x60, 0x13, 0x95, 0xef];
+const FAIL:&[u8]=b"CREATE TABLE rollback_witness(id integer);\nALTER TABLE missing_target ADD COLUMN x integer;\n";
+const D_FAIL:[u8;48]=[0x19, 0xf6, 0x47, 0xf5, 0xe6, 0x73, 0x87, 0xb2, 0xb5, 0xcf, 0x72, 0xb0, 0x6c, 0xae, 0x65, 0xc9, 0xc1, 0x32, 0x93, 0x40, 0x09, 0x8d, 0x3f, 0xec, 0x4f, 0x8d, 0xf0, 0x40, 0x95, 0x77, 0xf9, 0xcc, 0x6d, 0x8b, 0xde, 0x84, 0x93, 0xcf, 0xa6, 0xc9, 0xf4, 0x94, 0x77, 0x38, 0x6f, 0xce, 0x53, 0x18];
+const MULTI:&[u8]=b"CREATE TABLE forbidden_multi(id integer);\nCOMMIT;\n";
+const D_MULTI:[u8;48]=[0x13, 0x63, 0x79, 0xc0, 0xcf, 0xb2, 0x0e, 0xcb, 0x89, 0x51, 0x8f, 0x21, 0xef, 0xda, 0x15, 0xaa, 0x80, 0xe9, 0xdc, 0x08, 0xfb, 0xeb, 0xac, 0xa5, 0x2c, 0x1a, 0x32, 0x7e, 0x9e, 0x98, 0x7d, 0x91, 0x15, 0xbe, 0xb1, 0x52, 0x54, 0x8f, 0x48, 0x48, 0xdc, 0xc5, 0x81, 0x16, 0x2e, 0xa5, 0x60, 0xf5];
+const LOCK_KEY:i64=3340474187764806130;
+const LOCK:&str="SELECT pg_catalog.pg_try_advisory_lock($1::bigint)";
+const UNLOCK:&str="SELECT pg_catalog.pg_advisory_unlock($1::bigint)";
+const INSERT_SQL:&[u8]=b"INSERT INTO public._sqlx_migrations(version,description,success,checksum,execution_time) VALUES ($1,$2,true,$3,-1)";
+const TIMING_SQL:&[u8]=b"UPDATE public._sqlx_migrations SET execution_time=$1 WHERE version OPERATOR(pg_catalog.=) $2::pg_catalog.int8";
+const EMPTY:&[&str]=&["SELECT pg_catalog.to_regclass('public.apply_rows') IS NULL AS admitted"];
+const PREFIX1:&[&str]=&["SELECT pg_catalog.to_regclass('public.apply_rows') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='public.apply_rows'::pg_catalog.regclass AND attname='flag' AND NOT attisdropped) AS admitted"];
+const PREFIX2:&[&str]=&["SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='public.apply_rows'::pg_catalog.regclass AND attname='flag' AND atttypid=16 AND NOT attisdropped) AND pg_catalog.to_regclass('public.done_witness') IS NULL AS admitted"];
+const PREFIX3:&[&str]=&["SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='public.apply_rows'::pg_catalog.regclass AND attname='flag' AND atttypid=16 AND NOT attisdropped) AND pg_catalog.to_regclass('public.done_witness') IS NOT NULL AS admitted"];
+const DENY:&[&str]=&["SELECT false AS admitted"];
+const CREATE:&[DdlCommand]=&[DdlCommand::CreateTable];
+const ALTER:&[DdlCommand]=&[DdlCommand::AlterTable];
+const FAIL_TAGS:&[DdlCommand]=&[DdlCommand::CreateTable,DdlCommand::AlterTable];
+
+fn connect()->Connection {
+    Connection::connect_loopback_trust(15435,"fang_sqlx","fang_sqlx_apply",Duration::from_secs(5)).unwrap()
+}
+fn flag(db:&mut Connection,sql:&str,params:&[Parameter<'_>])->bool {
+    db.query(sql,params).unwrap().rows==vec![vec![Field::Bool(true)]]
+}
+fn statement(db:&mut Connection,sql:&str) {db.query(sql,&[]).unwrap();}
+fn check_prefix(db:Connection,migrations:&[ReviewedMigration<'_>])->usize {
+    let scope=Scope::from_trusted_identity("fang_sqlx_apply","fang_sqlx").unwrap();
+    let mut entries=Vec::new();
+    for entry in migrations { entries.push(Migration{version:entry.version,description:entry.description,
+        source:entry.source,digest:entry.digest,spans:entry.spans}); }
+    inspect(db,&scope,&entries,Duration::from_secs(10),&AtomicBool::new(false)).unwrap().applied()
+}
+fn run<T:Transport>(session:Session<T>,migrations:&[ReviewedMigration<'_>],from:usize,to:usize,
+    mode:LedgerStart,checks:&[&'static str])->Result<fang_sqlx_postgres::ApplyReport,ApplyFailure> {
+    run_cancellable(session,migrations,from,to,mode,checks,&AtomicBool::new(false))
+}
+fn run_cancellable<T:Transport>(session:Session<T>,migrations:&[ReviewedMigration<'_>],from:usize,to:usize,
+    mode:LedgerStart,checks:&[&'static str],cancelled:&AtomicBool)->Result<fang_sqlx_postgres::ApplyReport,ApplyFailure> {
+    let scope=Scope::from_trusted_identity("fang_sqlx_apply","fang_sqlx").unwrap();
+    let plan=TrustedPlan::from_reviewed_sources(migrations,from,to,mode,checks).unwrap();
+    apply(session,&scope,&plan,Duration::from_secs(40),cancelled)
+}
+fn wait_unlocked(db:&mut Connection) {
+    // Cleanup observation on this separate disposable fixture owner only.
+    // Never automatically replay the failed migration.
+    let mut released=false;
+    for _ in 0..200 {
+        if flag(db,LOCK,&[Parameter::I64(LOCK_KEY)]){released=true;break;}
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(released);assert!(flag(db,UNLOCK,&[Parameter::I64(LOCK_KEY)]));
+}
+
+struct FixtureTrust;
+impl Authenticator for FixtureTrust {
+    fn respond(&mut self,body:&[u8])->Result<AuthResponse,fang_postgres::Error> {
+        if body==b"\0\0\0\0" {Ok(AuthResponse::Complete)}
+        else {Err(fang_postgres::Error::AuthenticationRequired)}
+    }
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Fault { AfterCommitSend, BeforeTimingSend, CancelAfterInsertSend }
+struct Trace {
+    commits:AtomicUsize, timings:AtomicUsize, cut:AtomicUsize,
+    complete_inserts:AtomicUsize, rollbacks:AtomicUsize, cancelled:AtomicBool,
+}
+struct FaultTransport {
+    stream:TcpStream,
+    fault:Fault,
+    left:usize,
+    armed:bool,
+    inserting:bool,
+    trace:Arc<Trace>,
+}
+// Verify the exact leading unnamed Parse SQL in the real driver request.
+// The writer passes the complete first slice and then suffixes after short writes;
+// left separates request boundaries. No arbitrary production peer is accessed.
+fn parse_eq(bytes:&[u8],sql:&[u8])->bool {
+    bytes.len()>6+sql.len() && bytes[0]==b'P' && bytes[5]==0
+        && &bytes[6..6+sql.len()]==sql && bytes[6+sql.len()]==0
+}
+impl Transport for FaultTransport {
+    fn read_with_timeout(&mut self,buffer:&mut [u8],timeout:Duration)->io::Result<usize> {
+        if self.armed && self.left==0 {
+            self.trace.cut.fetch_add(1,Ordering::SeqCst);
+            // Real PostgreSQL may have executed COMMIT, but its response is
+            // never delivered to Session. Drop closes the owned socket.
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
+        self.stream.set_read_timeout(Some(timeout))?;
+        self.stream.read(buffer)
+    }
+    fn write_with_timeout(&mut self,bytes:&[u8],timeout:Duration)->io::Result<usize> {
+        if self.left==0 {
+            self.inserting=parse_eq(bytes,INSERT_SQL);
+            if parse_eq(bytes,b"ROLLBACK"){self.trace.rollbacks.fetch_add(1,Ordering::SeqCst);}
+            if parse_eq(bytes,b"COMMIT") {
+                self.trace.commits.fetch_add(1,Ordering::SeqCst);
+                if self.fault==Fault::AfterCommitSend {self.armed=true;}
+            }
+            if parse_eq(bytes,TIMING_SQL) {
+                self.trace.timings.fetch_add(1,Ordering::SeqCst);
+                if self.fault==Fault::BeforeTimingSend {
+                    self.trace.cut.fetch_add(1,Ordering::SeqCst);
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+            }
+        }
+        self.stream.set_write_timeout(Some(timeout))?;
+        let sent=self.stream.write(bytes)?;
+        self.left=bytes.len()-sent;
+        if self.inserting && self.left==0 {
+            self.inserting=false;
+            self.trace.complete_inserts.fetch_add(1,Ordering::SeqCst);
+            // Deliver the genuine backend acknowledgement normally; only
+            // the next cooperative apply budget check observes cancellation.
+            if self.fault==Fault::CancelAfterInsertSend {
+                self.trace.cancelled.store(true,Ordering::SeqCst);
+            }
+        }
+        Ok(sent)
+    }
+}
+fn fault_session(fault:Fault)->(Session<FaultTransport>,Arc<Trace>) {
+    let address:SocketAddr="127.0.0.1:15435".parse().unwrap();
+    let socket=TcpStream::connect_timeout(&address,Duration::from_secs(5)).unwrap();
+    socket.set_nodelay(true).unwrap();
+    let trace=Arc::new(Trace{commits:AtomicUsize::new(0),timings:AtomicUsize::new(0),
+        cut:AtomicUsize::new(0),complete_inserts:AtomicUsize::new(0),rollbacks:AtomicUsize::new(0),
+        cancelled:AtomicBool::new(false)});
+    let transport=FaultTransport{stream:socket,fault,left:0,armed:false,inserting:false,trace:trace.clone()};
+    let session=Session::authenticate(transport,"fang_sqlx","fang_sqlx_apply",&mut FixtureTrust,
+        Duration::from_secs(5),Duration::from_secs(5)).unwrap();
+    (session,trace)
+}
+
+fn main() {
+    let args:Vec<String>=std::env::args().collect();
+    assert!(args.len()==2 && args[1]=="--disposable-ci");
+    assert_eq!(fang_sqlx_profile::database_lock_id("fang_sqlx_apply"),Ok(LOCK_KEY));
+    let mut admin=connect();
+    assert!(flag(&mut admin,"SELECT current_database()='fang_sqlx_apply' AND current_user='fang_sqlx' AND current_setting('server_version_num')='170006'",&[]));
+    assert!(flag(&mut admin,"SELECT NOT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public')",&[]));
+    let d1=Digest384::from_bytes(D_ONE);let d2=Digest384::from_bytes(D_TWO);
+    let d3=Digest384::from_bytes(D_THREE);let df=Digest384::from_bytes(D_FAIL);
+    let d4=Digest384::from_bytes(D_FOUR);
+    let s1=[Span{start:0,end:ONE.len(),digest:d1}];
+    let s2=[Span{start:0,end:TWO.len(),digest:d2}];
+    let s3=[Span{start:0,end:THREE.len(),digest:d3}];
+    let s4=[Span{start:0,end:FOUR.len(),digest:d4}];
+    let sf=[Span{start:0,end:FAIL1.len(),digest:Digest384::from_bytes(D_FAIL1)},
+        Span{start:FAIL1.len(),end:FAIL.len(),digest:Digest384::from_bytes(D_FAIL2)}];
+    assert_eq!(FAIL1.len()+FAIL2.len(),FAIL.len());
+    let migrations=[
+        ReviewedMigration{version:1,description:"create rows",source:ONE,digest:d1,spans:&s1,commands:CREATE},
+        ReviewedMigration{version:2,description:"add flag",source:TWO,digest:d2,spans:&s2,commands:ALTER},
+        ReviewedMigration{version:3,description:"done witness",source:THREE,digest:d3,spans:&s3,commands:CREATE},
+        ReviewedMigration{version:4,description:"shadow witness",source:FOUR,digest:d4,spans:&s4,commands:CREATE},
+    ];
+    let failure=[
+        ReviewedMigration{version:1,description:"create rows",source:ONE,digest:d1,spans:&s1,commands:CREATE},
+        ReviewedMigration{version:2,description:"add flag",source:TWO,digest:d2,spans:&s2,commands:ALTER},
+        ReviewedMigration{version:3,description:"rollback witness",source:FAIL,digest:df,spans:&sf,commands:FAIL_TAGS},
+    ];
+    assert!(TrustedPlan::from_reviewed_sources(&migrations,0,1,LedgerStart::InitializeEmpty,&[]).is_err());
+    let bad_tag=[ReviewedMigration{version:1,description:"create rows",source:ONE,digest:d1,spans:&s1,commands:ALTER}];
+    assert!(TrustedPlan::from_reviewed_sources(&bad_tag,0,1,LedgerStart::InitializeEmpty,EMPTY).is_err());
+
+    let stopped=run(connect(),&migrations,0,1,LedgerStart::Existing,EMPTY).unwrap_err();
+    assert_eq!(stopped.problem,ApplyProblem::UnexpectedPrefix);
+    assert!(stopped.lock_released);
+    statement(&mut admin,"CREATE TABLE foreign_fixture(id integer)");
+    let stopped=run(connect(),&migrations,0,1,LedgerStart::InitializeEmpty,EMPTY).unwrap_err();
+    assert_eq!(stopped.problem,ApplyProblem::InitializationRefused);
+    assert!(stopped.lock_released);
+    statement(&mut admin,"DROP TABLE foreign_fixture");
+    let stopped=run(connect(),&migrations,0,1,LedgerStart::InitializeEmpty,DENY).unwrap_err();
+    assert_eq!(stopped.problem,ApplyProblem::HistoricalSchemaRefused);
+    assert!(stopped.lock_released);
+    assert!(flag(&mut admin,"SELECT pg_catalog.to_regclass('public._sqlx_migrations') IS NULL",&[]));
+
+    let applied=run(connect(),&migrations,0,1,LedgerStart::InitializeEmpty,EMPTY).unwrap();
+    assert!(applied.created_ledger);assert_eq!(applied.confirmed_prefix,1);
+    assert!(flag(&mut admin,"SELECT count(*)=1 AND bool_and(execution_time>=0) FROM public._sqlx_migrations",&[]));
+    statement(&mut admin,"INSERT INTO public.apply_rows(id,label) VALUES (9,'synthetic retained')");
+    assert_eq!(check_prefix(connect(),&migrations),1);
+    let noop=run(connect(),&migrations,1,1,LedgerStart::Existing,PREFIX1).unwrap();
+    assert_eq!(noop.confirmed_prefix,1);assert!(!noop.created_ledger);
+
+    // Independent holder sees the exact SQLx bigint key, no changes.
+    assert!(flag(&mut admin,LOCK,&[Parameter::I64(LOCK_KEY)]));
+    let stopped=run(connect(),&migrations,1,2,LedgerStart::Existing,PREFIX1).unwrap_err();
+    assert_eq!(stopped.problem,ApplyProblem::Operation(Error::LockBusy));
+    assert_eq!(stopped.confirmed_prefix,None);
+    assert!(flag(&mut admin,UNLOCK,&[Parameter::I64(LOCK_KEY)]));
+
+    // Real DDL and complete typed INSERT request have been sent. Let the
+    // real strict acknowledgement arrive, then observe cooperative
+    // cancellation before COMMIT. Both DDL and ledger row must rollback.
+    let (session,trace)=fault_session(Fault::CancelAfterInsertSend);
+    let stopped=run_cancellable(session,&migrations,1,2,LedgerStart::Existing,PREFIX1,&trace.cancelled).unwrap_err();
+    assert_eq!(stopped.problem,ApplyProblem::Operation(Error::Cancelled));
+    assert_eq!(stopped.confirmed_prefix,Some(1));assert!(stopped.lock_released);
+    assert!(trace.cancelled.load(Ordering::SeqCst));
+    assert_eq!(trace.complete_inserts.load(Ordering::SeqCst),1);
+    assert_eq!(trace.commits.load(Ordering::SeqCst),0);
+    assert_eq!(trace.timings.load(Ordering::SeqCst),0);
+    assert_eq!(trace.cut.load(Ordering::SeqCst),0);
+    // Admission snapshot rollback, then cancelled migration rollback.
+    assert_eq!(trace.rollbacks.load(Ordering::SeqCst),2);
+    wait_unlocked(&mut admin);
+    assert_eq!(check_prefix(connect(),&migrations),1);
+    assert!(flag(&mut admin,PREFIX1[0],&[]));
+    assert!(flag(&mut admin,"SELECT count(*)=1 FROM public._sqlx_migrations",&[]));
+
+    // Actual COMMIT bytes fully sent; deliberately lose its response. The
+    // old session is discarded, not queried/replayed. Only independently
+    // synchronized exact catalog/ledger observation can choose the next plan.
+    let (session,trace)=fault_session(Fault::AfterCommitSend);
+    let stopped=run(session,&migrations,1,2,LedgerStart::Existing,PREFIX1).unwrap_err();
+    assert_eq!(stopped.problem,ApplyProblem::CommitUnknown(CommitStage::Migration(2)));
+    assert_eq!(stopped.confirmed_prefix,Some(1));assert!(!stopped.lock_released);
+    assert_eq!(trace.commits.load(Ordering::SeqCst),1);
+    assert_eq!(trace.timings.load(Ordering::SeqCst),0);
+    assert_eq!(trace.cut.load(Ordering::SeqCst),1);
+    wait_unlocked(&mut admin);
+    let observed=check_prefix(connect(),&migrations);
+    assert!(observed==1||observed==2);
+    let has_flag=flag(&mut admin,"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='public.apply_rows'::regclass AND attname='flag' AND NOT attisdropped)",&[]);
+    assert_eq!(has_flag,observed==2);
+    if observed==2 {
+        assert!(flag(&mut admin,"SELECT execution_time=-1 FROM public._sqlx_migrations WHERE version=2",&[]));
+        let noop=run(connect(),&migrations,2,2,LedgerStart::Existing,PREFIX2).unwrap();
+        assert_eq!(noop.confirmed_prefix,2);
+        assert!(flag(&mut admin,"SELECT execution_time=-1 FROM public._sqlx_migrations WHERE version=2",&[]));
+    } else {
+        let next=run(connect(),&migrations,1,2,LedgerStart::Existing,PREFIX1).unwrap();
+        assert_eq!(next.confirmed_prefix,2);
+    }
+
+    // One span mispartitioned into two SQL statements is rejected by the
+    // real PostgreSQL extended Parse, before either CREATE or COMMIT runs.
+    let mixed_digest=Digest384::from_bytes(D_MULTI);
+    let mixed_span=[Span{start:0,end:MULTI.len(),digest:mixed_digest}];
+    let multi=[
+        ReviewedMigration{version:1,description:"create rows",source:ONE,digest:d1,spans:&s1,commands:CREATE},
+        ReviewedMigration{version:2,description:"add flag",source:TWO,digest:d2,spans:&s2,commands:ALTER},
+        ReviewedMigration{version:3,description:"invalid multi statement",source:MULTI,digest:mixed_digest,spans:&mixed_span,commands:CREATE},
+    ];
+    let stopped=run(connect(),&multi,2,3,LedgerStart::Existing,PREFIX2).unwrap_err();
+    assert_eq!(stopped.problem,ApplyProblem::Operation(Error::Backend));
+    assert_eq!(stopped.confirmed_prefix,Some(2));assert!(stopped.lock_released);
+    assert!(flag(&mut admin,"SELECT pg_catalog.to_regclass('public.forbidden_multi') IS NULL AND (SELECT count(*)=2 FROM public._sqlx_migrations)",&[]));
+
+    // Two exact statements in version 3; second fails, first DDL and
+    // essential ledger row rollback in the same migration transaction.
+    let stopped=run(connect(),&failure,2,3,LedgerStart::Existing,PREFIX2).unwrap_err();
+    assert_eq!(stopped.problem,ApplyProblem::Operation(Error::Backend));
+    assert_eq!(stopped.confirmed_prefix,Some(2));assert!(stopped.lock_released);
+    assert!(flag(&mut admin,"SELECT pg_catalog.to_regclass('public.rollback_witness') IS NULL AND (SELECT count(*)=2 FROM public._sqlx_migrations)",&[]));
+    assert_eq!(check_prefix(connect(),&migrations),2);
+
+    // Valid reviewed third source replaces only an unapplied fixture version.
+    // Commit is acknowledged, then lose the separate timing update BEFORE it
+    // is sent. The confirmed prefix advances and explicit later no-op must
+    // preserve execution_time=-1 without replaying committed DDL.
+    let (session,trace)=fault_session(Fault::BeforeTimingSend);
+    let stopped=run(session,&migrations,2,3,LedgerStart::Existing,PREFIX2).unwrap_err();
+    assert_eq!(stopped.problem,ApplyProblem::TimingUnknown(3));
+    assert_eq!(stopped.confirmed_prefix,Some(3));
+    assert_eq!(trace.commits.load(Ordering::SeqCst),1);
+    assert_eq!(trace.timings.load(Ordering::SeqCst),1);
+    assert_eq!(trace.cut.load(Ordering::SeqCst),1);
+    wait_unlocked(&mut admin);
+    assert_eq!(check_prefix(connect(),&migrations),3);
+    assert!(flag(&mut admin,"SELECT execution_time=-1 FROM public._sqlx_migrations WHERE version=3",&[]));
+    let noop=run(connect(),&migrations,3,3,LedgerStart::Existing,PREFIX3).unwrap();
+    assert_eq!(noop.confirmed_prefix,3);
+    assert!(flag(&mut admin,"SELECT execution_time=-1 FROM public._sqlx_migrations WHERE version=3",&[]));
+    assert!(flag(&mut admin,"SELECT pg_catalog.to_regclass('public.done_witness') IS NOT NULL AND pg_catalog.to_regclass('public.rollback_witness') IS NULL",&[]));
+    assert!(flag(&mut admin,"SELECT count(*)=1 AND bool_and(id=9 AND label='synthetic retained' AND flag IS NULL) FROM public.apply_rows",&[]));
+    wait_unlocked(&mut admin);
+    // The verified existing-ledger path must not execute a public exact
+    // overload in place of the catalog polymorphic array equality, even
+    // with pg_catalog implicitly first. The throwing fixture is installed
+    // only in this disposable database and uses no side effects.
+    statement(&mut admin,"CREATE FUNCTION public.fixture_eq_int2array(pg_catalog.int2[],pg_catalog.int2[]) RETURNS pg_catalog.bool LANGUAGE plpgsql AS $fixture$ BEGIN RAISE EXCEPTION USING ERRCODE='P0385', MESSAGE='fixture shadow int2 array'; END; $fixture$");
+    statement(&mut admin,"CREATE OPERATOR public.= (FUNCTION=public.fixture_eq_int2array, LEFTARG=pg_catalog.int2[], RIGHTARG=pg_catalog.int2[])");
+    let mut probe=connect();
+    statement(&mut probe,"SET search_path TO public");
+    assert!(flag(&mut probe,"SELECT pg_catalog.current_schemas(true)::pg_catalog.text OPERATOR(pg_catalog.=) '{pg_catalog,public}'::pg_catalog.text",&[]));
+    assert_eq!(probe.query("SELECT co.conkey=ARRAY[1]::pg_catalog.int2[] FROM pg_catalog.pg_constraint co WHERE co.conrelid='public._sqlx_migrations'::pg_catalog.regclass AND co.contype='p'",&[]),
+        Err(fang_postgres::Error::Database(*b"P0385")));
+    assert_eq!(probe.transaction_status(),Some(fang_postgres::TransactionStatus::Idle));
+    probe.close().unwrap();
+    let checks=[PREFIX3[0],"SELECT pg_catalog.to_regclass('public.shadow_witness') IS NULL AS admitted"];
+    let applied=run(connect(),&migrations,3,4,LedgerStart::Existing,&checks).unwrap();
+    assert_eq!(applied.confirmed_prefix,4);assert!(!applied.created_ledger);
+    assert_eq!(check_prefix(connect(),&migrations),4);
+    assert!(flag(&mut admin,"SELECT pg_catalog.to_regclass('public.shadow_witness') IS NOT NULL AND (SELECT count(*)=4 FROM public._sqlx_migrations)",&[]));
+    wait_unlocked(&mut admin);
+    statement(&mut admin,"DROP OPERATOR public.= (pg_catalog.int2[],pg_catalog.int2[])");
+    statement(&mut admin,"DROP FUNCTION public.fixture_eq_int2array(pg_catalog.int2[],pg_catalog.int2[])");
+    assert!(flag(&mut admin,"SELECT pg_catalog.to_regprocedure('public.fixture_eq_int2array(smallint[],smallint[])') IS NULL",&[]));
+    assert_eq!(check_prefix(connect(),&migrations),4);
+    assert!(flag(&mut admin,"SELECT execution_time=-1 FROM public._sqlx_migrations WHERE version=3",&[]));
+    assert!(flag(&mut admin,"SELECT count(*)=1 AND bool_and(id=9 AND label='synthetic retained' AND flag IS NULL) FROM public.apply_rows",&[]));
+    admin.close().unwrap();
+    println!("Actual PG explicit migration apply: initialization, held lock, cancellation and rollback, ambiguous COMMIT, separate timing interruption, reconciled no-op and verified catalog-only shadow bypass");
+}

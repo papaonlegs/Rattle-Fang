@@ -1,0 +1,510 @@
+{
+  "status": "Pinned independent source/hash witness fixture only; no SQL execution or migration authorization. Exact contiguous manually reviewed spans, not a SQL parser proof.",
+  "upstream": {
+    "repository": "atuinsh/atuin",
+    "tag": "v18.29.0",
+    "commit": "d57805f70157da858c3d7fb6644315cc7720f1dc",
+    "path": "crates/atuin-server/src/db/postgres/migrations",
+    "license": "MIT"
+  },
+  "sqlx": {
+    "version": "0.9.1",
+    "checksum": "SHA384 exact UTF-8 bytes; no ignored characters",
+    "source_encoding": "ASCII subset of UTF-8 for all 22 pinned files",
+    "migration_type": "simple forward-only .sql",
+    "no_transaction_marker_count": 0,
+    "statement_span_semantics": "zero-based byte offsets [start,end), contiguous partition including leading comments, trailing comments/whitespace and final newline; every span contains exactly one top-level statement by source review; not a general SQL parser or execution proof"
+  },
+  "file_count": 22,
+  "span_count": 35,
+  "total_source_bytes": 9000,
+  "files": [
+    {
+      "filename": "20210425153745_create_history.sql",
+      "version": 20210425153745,
+      "description": "create history",
+      "git_blob_sha1": "2c2d17b0a6c5de2b07b85a5732d23bf9344ca1f8",
+      "sha384": "7d3e1f3e9368f759ef915806a1287c0821f9ded72cd502d63b05080663ced17f2d7e9e96992b02c82368c724fb466b96",
+      "bytes": 508,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 508,
+          "bytes": 508,
+          "sha384": "7d3e1f3e9368f759ef915806a1287c0821f9ded72cd502d63b05080663ced17f2d7e9e96992b02c82368c724fb466b96"
+        }
+      ]
+    },
+    {
+      "filename": "20210425153757_create_users.sql",
+      "version": 20210425153757,
+      "description": "create users",
+      "git_blob_sha1": "a25dcced64ac28834b52bb7b05aeeb68c6c251fd",
+      "sha384": "0153724d3ef07b533b5b56ff5baa2046d1c5bf4b3b63dbcb08d5f62c340ff29dbd059d6927277d6c24be0634259744a6",
+      "bytes": 464,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 292,
+          "bytes": 292,
+          "sha384": "f9fe1830a05dedb51ccd41d9b737cff1222509ebeb0f1eb4f6c8490e072b9949d5504402369f262230b807cb0d455763"
+        },
+        {
+          "ordinal": 2,
+          "start_byte": 292,
+          "end_byte_exclusive": 395,
+          "bytes": 103,
+          "sha384": "a92419bbed92b4c969166ee2e2d0ebd32b87ceeb6ec2dd2f8e321479a39775417ca7e213d67aed10d4005790f002d7fd"
+        },
+        {
+          "ordinal": 3,
+          "start_byte": 395,
+          "end_byte_exclusive": 464,
+          "bytes": 69,
+          "sha384": "47057ef72e46ccd57446d00ac98c0762de6fb87914df37a174be3d3488ec00ff7a42cdffb78945067aa4a93da117cb01"
+        }
+      ]
+    },
+    {
+      "filename": "20210425153800_create_sessions.sql",
+      "version": 20210425153800,
+      "description": "create sessions",
+      "git_blob_sha1": "c2fb65598adef50e2fdfcddb003b63615edf4a94",
+      "sha384": "46d63d2d291168cfdd93335197d11d745616722ab3ee7eba5500d9823805bf14f0d2fdaa400d8c26e521bbf03af7d12e",
+      "bytes": 139,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 139,
+          "bytes": 139,
+          "sha384": "46d63d2d291168cfdd93335197d11d745616722ab3ee7eba5500d9823805bf14f0d2fdaa400d8c26e521bbf03af7d12e"
+        }
+      ]
+    },
+    {
+      "filename": "20220419082412_add_count_trigger.sql",
+      "version": 20220419082412,
+      "description": "add count trigger",
+      "git_blob_sha1": "dd1afa88b6ed24c5279e9f2b06654d833328e719",
+      "sha384": "bc93c417ebdede14da2ea6f36cb1b85236130269e3dad85015fbae83b537906c64ea816eb179c87ed933b6b8a43c81ea",
+      "bytes": 1512,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 530,
+          "bytes": 530,
+          "sha384": "c5b7454faf84c6d235a21150dbcda13bb8796ded06912e823eff3bc5df1805ea8a039f603c7111534d13fd69483e7fa8"
+        },
+        {
+          "ordinal": 2,
+          "start_byte": 530,
+          "end_byte_exclusive": 1363,
+          "bytes": 833,
+          "sha384": "9584280ec369edde76c7a3265381fcc3e5fa45127c4b7f1a69185bb02335f2261be0cef788b5f5ddbc060939e10e3470"
+        },
+        {
+          "ordinal": 3,
+          "start_byte": 1363,
+          "end_byte_exclusive": 1512,
+          "bytes": 149,
+          "sha384": "5b41d87ad15b65ea91f5eb33ebeb9fb35192c910eee01625a450fdc782ba3d4aa740cb6628db3ab4b792b26598a9a240"
+        }
+      ]
+    },
+    {
+      "filename": "20220421073605_fix_count_trigger_delete.sql",
+      "version": 20220421073605,
+      "description": "fix count trigger delete",
+      "git_blob_sha1": "6198f30018cb1db6a7cf34cf62abafd7f63a895d",
+      "sha384": "e0fc267d4dc7d9ab41c0b71b5767a626f201803219c6e8886027f49d5a3f0a190d1caef249d1ebc7996509dbe7c4453e",
+      "bytes": 940,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 940,
+          "bytes": 940,
+          "sha384": "e0fc267d4dc7d9ab41c0b71b5767a626f201803219c6e8886027f49d5a3f0a190d1caef249d1ebc7996509dbe7c4453e"
+        }
+      ]
+    },
+    {
+      "filename": "20220421174016_larger-commands.sql",
+      "version": 20220421174016,
+      "description": "larger-commands",
+      "git_blob_sha1": "0ac4343399a92849bde785fab32f49e33180160a",
+      "sha384": "80ac896bad7d9551ee13e2782062f5080c2d16882fc4d40176e6e69a57ee28be05cec3d291568f696bf48defab575ed1",
+      "bytes": 188,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 188,
+          "bytes": 188,
+          "sha384": "80ac896bad7d9551ee13e2782062f5080c2d16882fc4d40176e6e69a57ee28be05cec3d291568f696bf48defab575ed1"
+        }
+      ]
+    },
+    {
+      "filename": "20220426172813_user-created-at.sql",
+      "version": 20220426172813,
+      "description": "user-created-at",
+      "git_blob_sha1": "a9138194e74bdbb8c8d21068829afebee447d224",
+      "sha384": "0244cb960b9ba25dc9577b74ff7fee4520a8744da4c6d05932a8dbfa5f5e43f5b355bb468b9262623536888f398e5fc8",
+      "bytes": 74,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 74,
+          "bytes": 74,
+          "sha384": "0244cb960b9ba25dc9577b74ff7fee4520a8744da4c6d05932a8dbfa5f5e43f5b355bb468b9262623536888f398e5fc8"
+        }
+      ]
+    },
+    {
+      "filename": "20220505082442_create-events.sql",
+      "version": 20220505082442,
+      "description": "create-events",
+      "git_blob_sha1": "57e16ec737006815568262479f2e4688d516badb",
+      "sha384": "35d2dc8f2efaf2cdef3da45fc6a234833ff38a8565f8950494b4d88cdfc7be2264d48445b7a86d72d42992be615778bb",
+      "bytes": 577,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 52,
+          "bytes": 52,
+          "sha384": "2286bdcbeae0ec9e0b2605f3e3bdb96160f546c358c660e30970fea282610621ce68820801da1fa082a1ad6ca58a3df7"
+        },
+        {
+          "ordinal": 2,
+          "start_byte": 52,
+          "end_byte_exclusive": 577,
+          "bytes": 525,
+          "sha384": "3306c30c69138cf191ebf5c37f77e2acf47e74b0baa11b2436aa38fade86ff2b6019b50d7f36c3609661dbb01dc447ec"
+        }
+      ]
+    },
+    {
+      "filename": "20220610074049_history-length.sql",
+      "version": 20220610074049,
+      "description": "history-length",
+      "git_blob_sha1": "b1c23016733712bece5d5a6f5a2393b2935ad76f",
+      "sha384": "acb6fdf4d3ad7d406395d483e6ca9872b30ff2f146dff125b8e345eb1829d30fc45793b1dd07c30ab338dc73ef3f6739",
+      "bytes": 78,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 78,
+          "bytes": 78,
+          "sha384": "acb6fdf4d3ad7d406395d483e6ca9872b30ff2f146dff125b8e345eb1829d30fc45793b1dd07c30ab338dc73ef3f6739"
+        }
+      ]
+    },
+    {
+      "filename": "20230315220537_drop-events.sql",
+      "version": 20230315220537,
+      "description": "drop-events",
+      "git_blob_sha1": "fe3cae170ce99db8934481c05be09b583e33d74f",
+      "sha384": "c6871daf29c4a47c3c43952bba53a0c1718cb9b1919185932948e04f605db1d1746079989173f26b732070713c5468f1",
+      "bytes": 48,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 48,
+          "bytes": 48,
+          "sha384": "c6871daf29c4a47c3c43952bba53a0c1718cb9b1919185932948e04f605db1d1746079989173f26b732070713c5468f1"
+        }
+      ]
+    },
+    {
+      "filename": "20230315224203_create-deleted.sql",
+      "version": 20230315224203,
+      "description": "create-deleted",
+      "git_blob_sha1": "9a9e6263fe024c1f0b07be923c38d84a28f0a396",
+      "sha384": "60dc5ce596629a1bb6a43363f131b257ca17e8fcad2307c240e492e9dfbb72360f78957a453878f30076177e607a36cb",
+      "bytes": 276,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 95,
+          "bytes": 95,
+          "sha384": "fd6aab14d9cc81a358d9aeec6a5a1c37e094b6a2e8fd541e238d346510842b21be83d3a2bccbc4940f41ef4c6117a763"
+        },
+        {
+          "ordinal": 2,
+          "start_byte": 95,
+          "end_byte_exclusive": 276,
+          "bytes": 181,
+          "sha384": "cc8a37bf3669490108c74950408f833050fc06ff4092b208cdc85330008f2d432bce9bd1d6d0fec02db82a9d427832f9"
+        }
+      ]
+    },
+    {
+      "filename": "20230515221038_trigger-delete-only.sql",
+      "version": 20230515221038,
+      "description": "trigger-delete-only",
+      "git_blob_sha1": "3d0bba528bc5a32999e160b071fd61dc468c2ff1",
+      "sha384": "e4745dff3dd8fb6ff35853d109b28cff91b894c666c8d6cda0288d9efbcef2ea6bd2440961324f7246fa87b72a90f691",
+      "bytes": 878,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 728,
+          "bytes": 728,
+          "sha384": "e63f6373f579186e8f541dc698e2e749e83ef9d698075dabc650ee7980b33cdd21cfed6df4a738fee56e6078ef691367"
+        },
+        {
+          "ordinal": 2,
+          "start_byte": 728,
+          "end_byte_exclusive": 878,
+          "bytes": 150,
+          "sha384": "57349b99ac211f94e5b04b80f609d765bba831b774ffa405c4f9533ea1070eced81115b00dc5eb983a32f0ebf21adca1"
+        }
+      ]
+    },
+    {
+      "filename": "20230623070418_records.sql",
+      "version": 20230623070418,
+      "description": "records",
+      "git_blob_sha1": "22437595f6b731c890e9cb3dca303167d1ac7b09",
+      "sha384": "3b0eff44d4160c24c66acd9e97af0e63e7752ae57dbfc3eedea86fa4a1fe89d55a945efdcfefb856e051843296d5ba87",
+      "bytes": 902,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 902,
+          "bytes": 902,
+          "sha384": "3b0eff44d4160c24c66acd9e97af0e63e7752ae57dbfc3eedea86fa4a1fe89d55a945efdcfefb856e051843296d5ba87"
+        }
+      ]
+    },
+    {
+      "filename": "20231202170508_create-store.sql",
+      "version": 20231202170508,
+      "description": "create-store",
+      "git_blob_sha1": "ffb579662ef0b1f1ad989f3f230646459537e74e",
+      "sha384": "98d8e478cbe6a617cde51d44b04d7587f9025fad97ec6ce0a6b06e0d5ecb57fb10c81404262e47e5c3df8c6561ca343c",
+      "bytes": 929,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 929,
+          "bytes": 929,
+          "sha384": "98d8e478cbe6a617cde51d44b04d7587f9025fad97ec6ce0a6b06e0d5ecb57fb10c81404262e47e5c3df8c6561ca343c"
+        }
+      ]
+    },
+    {
+      "filename": "20231203124112_create-store-idx.sql",
+      "version": 20231203124112,
+      "description": "create-store-idx",
+      "git_blob_sha1": "56d671458511e98ecea12fe66bb0708b686c3756",
+      "sha384": "200481a2d7fb5c0746480b5c16a02d5d26fe0682f24322b6c5066663465bbf6bb40f0170128865298e0a8566ccfdf962",
+      "bytes": 96,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 96,
+          "bytes": 96,
+          "sha384": "200481a2d7fb5c0746480b5c16a02d5d26fe0682f24322b6c5066663465bbf6bb40f0170128865298e0a8566ccfdf962"
+        }
+      ]
+    },
+    {
+      "filename": "20240108124837_drop-some-defaults.sql",
+      "version": 20240108124837,
+      "description": "drop-some-defaults",
+      "git_blob_sha1": "ad2af5a1fbf0364c90944e4ca72347e89c3031e8",
+      "sha384": "d4a1edd71bb5723262c55075343d170cd289770331cfe76c623c4d158cfe36ace402e6afa74fa224094d1f322d0f9f2a",
+      "bytes": 212,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 83,
+          "bytes": 83,
+          "sha384": "2ebdbf1563e948c51287919369b9ed9981a59804ffb79461bd92da7ea0d5664e29b72472afd8d3a41d97e6e2b85b5b31"
+        },
+        {
+          "ordinal": 2,
+          "start_byte": 83,
+          "end_byte_exclusive": 139,
+          "bytes": 56,
+          "sha384": "8e9f8528b00b648d6b0a26671df129b54f279b5912c47de53b210ea142cce828cb29ad43d028ff09fc5c3900e85094b9"
+        },
+        {
+          "ordinal": 3,
+          "start_byte": 139,
+          "end_byte_exclusive": 212,
+          "bytes": 73,
+          "sha384": "cb5653738bb53f98f97ba854f5130018e382f48e2ef9d494652161dd18c98bb4c12046204c5b7e9c61dcfa8fd83d5744"
+        }
+      ]
+    },
+    {
+      "filename": "20240614104159_idx-cache.sql",
+      "version": 20240614104159,
+      "description": "idx-cache",
+      "git_blob_sha1": "76425ed7bcd29bf88460c5caadf887c281d771d8",
+      "sha384": "add49c13aa99c74e4a85a8114ca316959f421957b73b53052c308e712525d65f274553616c5278cfd419d5da458ce296",
+      "bytes": 119,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 119,
+          "bytes": 119,
+          "sha384": "add49c13aa99c74e4a85a8114ca316959f421957b73b53052c308e712525d65f274553616c5278cfd419d5da458ce296"
+        }
+      ]
+    },
+    {
+      "filename": "20240621110731_user-verified.sql",
+      "version": 20240621110731,
+      "description": "user-verified",
+      "git_blob_sha1": "6eba02ec0d77016d6bf08608f611708b61ac0325",
+      "sha384": "9f503f4831664b0071ebc1e17abbb747c981fbc1c24b6eadbf4bc31fc4f96bc57ed2d9283aae0856f351c55afc9fa760",
+      "bytes": 245,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 72,
+          "bytes": 72,
+          "sha384": "8a94ddd448fb02e67635dd314e6ef36a84b8ac8352b582c3ab5f191bea1fea22ac9a8e694f225d1a7e33f20536536228"
+        },
+        {
+          "ordinal": 2,
+          "start_byte": 72,
+          "end_byte_exclusive": 245,
+          "bytes": 173,
+          "sha384": "a4faacd4d14aa6f5c0c17db799961d98c26bdd1aade50a53969ca927b8c9c8a007a7f364036290ec9e92eb0b0846baa5"
+        }
+      ]
+    },
+    {
+      "filename": "20240702094825_idx_cache_index.sql",
+      "version": 20240702094825,
+      "description": "idx cache index",
+      "git_blob_sha1": "d1a7b19436796c8da63ade1a66bba56ae5a317ca",
+      "sha384": "4eb75d43a376d60d6e618b1a95b1056200a937cbf7d27eb9b6877cf8dfe780f57b95ee0ce178302f6ce6a429b23c701f",
+      "bytes": 81,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 81,
+          "bytes": 81,
+          "sha384": "4eb75d43a376d60d6e618b1a95b1056200a937cbf7d27eb9b6877cf8dfe780f57b95ee0ce178302f6ce6a429b23c701f"
+        }
+      ]
+    },
+    {
+      "filename": "20260127000000_remove-email-verification.sql",
+      "version": 20260127000000,
+      "description": "remove-email-verification",
+      "git_blob_sha1": "15309920506980c500524e07de258185bea6241c",
+      "sha384": "39337ec51ce98c41f899f6ddcfca0a54fbac859ec3d57d044112449be9d1b42111282c633660226b51d5864aaf82244f",
+      "bytes": 99,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 45,
+          "bytes": 45,
+          "sha384": "992eeb482ac448d2322f43ceadc552ce8cea14789fbbec2ba02c58eddd16c225b0b40c6964e4e6f9265c5fa7c28579d8"
+        },
+        {
+          "ordinal": 2,
+          "start_byte": 45,
+          "end_byte_exclusive": 99,
+          "bytes": 54,
+          "sha384": "42306be26df01b6ec1ad3cf2515dac4f398b02b408a1b8acba345694df89d95115d4b13394422fecbce3b59bd8045f0e"
+        }
+      ]
+    },
+    {
+      "filename": "20260827000000_drop-store-idx-cache.sql",
+      "version": 20260827000000,
+      "description": "drop-store-idx-cache",
+      "git_blob_sha1": "b0ddaca4e1b20a3b81708457f0bf38d989c21908",
+      "sha384": "dd1111eec82d30239c2b6698e75d8abdc75db0ad8c03b364da22a03cd26bc74635c7f35d83eb756c22e0910934f4b834",
+      "bytes": 38,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 38,
+          "bytes": 38,
+          "sha384": "dd1111eec82d30239c2b6698e75d8abdc75db0ad8c03b364da22a03cd26bc74635c7f35d83eb756c22e0910934f4b834"
+        }
+      ]
+    },
+    {
+      "filename": "20260828000000_drop-history-count-trigger.sql",
+      "version": 20260828000000,
+      "description": "drop-history-count-trigger",
+      "git_blob_sha1": "bd258d62ef85fa064030b2020b160cf36af3537b",
+      "sha384": "ca6231ad23a6b873b81729bd8b68cc1e13602b0233dd5c0c2a21d950e36b73baa0feb1198da2f9b810632f2f27b07c3b",
+      "bytes": 597,
+      "no_transaction": false,
+      "spans": [
+        {
+          "ordinal": 1,
+          "start_byte": 0,
+          "end_byte_exclusive": 503,
+          "bytes": 503,
+          "sha384": "459956a08dfcd096dbd5ea6fe6f3782f4ff4653c6c7e5eb824aac618519939fc52cce98ec3c4bcd5b34ae4214b540abf"
+        },
+        {
+          "ordinal": 2,
+          "start_byte": 503,
+          "end_byte_exclusive": 549,
+          "bytes": 46,
+          "sha384": "dc1d95a4682c0cfd613eaca761a91b8f7891cdb02470e579278d88fb5b607318a50703a4cb6d4e804007c51fa61a1781"
+        },
+        {
+          "ordinal": 3,
+          "start_byte": 549,
+          "end_byte_exclusive": 597,
+          "bytes": 48,
+          "sha384": "39667b5add56240783525b651dcbda5929eaa8d4c5d3735f8cca66282c3fb0aa784ef1c6c05c5988b60b51263c37fb70"
+        }
+      ]
+    }
+  ]
+}

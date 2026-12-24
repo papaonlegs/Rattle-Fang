@@ -1,0 +1,18 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb
+from std.Bool use cond, ◌&&◌
+
+abbrev pub encode_symbol : ℕ → Option ℕ
+encode_symbol value =
+    cond (leb value 25) (Some (value + 65))
+        (cond (leb value 51) (Some (value - 26 + 97))
+            (cond (leb value 61) (Some (value - 52 + 48))
+                (cond (eqb value 62) (Some 45) (cond (eqb value 63) (Some 95) None))))
+
+abbrev pub decode_symbol : ℕ → Option ℕ
+decode_symbol byte =
+    cond (leb 65 byte && leb byte 90) (Some (byte - 65))
+        (cond (leb 97 byte && leb byte 122) (Some (byte - 97 + 26))
+            (cond (leb 48 byte && leb byte 57) (Some (byte - 48 + 52))
+                (cond (eqb byte 45) (Some 62) (cond (eqb byte 95) (Some 63) None))))

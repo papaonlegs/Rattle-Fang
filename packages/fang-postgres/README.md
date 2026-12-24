@@ -22,6 +22,32 @@ The [phase contracts](src/protocol.rt) check the [ordinary response table](specs
 
 The [evidence matrix](../../docs/GUARANTEES.md) separates these contracts from the peer and backend checks. The driver must dispatch the actual tags and validated fields, pass the measured elapsed time from the same clock and send each request once. The transport must honor buffer and count semantics and return control. A timeout cannot interrupt arbitrary code or guarantee server cancellation.
 
+## Strict command acknowledgements
+
+Applications that must distinguish a synchronized command from an empty row result can opt into `Session::query_command_with_timeout(sql, parameters, expected_tag, expected_status, timeout)`. Use a trusted single SQL statement with typed Bind parameters, and the complete expected PostgreSQL command tag, including any numeric count. For example, on an authenticated idle session:
+
+```rust
+use fang_postgres::TransactionStatus;
+use std::time::Duration;
+
+let timeout = Duration::from_secs(2);
+let begin = session.query_command_with_timeout(
+    "BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, timeout)?;
+assert_eq!(begin.command.as_slice(), b"BEGIN");
+assert_eq!(begin.status, TransactionStatus::InTransaction);
+let end = session.query_command_with_timeout(
+    "ROLLBACK", &[], b"ROLLBACK", TransactionStatus::Idle, timeout)?;
+assert_eq!(end.command.as_slice(), b"ROLLBACK");
+```
+
+The expected tag is nonempty, at most 63 bytes (the PostgreSQL 17 [completion tag buffer](https://github.com/postgres/postgres/blob/REL_17_6/src/include/tcop/cmdtag.h) includes its final NUL), starts with an uppercase ASCII letter and contains only uppercase ASCII letters, decimal digits and single internal spaces. This is a bounded token policy, not a catalog of SQL commands or SQL authorization. The requested successful ReadyForQuery state must be Idle or InTransaction; a failed transaction is reported only through the error path. Invalid local arguments are rejected without sending a request. There is no inferred command tag, SQL interpolation, automatic retry, pool/lease method or change to ordinary `query`, `QueryResult`, `begin`, `commit`, `rollback` or pool reset behavior.
+
+The opt-in path uses the same protected extended-query phase decoder and deadline. It rejects RowDescription (including zero columns), DataRow, EmptyQueryResponse, a malformed or mismatched CommandComplete and extra ordinary messages before the first valid ReadyForQuery. A successful `CommandResult` contains the exact received command tag and synchronized transaction state. The terminal NoData discriminator is checked, not inferred from empty vectors. A malformed response, wrong tag or wrong successful ReadyForQuery closes the session; no replay or recovery query is sent. The method does not attempt to predict or read arbitrary bytes arriving after ReadyForQuery, which is the protocol synchronization boundary. Notices and ParameterStatus retain their ordinary validated handling.
+
+A nonfatal ErrorResponse followed by valid ReadyForQuery can return `Error::Database` with the actual Idle, InTransaction or Failed state, including a deferred error after CommandComplete. This is not a successful command result. Inspect `transaction_status()` and explicitly roll back when appropriate. For a COMMIT without a successful acknowledgement, discard the session and resolve the outcome independently before any further application action; never infer commit, automatically retry or replay the transaction. A timeout, partial read/write, malformed/fatal response, transport failure or deadline violation retires the stream. Closing the transport does not guarantee server-side cancellation or rollback, and a caller-supplied transport must actually return control and close on drop.
+
+The source adds scalar contracts for permitted response tags, tag length/equality, admissible success state and terminal acknowledgement, and a session publication/retirement contract for the checked result. They reuse the existing phase, stream and deadline contracts. The proposed native, independently scripted peer, PostgreSQL 17.6 and separate application/secure-adapter fixtures check actual dispatch, exact tags, successful and failed states, no replay, truncation and deadlines. Exact hosted results must be recorded after the candidate runs; the historical session and pool evidence below does not establish this new method or SQLx migration execution. Tracked by [#490](https://github.com/hvckfy/Rattle-Fang/issues/490), prerequisite of [#385](https://github.com/hvckfy/Rattle-Fang/issues/385).
+
 ## Pool accounting and reset
 
 The [mutex-protected state](src/slots.rt) holds the idle sessions. Its live count is the length of that list plus leases plus outstanding connection attempts. A checkout either takes the last idle session, reserves one of the 1–32 slots or waits. The same checkout deadline covers every wait, connection startup and the decision to grant the lease. The configured operation timeout can shorten the connector budget. The pool does not hold the mutex across connector calls or queries.
@@ -44,6 +70,7 @@ The [independent Fang application consumer](tests/fang-consumer/app_example.rt) 
 | Result rows | 1024 |
 | Columns and parameters | 128 |
 | SQL bytes | 64 KiB |
+| Opt-in command tag | 1–63 bytes, bounded uppercase ASCII token |
 | Startup identity string | 63 bytes |
 | Operation and checkout timeouts | greater than zero, at most 60 s |
 | Pool slots | 1–32 |

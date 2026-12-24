@@ -1,0 +1,56 @@
+#![dialect(Rust)]
+
+use fang_migrate::{apply, plan, Error, Manifest};
+use fang_postgres::{Connection, Field, Parameter};
+use std::time::Duration;
+
+fn connect() -> Connection {
+    Connection::connect_loopback_trust(15432,"fang","fang",Duration::from_secs(5)).unwrap()
+}
+
+fn exists(db:&mut Connection, qualified:&str) -> bool {
+    db.query("SELECT pg_catalog.to_regclass($1::text) IS NOT NULL",&[Parameter::Text(qualified)]).unwrap().rows==vec![vec![Field::Bool(true)]]
+}
+
+const ROOT:&str="fang-migrate-v1\n1 create first_table id i32\n2 add first_table name text\n";
+const FAILURE:&str="fang-migrate-v1\n1 create first_table id i32\n2 add missing_table name text\n";
+const APPEND_FAILURE:&str="fang-migrate-v1\n1 create first_table id i32\n2 add first_table name text\n3 create second_table n i64\n4 add missing_table nope text\n";
+
+fn main() {
+    let mut db=connect();
+    let mut other=connect();
+    assert_eq!(db.query("SELECT current_setting('server_version_num')::int4",&[]).unwrap().rows,vec![vec![Field::I32(170006)]]);
+    db.query("SET default_transaction_isolation = 'repeatable read'",&[]).unwrap();
+    let root=Manifest::parse(ROOT).unwrap();
+    assert_eq!(plan(&mut db,&root).unwrap(),vec![1,2]);
+    assert!(!exists(&mut db,"public.__fang_migrations"));
+    assert!(!exists(&mut db,"public.first_table"));
+    assert_eq!(apply(&mut db,&Manifest::parse(FAILURE).unwrap()),Err(Error::Backend));
+    assert!(!exists(&mut db,"public.__fang_migrations"));
+    assert!(!exists(&mut db,"public.first_table"));
+    other.begin().unwrap();
+    assert_eq!(other.query("SELECT pg_catalog.pg_try_advisory_xact_lock(1178685005,1)",&[]).unwrap().rows,vec![vec![Field::Bool(true)]]);
+    assert_eq!(apply(&mut db,&root),Err(Error::Busy));
+    other.rollback().unwrap();
+    assert_eq!(apply(&mut db,&root).unwrap(),vec![1,2]);
+    assert!(plan(&mut db,&root).unwrap().is_empty());
+    assert!(apply(&mut db,&root).unwrap().is_empty());
+    assert!(exists(&mut db,"public.first_table"));
+    db.query("INSERT INTO public.first_table(id,name) VALUES ($1,$2)",&[Parameter::I32(7),Parameter::Text("sample")]).unwrap();
+    assert_eq!(db.query("SELECT id,name FROM public.first_table",&[]).unwrap().rows,vec![vec![Field::I32(7), Field::Text(b"sample".to_vec())]]);
+    assert_eq!(apply(&mut db,&Manifest::parse(APPEND_FAILURE).unwrap()),Err(Error::Backend));
+    assert!(!exists(&mut db,"public.second_table"));
+    let changed=Manifest::parse("fang-migrate-v1\n1 create first_table id i64\n2 add first_table name text\n").unwrap();
+    assert_eq!(plan(&mut db,&changed),Err(Error::Drift));
+    let shorter=Manifest::parse("fang-migrate-v1\n1 create first_table id i32\n").unwrap();
+    assert_eq!(apply(&mut db,&shorter),Err(Error::Drift));
+    db.begin().unwrap();
+    assert_eq!(plan(&mut db,&root),Err(Error::State));
+    db.rollback().unwrap();
+    // An altered history record prevents plan/apply; private migration bytes
+    // are not included in the error.
+    db.query("UPDATE public.__fang_migrations SET digest=$1 WHERE version=$2",&[Parameter::Bytes(&[0;32]),Parameter::I32(2)]).unwrap();
+    assert_eq!(apply(&mut db,&root),Err(Error::Drift));
+    db.close().unwrap(); other.close().unwrap();
+    println!("PostgreSQL 17.6 migration fixture passed");
+}

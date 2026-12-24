@@ -1,0 +1,86 @@
+name: Fang migration tool
+
+on:
+  pull_request:
+    paths:
+      - 'tools/fang-migrate/**'
+      - 'packages/fang-postgres/**'
+      - '.github/workflows/fang-migrate.yml'
+      - 'MODULE.bazel*'
+      - '.bazel*'
+  push:
+    branches: [master]
+    paths:
+      - 'tools/fang-migrate/**'
+      - 'packages/fang-postgres/**'
+      - '.github/workflows/fang-migrate.yml'
+      - 'MODULE.bazel*'
+      - '.bazel*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  postgres:
+    name: Migration proofs, CLI and PostgreSQL history
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Verify the standalone migration tool and manifest tests
+        working-directory: tools/fang-migrate
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:migrate //:postgres_fixture
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:manifest_test
+      - name: Start the pinned disposable PostgreSQL backend
+        env:
+          POSTGRES_IMAGE: postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3
+        run: |
+          docker pull "$POSTGRES_IMAGE"
+          docker run --detach --name fang-migrate-pg --publish 127.0.0.1:15432:5432 \
+            -e POSTGRES_USER=fang -e POSTGRES_DB=fang -e POSTGRES_HOST_AUTH_METHOD=trust "$POSTGRES_IMAGE"
+          timeout 90 bash -c 'until docker exec fang-migrate-pg pg_isready -h 127.0.0.1 -U fang -d fang; do sleep 1; done'
+      - name: Check database transactions, lock contention, repeatability and drift
+        working-directory: tools/fang-migrate
+        run: timeout 60 ./bazel-bin/postgres_fixture
+      - name: Exercise the CLI and check the recorded digest independently
+        working-directory: tools/fang-migrate
+        run: |
+          docker exec fang-migrate-pg createdb -U fang fang_cli
+          printf 'fang-migrate-v1\n1 create Books id i32\n2 add Books name text\n' > "$RUNNER_TEMP/manifest.txt"
+          cli() { timeout 30 ./bazel-bin/migrate "$1" --loopback-trust 15432 fang fang_cli "$RUNNER_TEMP/manifest.txt"; }
+          test "$(cli plan)" = 'plan: [1, 2]'
+          test "$(cli apply)" = 'apply: [1, 2]'
+          test "$(cli plan)" = 'plan: []'
+          test "$(cli apply)" = 'apply: []'
+          expected=$(printf 'fang-migrate-v1\n1 create Books id i32\n' | sha256sum | cut -d' ' -f1)
+          found=$(docker exec fang-migrate-pg psql -U fang -d fang_cli -Atc "SELECT pg_catalog.encode(digest, 'hex') FROM public.__fang_migrations WHERE version=1")
+          test "$expected" = "$found"
+      - name: Remove the disposable backend
+        if: always()
+        run: docker rm -f fang-migrate-pg || true
