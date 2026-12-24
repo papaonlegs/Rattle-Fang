@@ -1,12 +1,15 @@
 from Prim.Native.Nat use ℕ
 from Rattle.fang.specs use declared_length, port
-from Rattle.fang.specs.FieldLines use Accepted, Headers, Records, Step
-from Rattle.fang.specs.Framing use run
+from Rattle.fang.specs.Edges use Trimmed
+from Rattle.fang.specs.FieldLines use Accepted, Headers, Meaning, Records, Step
+from Rattle.fang.specs.Framing use admit, run
+from Rattle.fang.specs.LineBytes use field_value, method_token
 from Rattle.fang.types use protocol-framing-Field as Field, protocol-framing-Fields as Fields
 from RattleGenerated.Prelude use Some
-from std.Bool use Bool, false, true
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
-from std.Path use ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- Feed the admitted fields in wire order to the same run used by the
 -- one-framing, Host and upgrade theorems. Keep the old headers as a prefix.
@@ -22,15 +25,33 @@ pub prepend_line : (routed http11 upgrade : Bool) (line : List ℕ) (rest : List
     → Step declared_length port line routed http11 upgrade before next old more true
     → Stored routed http11 upgrade rest next after more new
     → Stored routed http11 upgrade (line ∷ rest) before after old new
-prepend_line routed http11 upgrade line rest before next after old more new step (fields, rows, stored) =
-    grind (append_assoc)
+prepend_line routed http11 upgrade line rest before next after old more new (inl (_, refused)) stored = grind only refused
+prepend_line routed http11 upgrade line rest before next after old more new (inr (name, raw, cut, read)) stored =
+    admitted (method_token name) (field_value raw) refl refl read
+  where
+    admitted : (token value : Bool) → method_token name ≡ token → field_value raw ≡ value
+        → cond (token && value)
+            ((kept : List ℕ) × Trimmed raw kept × (field : Field)
+                × Meaning declared_length port name raw kept field
+                × (admit routed http11 upgrade before field ≡ Some next)
+                × (true ≡ true → more ≡ old ++ [ (name, kept) ]))
+            (true ≡ false)
+        → Stored routed http11 upgrade (line ∷ rest) before after old new
+    admitted false value _ _ refused = grind only refused
+    admitted true false _ _ refused = grind only refused
+    admitted true true named visible (kept, trimmed, field, meaning, step, pushed) =
+        (field ∷ stored.0, (name, kept) ∷ stored.1,
+            (raw, cut, named, visible, trimmed, meaning, stored.2),
+            grind only (step, stored.3),
+            stored.4 ∙ ap (λ front. front ++ stored.1) (pushed refl)
+                ∙ append_assoc old [ (name, kept) ] stored.1)
 
 pub field_lines_in_order : (routed http11 upgrade : Bool) (lines : List (List ℕ))
     (before after : Fields) (old new : Headers)
     → Accepted declared_length port routed http11 upgrade lines before after old new
     → Stored routed http11 upgrade lines before after old new
 field_lines_in_order routed http11 upgrade [] before after old new done =
-    ([], [], grind (append-nil))
+    ([], [], (refl, refl), grind only done, grind only (done, append-nil old))
 field_lines_in_order routed http11 upgrade (line ∷ rest) before after old new (next, more, step, later) =
     prepend_line routed http11 upgrade line rest before next after old more new step
         (field_lines_in_order routed http11 upgrade rest next after more new later)
