@@ -91,6 +91,8 @@ The contracts tie the specification functions to the scanner. The theorems do no
 - `every_non_delimiter_byte_is_checked_in_a_target_and_a_field_value` checks each of the 254 bytes other than CR and LF in a target and in a field value, both alone and between visible characters in the field. It checks the decision, its position and the accepted bytes after trimming.
 - `line_errors_preserve_a_recognized_head_method` checks the `HEAD` flag and exact 400 response before and after the parser recognizes the method. `a_decided_head_refuses_further_bytes` pushes more bytes after rejection, completion and unsupported coding.
 
+[check_head_lines_proofs.py](../tests/check_head_lines_proofs.py) plants named mistakes in a copy of the committed scanner and sends each through the proof-enabled build, where the theorem of the library and the theorem of the library with its tests must both refuse it: at the contract of the changed method, at a theorem that states a limit as a number when only the constant changes, and at a named lemma when the code and the specification are wrong alike. The build must accept an equivalent scanner and the unchanged one. The [request-head lines workflow](../.github/workflows/head-lines.yml) runs it after checking that the verdicts of the protocol tests and of the exchange program were made without fallback and without axioms.
+
 Verification requires the proof-enabled Fang build and protocol tests on the exact head. The historical jobs above predate these contracts.
 
 ### Request-line and field bytes

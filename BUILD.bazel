@@ -8,4 +8,5 @@ rattle_library(
 rattle_test(
     name = "protocol_test",
     crate = ":fang",
+    fallback = False,
 )

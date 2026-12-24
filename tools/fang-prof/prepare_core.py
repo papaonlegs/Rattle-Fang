@@ -9,13 +9,24 @@ from pathlib import Path
 import subprocess
 import tarfile
 
+# The loop of `read_head` over one filled buffer: a run of line bytes through the checked scanner, then the byte
+# that ends a line or decides the head. HEAD_BUFFER spans the whole loop from outside, so it times runs and
+# delimiters together, and no clock runs inside the scanner.
+HEAD_LOOP = (
+    "        while input.next < input.end {\n"
+    "            input.next += head.run(&input.bytes[input.next..input.end]);\n"
+    "            if input.next == input.end { break; }\n"
+    "            let byte = input.bytes[input.next];\n"
+    "            input.next += 1;\n"
+    "            match head.push(byte) {"
+)
+
 # These spans intentionally overlap; each measures elapsed, not exclusive CPU.
 INJECTIONS = {
     "src/lib.rt": [
         ("fn fill<T: BufferedHttpTransport>(&mut self, stream: &mut T, timeout: Duration) -> Option<()> {",
          "SOCKET_FILL", "0"),
-        ("        while input.next < input.end {\n            let byte = input.bytes[input.next];\n            input.next += 1;\n            match head.push(byte) {",
-         "HEAD_BUFFER", "0"),
+        (HEAD_LOOP, "HEAD_BUFFER", "0"),
         ("config: &ServerConfig,\n    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {",
          "BODY_READ", "0"),
         ("        let count = stream.read_with_timeout(&mut request.body[offset..],\n            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;", "SOCKET_BODY_READ", "0"),
@@ -140,8 +151,8 @@ SPECIAL = {
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::RESUME, 0);"
     ),
     "HEAD_BUFFER": (
-        "        let _profile = crate::profile_meter::span(&crate::profile_meter::HEAD_BUFFER, input.end - input.next);\n        while input.next < input.end {\n"
-        "            let byte = input.bytes[input.next];\n            input.next += 1;\n            match head.push(byte) {"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::HEAD_BUFFER, input.end - input.next);\n"
+        + HEAD_LOOP
     ),
     "SOCKET_BODY_READ": (
         "        let count = {\n"

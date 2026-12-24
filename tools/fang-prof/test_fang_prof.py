@@ -200,11 +200,46 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_core.replace_once(text, "anchor", "span")
 
-    def test_head_buffer_span_is_outside_byte_loop(self):
-        replacement = prepare_core.SPECIAL["HEAD_BUFFER"]
-        self.assertLess(replacement.index("profile_meter::span"),
-                        replacement.index("while input.next < input.end"))
-        self.assertEqual(replacement.count("profile_meter::span"), 1)
+    def test_head_buffer_span_is_outside_the_head_loop(self):
+        anchors = [anchor for anchor, stage, _ in prepare_core.INJECTIONS["src/lib.rt"] if stage == "HEAD_BUFFER"]
+        self.assertEqual(anchors, [prepare_core.HEAD_LOOP])
+        # The copy differs from the source by one line, and that line stands before the loop.
+        span = ("        let _profile = crate::profile_meter::span(&crate::profile_meter::HEAD_BUFFER, "
+                "input.end - input.next);\n")
+        self.assertEqual(prepare_core.SPECIAL["HEAD_BUFFER"], span + prepare_core.HEAD_LOOP)
+        self.assertEqual([line.strip() for line in prepare_core.HEAD_LOOP.split("\n")], [
+            "while input.next < input.end {",
+            "input.next += head.run(&input.bytes[input.next..input.end]);",
+            "if input.next == input.end { break; }",
+            "let byte = input.bytes[input.next];",
+            "input.next += 1;",
+            "match head.push(byte) {",
+        ])
+
+    def test_head_loop_is_instrumented_once_and_the_scanner_never(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "src/lib.rt").read_text()
+        reader = source[source.index("fn read_head<"):source.index("fn read_body<")]
+        # The exact loop stands once in the source, in `read_head`, with its one run and one push.
+        self.assertEqual(source.count(prepare_core.HEAD_LOOP), 1)
+        self.assertEqual(reader.count(prepare_core.HEAD_LOOP), 1)
+        self.assertEqual((reader.count("head.run("), reader.count("head.push(")), (1, 1))
+        prepared = prepare_core.replace_once(source, prepare_core.HEAD_LOOP, prepare_core.SPECIAL["HEAD_BUFFER"])
+        self.assertEqual(prepared.count("profile_meter::HEAD_BUFFER"), 1)
+        self.assertEqual(len(prepared.splitlines()), len(source.splitlines()) + 1)
+        self.assertLess(prepared.index("profile_meter::HEAD_BUFFER"), prepared.index("head.run("))
+        # A loop of another shape is refused, not left without its span: the former byte-only loop, and a
+        # second copy of the present one.
+        former = prepare_core.HEAD_LOOP.replace(
+            "            input.next += head.run(&input.bytes[input.next..input.end]);\n"
+            "            if input.next == input.end { break; }\n", "")
+        self.assertNotEqual(former, prepare_core.HEAD_LOOP)
+        for text in (source.replace(prepare_core.HEAD_LOOP, former), source + prepare_core.HEAD_LOOP):
+            with self.assertRaises(ValueError):
+                prepare_core.replace_once(text, prepare_core.HEAD_LOOP, prepare_core.SPECIAL["HEAD_BUFFER"])
+        # No span goes into the checked scanner or any other module below `src/protocol/`.
+        targets = set(prepare_core.INJECTIONS) | set(prepare_core.LOGICAL_COUNTERS)
+        self.assertEqual([path for path in targets if path.startswith("src/protocol/")], [])
 
     def test_body_socket_span_wraps_read_once(self):
         replacement = prepare_core.SPECIAL["SOCKET_BODY_READ"]
