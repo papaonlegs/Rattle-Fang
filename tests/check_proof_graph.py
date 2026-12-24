@@ -38,12 +38,24 @@ Of every file that a chain names it requires:
 
 What the action that writes the hashes reads is not examined.
 
-With `--record` it writes what it bound: the ten actions with their commands
-and the files of the chain that each reads, and the makers of the compiler
-and the logic. That is the record to keep, in place of the whole graph.
+With `--record` it writes what it bound, and no command. For each of the ten
+actions the record has the count and the SHA-256 of its whole command, how
+often each flag occurs, and what the checker compared with an expected value:
+the target, the kind of action, the crate, and the output, root, sources,
+compiler, logic and earlier files of the chain, each as a path below the
+output directory or the workspace with the id of the artifact in the graph.
+It also has the makers of the compiler and the logic (the repository of
+each, and the target and kind of action where the checker names them), the
+count and SHA-256 of each kind of step's logic roots, the SHA-256 of the graph, the head and
+the base commit, and the pinned versions that the workflow gives. A value
+that the checker did not compare, such as the value of another flag, a logic
+root's name, the name of the build configuration, the target that made the
+compiler or an environment variable, is in a digest or nowhere. The record is
+refused if any text in it is not a name, a label, a flag or a relative path.
+That is the record to keep, in place of the whole graph.
 
 Which commit the compiler's repository is at is not in the graph: the
-workflow pins it.
+workflow pins it and gives it to the record.
 """
 import argparse
 import collections
@@ -51,6 +63,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 
 
 # One produced file of a chain: its path below the output directory; the only
@@ -99,6 +112,44 @@ LOGIC = {
     False: {"--checked-logic": ("bazel/checked_logic", "//bazel:checked_logic", "RattleLogic"),
             "--logic-hashes": ("bazel/logic.hashes", "//bazel:logic", None)},
 }
+
+
+# What the record may keep as text: a label, a flag, or a name or relative path.
+RECORD_FORMAT = "fang-proof-chains-2"
+NAMES = r"[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*"
+KEPT = re.compile(rf"(?:@@[A-Za-z0-9_+.-]+)?//(?:{NAMES})?:{NAMES}|--[a-z-]+=?|{NAMES}")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def digest(words):
+    """One SHA-256 of a list of words: each in UTF-8, followed by a zero byte."""
+    found = hashlib.sha256()
+    for word in words:
+        found.update(word.encode("utf-8") + b"\0")
+    return found.hexdigest()
+
+
+def scrubbed(value, place="the record"):
+    """The value as the record may keep it: counts, and text that is a name, a label, a flag or a relative path.
+
+    Anything else is refused, without repeating it.
+    """
+    if isinstance(value, dict):
+        return {scrubbed(key, place): scrubbed(item, f"{place}, {key}") for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrubbed(item, place) for item in value]
+    if value is None or isinstance(value, int):
+        return value
+    if (not isinstance(value, str) or len(value) > 200 or not KEPT.fullmatch(value)
+            or ".." in value.split("/")):
+        raise AssertionError(f"{place} would keep text that is not a name, a label, a flag or a relative path")
+    return value
+
+
+def commit(value, what):
+    if not COMMIT.fullmatch(value or ""):
+        raise AssertionError(f"the {what} of the record is not a full commit id")
+    return value
 
 
 def chains(code, specs, proofs, root="src/lib.rt", harness="protocol_test_harness",
@@ -341,6 +392,12 @@ def check_chain(graph, links, shared):
     if any(base(path) == base(verdict.output) + ".axioms" for path in graph.paths.values()):
         raise AssertionError(f"declared axiom ledger of {verdict.output}")
 
+    def at(identifier, **more):
+        """A file as the record keeps it: its path below the output directory or the workspace, and its id."""
+        path = graph.paths[identifier]
+        return {"path": path[len(directory) + 1:] if path.startswith(directory + "/") else path,
+                "id": identifier, **more}
+
     produced, record = {}, []
     for link in links:
         # Another configuration may not produce a file of the chain either.
@@ -377,8 +434,9 @@ def check_chain(graph, links, shared):
         for what, (place, _, _) in LOGIC[link.command == "verdict"].items():
             if tools[what][0] != f"{directory}/external/{COMPILER_REPOSITORY}/{place}":
                 raise AssertionError(f"{link.output} does not take the {what} of its step: {tools[what][0]}")
+        bound = {}
         for what, (path, kind) in tools.items():
-            tool = graph.only_artifact(path, what)
+            tool = bound[what] = graph.only_artifact(path, what)
             read_by_id(graph, inputs, tool, f"the {what} of {link.output}")
             named_once(graph, arguments, tool, f"the {what} of {link.output}")
             if shared.setdefault((what, kind), tool) != tool:
@@ -399,12 +457,19 @@ def check_chain(graph, links, shared):
         print(f"{link.owner}: {link.mnemonic} -> {graph.paths[identifier]}; {len(arguments)} arguments; reads "
               + (", ".join(reads + link.beside) or "no earlier file of its chain")
               + (" and " + ", ".join(source for _, source in link.sources) if link.sources else ""), flush=True)
+        # What was compared with an expected value, and the digest of the rest. No command is kept.
         record.append({
-            "output": graph.paths[identifier], "owner": link.owner, "mnemonic": link.mnemonic,
-            "arguments": arguments, "compiler": tools["compiler"][0],
-            "checked_logic": tools["--checked-logic"][0], "logic_hashes": tools["--logic-hashes"][0],
-            "reads": [graph.paths[produced[name]] for name in reads + link.beside],
-            "root": link.root, "sources": [source for _, source in link.sources]})
+            "output": at(identifier), "owner": link.owner, "mnemonic": link.mnemonic, "step": link.command,
+            "crate": link.crate, "arguments": {"count": len(arguments), "sha256": digest(arguments)},
+            "flags": dict(sorted(collections.Counter(flag for flag, _ in options).items())),
+            "compiler": at(bound["compiler"]), "checked_logic": at(bound["--checked-logic"]),
+            "logic_hashes": at(bound["--logic-hashes"]),
+            "logic_roots": {"count": len(roots), "sha256": digest(roots)},
+            "root": at(graph.only_artifact(link.root, "a root")) if link.root else None,
+            "reads": [at(produced[name], **{"as": flag or "word"}) for flag, name in link.reads]
+                     + [at(produced[name], **{"as": "input"}) for name in link.beside],
+            "sources": [at(graph.only_artifact(source, "a source"), **{"as": flag or "input"})
+                        for flag, source in link.sources]})
     return record
 
 
@@ -431,7 +496,12 @@ def check_tools(graph, shared):
                     or (mnemonic and action["mnemonic"] != mnemonic)):
                 raise AssertionError(
                     f"the {key[0]} is not made by its target: {path}, {graph.owner(action)} ({action['mnemonic']})")
-        made[tool] = {"path": path, "owner": graph.owner(action), "mnemonic": action["mnemonic"]}
+        # The record keeps of a maker what was compared: its repository always, its target and its kind of
+        # action where the table above names them. The lines below print the rest, which the record does not keep.
+        made[tool] = {"path": path, "id": tool, "repository": repository,
+                      "said": (graph.owner(action), action["mnemonic"])}
+        if key[0] != "compiler":
+            made[tool] |= {"owner": graph.owner(action)} | ({"mnemonic": mnemonic} if mnemonic else {})
     if sorted(row["path"] for row in made.values()) != sorted([compiler, *pinned]):
         raise AssertionError("the chains do not use the compiler and both logics with their hashes")
     for kind in sorted({key[1] for key in tools if key[0] == "--checked-logic"}):
@@ -444,8 +514,9 @@ def check_tools(graph, shared):
             raise AssertionError(f"the checked logic of {kind} was not checked against its hashes")
     made = sorted(made.values(), key=lambda row: row["path"])
     for row in made:
-        print(f"{row['path']}, made by {row['owner']} ({row['mnemonic']})", flush=True)
-    return made
+        print(f"{row['path']}, made by {row['said'][0]} ({row['said'][1]})", flush=True)
+    return [{key: value for key, value in row.items() if key != "said"} | {"path": row["path"][len(directory) + 1:]}
+            for row in made]
 
 
 def check(graph, wanted):
@@ -456,8 +527,26 @@ def check(graph, wanted):
     print(f"checked {' and '.join(wanted)}: every file by artifact id below {shared['directory']}, each flag "
           "without a value the number of times its step needs, the logic of each step, known flags with their "
           "values only, none of " + ", ".join(FORBIDDEN) + ", and no declared axiom ledger", flush=True)
-    return {"directory": shared["directory"], "chains": bound, "tools": tools, "refused_flags": list(FORBIDDEN),
-            "actions_in_graph": len(graph.actions)}
+    # Of the output directory only the form is checked, so the record has the paths below it and not its name.
+    return scrubbed({"format": RECORD_FORMAT, "chains": bound, "tools": tools, "refused_flags": list(FORBIDDEN),
+                     "actions_in_graph": len(graph.actions)})
+
+
+def checked_out():
+    """The commit of the checkout that this file is in."""
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1], check=True,
+                          stdout=subprocess.PIPE, text=True, timeout=60).stdout.strip()
+
+
+def whole_record(found, raw, head, base, pins, checkout):
+    """The record to keep: what was bound, the graph it was read from, the two commits and the pinned versions."""
+    if commit(head, "head") != checkout:
+        raise AssertionError("the head of the record is not the commit that is checked out")
+    toolchain = dict(pin.partition("=")[::2] for pin in pins)
+    if len(toolchain) != len(pins) or not all(toolchain.values()):
+        raise AssertionError("each pinned version is given once, as NAME=VERSION")
+    return scrubbed(found | {"head": head, "base": commit(base, "base"), "toolchain": toolchain,
+                             "graph_sha256": hashlib.sha256(raw).hexdigest()})
 
 
 def parser(description):
@@ -466,7 +555,11 @@ def parser(description):
     result.add_argument("--code", action="append", default=[], required=True)
     result.add_argument("--spec", action="append", default=[], required=True)
     result.add_argument("--proof", action="append", default=[], required=True)
-    result.add_argument("--record", type=Path, help="write the bound actions and tools here, as JSON")
+    result.add_argument("--record", type=Path, help="write what was bound here, as JSON, without any command")
+    result.add_argument("--head", help="with --record: the commit that is checked out")
+    result.add_argument("--base", help="with --record: the commit that the head is compared with")
+    result.add_argument("--toolchain", action="append", default=[], metavar="NAME=VERSION",
+                        help="with --record: a pinned version to name in it")
     return result
 
 
@@ -476,5 +569,5 @@ if __name__ == "__main__":
     found = check(json.loads(raw.decode("utf-8")), chains(args.code, args.spec, args.proof))
     if args.record:
         # The record names the graph it was read from, which is not kept.
-        found["graph_sha256"] = hashlib.sha256(raw).hexdigest()
-        args.record.write_text(json.dumps(found, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        whole = whole_record(found, raw, args.head, args.base, args.toolchain, checked_out())
+        args.record.write_text(json.dumps(whole, indent=1, sort_keys=True) + "\n", encoding="utf-8")
