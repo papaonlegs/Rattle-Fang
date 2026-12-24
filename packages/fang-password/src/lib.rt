@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+
+//! Optional fixed Argon2id password profile. This is bounded synchronous
+//! cryptographic work, not an HTTP worker, session store or login policy.
+mod ffi;
+mod phc;
+mod policy;
+#[cfg(test)]
+mod tests;
+
+use fang_tls_openssl::{cleanse, constant_time_eq, random_fill};
+use std::sync::Mutex;
+
+pub const MAX_PASSWORD_BYTES: usize = 1024;
+pub const PHC_BYTES: usize = 97;
+pub const MEMORY_KIB: u32 = 19_456;
+pub const MAX_ACTIVE: u32 = 8;
+
+/// No untrusted input or provider diagnostic is carried in these errors.
+/// The application should map them to its non-enumerating authentication
+/// and availability policy rather than return distinctions to a peer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error { PasswordTooLong, InvalidHash, InvalidConfig, Busy, Unavailable, Backend }
+
+/// The stored verifier, never a password. No Debug/Display or implicit copy.
+/// Applications must keep the bytes private and control their storage.
+pub struct PasswordHash([u8; PHC_BYTES]);
+
+impl PasswordHash {
+    pub fn as_bytes(&self) -> &[u8; PHC_BYTES] { &self.0 }
+}
+impl Drop for PasswordHash {
+    fn drop(&mut self) { cleanse(&mut self.0); }
+}
+
+struct Tag([u8; 32]);
+impl Drop for Tag {
+    fn drop(&mut self) { cleanse(&mut self.0); }
+}
+
+struct State { active: u32, invalid: bool }
+
+/// A per-instance admission gate for a separately managed CPU-worker pool.
+/// There is no waiting work queue and no background task. Share one gate
+/// among the application's workers; creating additional gates adds budgets.
+pub struct PasswordGate {
+    capacity: u32,
+    state: Mutex<State>,
+}
+
+struct Permit<'a> { gate: &'a PasswordGate }
+
+impl PasswordGate {
+    /// Budget covers the algorithm's requested memory, not all provider or
+    /// process allocation. The caller must budget additional RSS and CPU.
+    pub fn new(max_active: u32, memory_budget_kib: u32) -> Result<Self, Error> {
+        let capacity = policy::admitted_limit(max_active, memory_budget_kib).ok_or(Error::InvalidConfig)?;
+        Ok(Self { capacity, state: Mutex::new(State { active: 0, invalid: false }) })
+    }
+
+    fn enter(&self) -> Result<Permit<'_>, Error> {
+        {
+            // Holds only the scalar state. No provider, randomness, I/O or
+            // queue wait under this mutex. Capacity exhaustion returns Busy.
+            let mut state = self.state.lock().unwrap();
+            if state.invalid { return Err(Error::Backend); }
+            state.active = policy::reserve(state.active, self.capacity).ok_or(Error::Busy)?;
+        }
+        Ok(Permit { gate: self })
+    }
+
+    /// Synchronously hash with a fresh provider-generated 16-byte salt.
+    /// Call on a dedicated bounded CPU worker, not a Fang request worker.
+    pub fn hash(&self, password: &[u8]) -> Result<PasswordHash, Error> {
+        policy::password_size(password.len()).ok_or(Error::PasswordTooLong)?;
+        let _permit = self.enter()?;
+        let mut salt = [0u8; 16];
+        random_fill(&mut salt).map_err(|_| Error::Backend)?;
+        let tag = derive(password, &salt)?;
+        phc::format(&salt, &tag)
+    }
+
+    /// Verify only this exact profile. Invalid/unknown PHC is an error
+    /// before entering the gate or invoking the KDF. A wrong password
+    /// yields false; a provider failure is never a successful verification.
+    pub fn verify(&self, password: &[u8], stored: &[u8]) -> Result<bool, Error> {
+        policy::password_size(password.len()).ok_or(Error::PasswordTooLong)?;
+        let parsed = phc::parse(stored)?;
+        let _permit = self.enter()?;
+        let actual = derive(password, &parsed.salt)?;
+        Ok(constant_time_eq(&actual.0, &parsed.tag.0))
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap();
+        match policy::release(state.active) {
+            Some(next) => state.active = next,
+            // On an inconsistent count prohibit subsequent operations.
+            None => state.invalid = true,
+        }
+    }
+}
+
+fn derive(password: &[u8], salt: &[u8; 16]) -> Result<Tag, Error> {
+    let mut tag = Tag([0; 32]);
+    match ffi::fang_password_argon2id_atuin(password, salt, &mut tag.0) {
+        0 => Ok(tag),
+        2 => Err(Error::Unavailable),
+        _ => Err(Error::Backend),
+    }
+}

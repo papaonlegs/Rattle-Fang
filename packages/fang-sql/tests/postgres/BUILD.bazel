@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "postgres_consumer",
+    root = "main.rt",
+    srcs = ["main.rt"],
+    deps = ["@fang_postgres//:fang_postgres", "@fang_sql//:fang_sql", "@fang_sql_postgres//:fang_sql_postgres", "@rattle//library/std"],
+)

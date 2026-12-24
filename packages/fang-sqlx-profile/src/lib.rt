@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+
+//! Pure bounded metadata and checksum-provider profile for PostgreSQL SQLx
+//! migrations. No SQL parser, database connection, provider, lock acquisition
+//! or migration executor. Deliberately separate from the additive tool.
+mod policy;
+
+pub const MAX_DATABASE_BYTES: usize = 63;
+pub const DIGEST_BYTES: usize = 48;
+pub const MAX_MIGRATIONS: usize = 64;
+pub const MAX_SPANS_PER_MIGRATION: usize = 64;
+pub const MAX_SOURCE_BYTES: usize = 65_536;
+pub const MAX_DESCRIPTION_BYTES: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    DatabaseName,
+    DigestWidth,
+    ManifestCount,
+    VersionOrder,
+    Description,
+    Source,
+    TransactionOptOut,
+    SpanCount,
+    SpanExtent,
+    DigestProvider,
+    SourceDigest,
+    SpanDigest,
+    LedgerLength,
+    DirtyLedger,
+    LedgerMismatch,
+    LedgerTiming,
+}
+
+/// A 48-octet digest value. Shape alone is not proof of SHA-384 computation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Digest384 { bytes: [u8; DIGEST_BYTES] }
+
+impl Digest384 {
+    pub fn from_bytes(bytes: [u8; DIGEST_BYTES]) -> Self { Self { bytes } }
+
+    pub fn try_from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        if !policy::digest_bytes(bytes.len()) { return Err(Error::DigestWidth); }
+        let mut out = [0u8; DIGEST_BYTES];
+        out.copy_from_slice(bytes);
+        Ok(Self::from_bytes(out))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; DIGEST_BYTES] { &self.bytes }
+}
+
+// CRC-32/ISO-HDLC, reflected polynomial 0xedb88320, init/final XOR all ones.
+// This noncryptographic checksum is used only for SQLx's lock namespace.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut checksum = u32::MAX;
+    for byte in bytes {
+        checksum = checksum ^ (*byte as u32);
+        for _ in 0..8 {
+            let low = checksum % 2;
+            checksum = checksum / 2;
+            if low == 1 { checksum = checksum ^ 0xedb88320; }
+        }
+    }
+    checksum ^ u32::MAX
+}
+
+/// The SQLx 0.9.1 PostgreSQL session advisory identifier for a database name
+/// in the standard 63-byte UTF-8 identifier profile. No lock is acquired.
+/// Reject empty/oversized names and NUL rather than truncating; do not
+/// normalize spelling. This is not a unique identifier or integrity hash.
+pub fn database_lock_id(database: &str) -> Result<i64, Error> {
+    let bytes = database.as_bytes();
+    if !policy::database_bytes(bytes.len()) || bytes.contains(&0) {
+        return Err(Error::DatabaseName);
+    }
+    Ok(policy::scaled_lock(crc32(bytes)) as i64)
+}
+
+/// Offsets partition exact trusted UTF-8 source bytes, not a parsed SQL AST.
+/// The caller must independently review actual statement boundaries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub digest: Digest384,
+}
+
+/// A reviewed immutable SQLx migration descriptor. The profile admits only
+/// positive increasing versions, transactional files, bounded UTF-8 metadata
+/// and exact nonempty contiguous byte ranges. It executes nothing.
+pub struct Migration<'a> {
+    pub version: i64,
+    pub description: &'a str,
+    pub source: &'a [u8],
+    pub digest: Digest384,
+    pub spans: &'a [Span],
+}
+
+/// The metadata identity and timing fields of an existing SQLx ledger row.
+/// The supplied rows are assumed obtained independently in ascending order;
+/// SQL row ownership, catalog shape and authorization are not checked here.
+pub struct Applied<'a> {
+    pub version: i64,
+    pub description: &'a str,
+    pub success: bool,
+    pub digest: Digest384,
+    pub execution_time: i64,
+}
+
+/// Verify finite structure only. Deliberately no SQL parsing, digest
+/// computation, schema/transaction assertion or approval to execute SQL.
+pub fn check_manifest(migrations: &[Migration<'_>]) -> Result<(), Error> {
+    if !policy::migration_count(migrations.len()) { return Err(Error::ManifestCount); }
+    let mut previous = 0i64;
+    for migration in migrations {
+        if migration.version <= previous { return Err(Error::VersionOrder); }
+        previous = migration.version;
+        let description = migration.description.as_bytes();
+        if !policy::description_bytes(description.len()) || description.contains(&0) {
+            return Err(Error::Description);
+        }
+        let source = migration.source;
+        if !policy::source_bytes(source.len()) || source.contains(&0) || std::str::from_utf8(source).is_err() {
+            return Err(Error::Source);
+        }
+        if source.starts_with(b"-- no-transaction") { return Err(Error::TransactionOptOut); }
+        if !policy::span_count(migration.spans.len()) { return Err(Error::SpanCount); }
+        let mut cursor = 0usize;
+        for span in migration.spans {
+            if !policy::span_extent(source.len(), cursor, span.start, span.end) {
+                return Err(Error::SpanExtent);
+            }
+            // Each exact span must itself be valid UTF-8, excluding a split
+            // inside a multi-byte code point. No statement-boundary inference.
+            if std::str::from_utf8(&source[span.start..span.end]).is_err() {
+                return Err(Error::SpanExtent);
+            }
+            cursor = span.end;
+        }
+        if cursor != source.len() { return Err(Error::SpanExtent); }
+    }
+    Ok(())
+}
+
+/// A trusted SHA-384 provider seam. No implementation or fallback is supplied
+/// here. Caller must independently establish provider identity/correctness,
+/// transport, bounds and availability. Returning expected bytes is not a
+/// cryptographic check.
+pub trait DigestProvider {
+    fn sha384(&mut self, source: &[u8]) -> Option<Digest384>;
+}
+
+/// Compare actual whole-source and span digests from an explicitly supplied
+/// trusted provider, after validating all manifest shape. Every exact byte
+/// range is hashed, with no newline normalization or reassembly. This does
+/// not infer statement boundaries, trust a migration source or authorize it.
+pub fn verify_manifest<P: DigestProvider>(migrations: &[Migration<'_>], provider: &mut P) -> Result<(), Error> {
+    check_manifest(migrations)?;
+    for migration in migrations {
+        let digest = provider.sha384(migration.source).ok_or(Error::DigestProvider)?;
+        if digest != migration.digest { return Err(Error::SourceDigest); }
+        for span in migration.spans {
+            let digest = provider.sha384(&migration.source[span.start..span.end]).ok_or(Error::DigestProvider)?;
+            if digest != span.digest { return Err(Error::SpanDigest); }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a clean exact historical prefix. This is intentionally narrower
+/// than SQLx's tolerance of certain missing-intermediate ledgers: no holes,
+/// duplicates, dirty or unknown/future rows; descriptions must match exactly.
+/// -1 is the valid SQLx post-commit timing sentinel; timing is not identity.
+/// Re-check source integrity and actual schema/transaction state independently.
+pub fn check_prefix(migrations: &[Migration<'_>], applied: &[Applied<'_>]) -> Result<usize, Error> {
+    check_manifest(migrations)?;
+    if applied.len() > migrations.len() { return Err(Error::LedgerLength); }
+    for (migration, row) in migrations.iter().zip(applied.iter()) {
+        if !row.success { return Err(Error::DirtyLedger); }
+        if row.version != migration.version || row.description != migration.description || row.digest != migration.digest {
+            return Err(Error::LedgerMismatch);
+        }
+        if row.execution_time < -1 { return Err(Error::LedgerTiming); }
+    }
+    Ok(applied.len())
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,23 @@
+#![dialect(Rust)]
+
+//! PostgreSQL execution adapter, independent of the SQL AST and Fang core.
+use fang_postgres::{Error, Parameter, QueryResult, Session, Transport, Type as PgType};
+use fang_sql::{PostgresPlan, Type, Value};
+
+/// Submit the typed plan through the driver's parameter API on the caller's session.
+/// Transaction ownership, timeouts, authentication and errors stay with the driver.
+pub fn execute<T: Transport>(session: &mut Session<T>, plan: &PostgresPlan<'_>) -> Result<QueryResult, Error> {
+    let mut params = Vec::new();
+    for &v in plan.parameters() {
+        params.push(match v {
+            Value::Null(t) => Parameter::Null(match t {
+                Type::Bool => PgType::Bool, Type::I32 => PgType::I32, Type::I64 => PgType::I64,
+                Type::Text => PgType::Text, Type::Bytes => PgType::Bytes,
+            }),
+            Value::Bool(v) => Parameter::Bool(v), Value::I32(v) => Parameter::I32(v),
+            Value::I64(v) => Parameter::I64(v), Value::Text(v) => Parameter::Text(v),
+            Value::Bytes(v) => Parameter::Bytes(v),
+        });
+    }
+    session.query(plan.sql(), &params)
+}

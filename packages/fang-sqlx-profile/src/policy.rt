@@ -1,0 +1,44 @@
+#![dialect(Rattle)]
+
+#[total]
+pub(super) fn database_bytes(n: usize) -> bool
+    ensures { result ≡ cond (eqb n 0) false (leb n 63) }
+{ if n == 0 { false } else { n <= 63 } }
+
+#[total]
+pub(super) fn digest_bytes(n: usize) -> bool
+    ensures { result ≡ eqb n 48 }
+{ n == 48 }
+
+#[total]
+pub(super) fn migration_count(n: usize) -> bool
+    ensures { result ≡ cond (eqb n 0) false (leb n 64) }
+{ if n == 0 { false } else { n <= 64 } }
+
+#[total]
+pub(super) fn span_count(n: usize) -> bool
+    ensures { result ≡ cond (eqb n 0) false (leb n 64) }
+{ if n == 0 { false } else { n <= 64 } }
+
+#[total]
+pub(super) fn source_bytes(n: usize) -> bool
+    ensures { result ≡ cond (eqb n 0) false (leb n 65536) }
+{ if n == 0 { false } else { n <= 65536 } }
+
+#[total]
+pub(super) fn description_bytes(n: usize) -> bool
+    ensures { result ≡ cond (eqb n 0) false (leb n 256) }
+{ if n == 0 { false } else { n <= 256 } }
+
+#[total]
+pub(super) fn span_extent(total: usize, cursor: usize, start: usize, end: usize) -> bool
+    ensures { result ≡ (eqb start cursor && ltb start end && leb end total) }
+{ start == cursor && start < end && end <= total }
+
+// Every u32 checksum multiplied by the SQLx database lock multiplier fits
+// in a signed PostgreSQL BIGINT. The arithmetic contract is not a CRC proof.
+#[total]
+pub(super) fn scaled_lock(checksum: u32) -> u64
+    ensures exact { result ≡ checksum * 1026731422 }
+    ensures bounded { result ≤ 4409777878238843490 }
+{ (checksum as u64) * 1026731422 }

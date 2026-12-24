@@ -1,0 +1,78 @@
+use super::*;
+
+fn id(v: &str) -> Id<'_> { Id::new(v).unwrap() }
+
+#[test]
+fn identifier_domain_and_sql_token_separation() {
+    for s in ["", "8row", "a.b", "my table", "quote\"", "comment-", "é", " a", "q\n", "a\0"] {
+        assert!(matches!(Id::new(s), Err(Error::Identifier)));
+    }
+    assert!(Id::new(&"a".repeat(63)).is_ok());
+    assert!(matches!(Id::new(&"a".repeat(64)), Err(Error::Identifier)));
+    let t = Table::qualified(id("Order"), id("select"));
+    let c = Column::qualified(id("select"), id("_name9"));
+    let columns = [c];
+    let filters = [Predicate::Compare(c, Compare::Eq, Value::Text("O'Brien $12"))];
+    let orders = [Order { column: c, direction: Direction::Asc }];
+    let q = Statement::Select { table: t, columns: &columns, joins: &[], predicates: &filters, order: &orders, limit: Some(3) };
+    let p = render_postgres(&q).unwrap();
+    assert_eq!(p.sql(), "SELECT \"select\".\"_name9\" FROM \"Order\".\"select\" WHERE \"select\".\"_name9\" = $1 ORDER BY \"select\".\"_name9\" ASC LIMIT $2");
+    assert!(p.parameters() == &[Value::Text("O'Brien $12"), Value::I64(3)]);
+    let p2 = render_postgres(&q).unwrap();
+    assert_eq!(p.sql(), p2.sql()); assert!(p.parameters() == p2.parameters());
+}
+
+#[test]
+fn exact_slot_order_mutation_guards_and_equality() {
+    let a = id("a"); let b = id("b"); let c = Column::named(a); let t = Table::named(id("items"));
+    let values = [Set { column: a, value: Value::Null(Type::I32) }, Set { column: b, value: Value::Bytes(&[0,255]) }];
+    let predicates = [Predicate::IsNotNull(c), Predicate::Compare(c, Compare::Ge, Value::I32(2))];
+    let p = render_postgres(&Statement::Update { table: t, values: &values, predicates: &predicates }).unwrap();
+    assert_eq!(p.sql(), "UPDATE \"items\" SET \"a\" = $1, \"b\" = $2 WHERE \"a\" IS NOT NULL AND \"a\" >= $3");
+    assert!(p.parameters() == &[Value::Null(Type::I32), Value::Bytes(&[0,255]), Value::I32(2)]);
+    let ins = render_postgres(&Statement::Insert { table: t, values: &values }).unwrap();
+    assert_eq!(ins.sql(), "INSERT INTO \"items\" (\"a\", \"b\") VALUES ($1, $2)");
+    assert!(ins.parameters() == &p.parameters()[..2]);
+    assert!(matches!(render_postgres(&Statement::Delete { table: t, predicates: &[] }), Err(Error::InvalidShape)));
+    assert!(matches!(render_postgres(&Statement::Update { table: t, values: &values, predicates: &[] }), Err(Error::InvalidShape)));
+    let twice = [values[0], values[0]];
+    assert!(matches!(render_postgres(&Statement::Insert { table: t, values: &twice }), Err(Error::DuplicateColumn)));
+    let null = [Predicate::Compare(c, Compare::Eq, Value::Null(Type::Text))];
+    assert!(matches!(render_postgres(&Statement::Delete { table: t, predicates: &null }), Err(Error::NullComparison)));
+}
+
+#[test]
+fn finite_ast_sql_and_binary_binding_limits() {
+    let t = Table::named(id("t")); let c = Column::named(id("c"));
+    let too_many = vec![c; MAX_COLUMNS + 1];
+    assert!(matches!(render_postgres(&Statement::Select { table: t, columns: &too_many, joins: &[], predicates: &[], order: &[], limit: None }), Err(Error::Limit)));
+    let oversize = vec![0u8; MAX_VALUE_BYTES + 1];
+    for (v, e) in [(Value::Text("abc\0"), Error::TextNul), (Value::Bytes(&oversize), Error::Limit)] {
+        let vs = [Set { column: id("c"), value: v }];
+        assert!(matches!(render_postgres(&Statement::Insert { table: t, values: &vs }), Err(x) if x == e));
+    }
+    let bytes = vec![7u8; MAX_VALUE_BYTES];
+    let tests = vec![Predicate::Compare(c, Compare::Eq, Value::Bytes(&bytes)); 4];
+    assert!(render_postgres(&Statement::Delete { table: t, predicates: &tests }).is_ok());
+    let tests = vec![tests[0]; 5];
+    assert!(matches!(render_postgres(&Statement::Delete { table: t, predicates: &tests }), Err(Error::Limit)));
+    for i in 0..MAX_SLOTS { assert_eq!(policy::next_slot(i), Some(i + 1)); }
+    assert_eq!(policy::next_slot(MAX_SLOTS), None);
+    assert_eq!(policy::next_slot(usize::MAX), None);
+}
+
+#[test]
+fn full_update_preserves_all_128_bind_positions() {
+    let names: Vec<String> = (0..64).map(|i| format!("column_{}", i)).collect();
+    let values: Vec<Set<'_>> = names.iter().enumerate().map(|(i, n)| Set {
+        column: id(n.as_str()), value: Value::I32(i as i32),
+    }).collect();
+    let c = Column::named(id("key"));
+    let where_terms: Vec<Predicate<'_>> = (0..64).map(|i| Predicate::Compare(c, Compare::Ge, Value::I32(64 + i))).collect();
+    let plan = render_postgres(&Statement::Update {
+        table: Table::named(id("items")), values: &values, predicates: &where_terms,
+    }).unwrap();
+    assert_eq!(plan.parameters().len(), 128);
+    assert!(plan.sql().ends_with("\"key\" >= $127 AND \"key\" >= $128"));
+    for (i, &v) in plan.parameters().iter().enumerate() { assert!(v == Value::I32(i as i32)); }
+}

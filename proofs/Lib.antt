@@ -31,6 +31,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tact
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-host-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-line_bytes-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
 
 pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
 byte_copy = all_equal {R = Equal} same

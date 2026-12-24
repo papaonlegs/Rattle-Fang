@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "json_default_server",
+    root = "default.rt",
+    srcs = ["default.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    o3 = True,
+)
+
+rattle_binary(
+    name = "json_large_server",
+    root = "large.rt",
+    srcs = ["large.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    o3 = True,
+)

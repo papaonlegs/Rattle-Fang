@@ -1,0 +1,161 @@
+#![dialect(Rust)]
+
+//! Fixed-profile opaque token primitives; not a session or authorization policy.
+mod policy;
+
+use fang_crypto::HmacSha256Key;
+use fang_tls_openssl::{cleanse, random_fill};
+
+pub const RANDOM_BYTES: usize = 24;
+pub const LEGACY_TOKEN_BYTES: usize = 32;
+pub const API_TOKEN_BYTES: usize = 37;
+const API_PREFIX: &[u8] = b"fat1_";
+const MAC_DOMAIN: &[u8] = b"fang-api-auth:opaque:v1\0";
+const MAC_MESSAGE_BYTES: usize = 61;
+
+/// Redacted errors. No token, key, storage or provider diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { InvalidToken, InvalidKeyLength, Backend }
+
+struct RandomBytes([u8; RANDOM_BYTES]);
+impl Drop for RandomBytes {
+    fn drop(&mut self) { cleanse(&mut self.0); }
+}
+
+struct MacMessage([u8; MAC_MESSAGE_BYTES]);
+impl Drop for MacMessage {
+    fn drop(&mut self) { cleanse(&mut self.0); }
+}
+
+fn encode(raw: &[u8; RANDOM_BYTES], out: &mut [u8]) -> Result<(), Error> {
+    policy::legacy_size(out.len()).ok_or(Error::InvalidToken)?;
+    // Exactly eight complete RFC 4648 groups: no padding or partial group.
+    for group in 0..8 {
+        let start = 3 * group;
+        let a = raw[start];
+        let b = raw[start + 1];
+        let c = raw[start + 2];
+        let target = 4 * group;
+        let values = [a >> 2, ((a & 3) << 4) | (b >> 4), ((b & 15) << 2) | (c >> 6), c & 63];
+        for i in 0..4 {
+            out[target + i] = policy::encode_symbol(values[i]).ok_or(Error::InvalidToken)?;
+        }
+    }
+    Ok(())
+}
+
+fn fill(out: &mut [u8]) -> Result<(), Error> {
+    let mut random = RandomBytes([0; RANDOM_BYTES]);
+    random_fill(&mut random.0).map_err(|_| Error::Backend)?;
+    encode(&random.0, out)
+}
+
+fn valid_symbols(wire: &[u8]) -> bool {
+    for byte in wire {
+        if policy::decode_symbol(*byte).is_none() { return false; }
+    }
+    true
+}
+
+/// The 32-byte URL-safe unpadded spelling used by newly issued Atuin CLI
+/// sessions. This is a generation/spelling type, not a legacy lookup policy.
+pub struct LegacyCliToken { wire: [u8; LEGACY_TOKEN_BYTES] }
+
+impl LegacyCliToken {
+    pub fn generate() -> Result<Self, Error> {
+        let mut token = Self { wire: [0; LEGACY_TOKEN_BYTES] };
+        fill(&mut token.wire)?;
+        Ok(token)
+    }
+
+    /// Check only the canonical newly generated spelling. Does not establish
+    /// entropy, validity, existence or authorization of a supplied session.
+    pub fn parse_generated(wire: &[u8]) -> Result<Self, Error> {
+        policy::legacy_size(wire.len()).ok_or(Error::InvalidToken)?;
+        if !valid_symbols(wire) { return Err(Error::InvalidToken); }
+        let mut token = Self { wire: [0; LEGACY_TOKEN_BYTES] };
+        token.wire.copy_from_slice(wire);
+        Ok(token)
+    }
+
+    /// Explicit secret access for a caller-controlled compatibility boundary.
+    pub fn as_bytes(&self) -> &[u8; LEGACY_TOKEN_BYTES] { &self.wire }
+}
+impl Drop for LegacyCliToken {
+    fn drop(&mut self) { cleanse(&mut self.wire); }
+}
+
+/// New Fang opaque token profile with a distinct version prefix. Not an
+/// Atuin legacy session, Hub credential, JWT, or browser session.
+pub struct ApiToken { wire: [u8; API_TOKEN_BYTES] }
+
+impl ApiToken {
+    pub fn generate() -> Result<Self, Error> {
+        let mut token = Self { wire: [0; API_TOKEN_BYTES] };
+        token.wire[..5].copy_from_slice(API_PREFIX);
+        fill(&mut token.wire[5..])?;
+        Ok(token)
+    }
+
+    pub fn parse(wire: &[u8]) -> Result<Self, Error> {
+        policy::api_size(wire.len()).ok_or(Error::InvalidToken)?;
+        if &wire[..5] != API_PREFIX || !valid_symbols(&wire[5..]) { return Err(Error::InvalidToken); }
+        let mut token = Self { wire: [0; API_TOKEN_BYTES] };
+        token.wire.copy_from_slice(wire);
+        Ok(token)
+    }
+
+    /// Explicit secret access for the caller's one-time issuance channel.
+    pub fn as_bytes(&self) -> &[u8; API_TOKEN_BYTES] { &self.wire }
+}
+impl Drop for ApiToken {
+    fn drop(&mut self) { cleanse(&mut self.wire); }
+}
+
+/// A full keyed lookup digest, not a recoverable token.
+pub struct TokenDigest([u8; 32]);
+impl TokenDigest {
+    pub fn as_bytes(&self) -> &[u8; 32] { &self.0 }
+}
+
+/// A dedicated secret for the new token-profile keyed lookup. Use a separate
+/// high-entropy secret, not a JWT, webhook, or other application key.
+pub struct TokenKey { key: HmacSha256Key }
+
+impl TokenKey {
+    pub fn import(secret: &[u8]) -> Result<Self, Error> {
+        let key = HmacSha256Key::import(secret).map_err(|_| Error::InvalidKeyLength)?;
+        Ok(Self { key })
+    }
+
+    /// An ephemeral key; import a caller-managed stable secret for persistence.
+    pub fn generate() -> Result<Self, Error> {
+        let key = HmacSha256Key::generate().map_err(|_| Error::Backend)?;
+        Ok(Self { key })
+    }
+
+    fn message(token: &ApiToken) -> MacMessage {
+        let mut message = MacMessage([0; MAC_MESSAGE_BYTES]);
+        message.0[..24].copy_from_slice(MAC_DOMAIN);
+        message.0[24..].copy_from_slice(token.as_bytes());
+        message
+    }
+
+    /// Full HMAC-SHA-256 of the fixed domain and exact token spelling.
+    /// The caller can store the 32-byte tag, not the recoverable token.
+    pub fn digest(&self, token: &ApiToken) -> Result<TokenDigest, Error> {
+        let message = Self::message(token);
+        let tag = self.key.authenticate(&message.0).map_err(|_| Error::Backend)?;
+        Ok(TokenDigest(*tag.as_bytes()))
+    }
+
+    /// Correct digest alone is not authorization. Expiry, scope, user
+    /// binding, lookup and revocation are the caller's responsibility.
+    pub fn verify(&self, token: &ApiToken, digest: &[u8]) -> Result<bool, Error> {
+        let message = Self::message(token);
+        self.key.verify(&message.0, digest).map_err(|_| Error::Backend)
+    }
+}
+
+#[cfg(test)]
+mod tests;

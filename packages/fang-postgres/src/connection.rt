@@ -9,6 +9,14 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransactionStatus { Idle, InTransaction, Failed }
 
+/// A command-only acknowledgement (no RowDescription or DataRow), with the
+/// exact CommandComplete tag and synchronized ReadyForQuery state.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CommandResult {
+    pub command: Vec<u8>,
+    pub status: TransactionStatus,
+}
+
 fn io_error(error: io::Error) -> Error {
     match error.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout,
@@ -220,20 +228,105 @@ impl<T: Transport> Session<T> {
     /// Override this operation's timeout without changing the configured default.
     pub fn query_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration) -> Result<QueryResult, Error> {
         let deadline = Deadline::new(timeout)?;
-        let (result, _) = self.query_until(wire::request(sql, parameters), &deadline)?;
+        let (result, _) = self.query_until(wire::request(sql, parameters), &deadline, None)?;
         Ok(result)
+    }
+
+    /// Execute a trusted single command with typed Bind parameters. The expected
+    /// tag is the complete, nonempty ASCII PostgreSQL command tag (up to 63
+    /// bytes), including row counts where applicable. A success must report
+    /// Idle or InTransaction, never Failed. A local validation error sends
+    /// nothing; a mismatched or malformed command response closes the session.
+    ///
+    /// An ordinary synchronized SQLSTATE may still leave a live session. Inspect
+    /// transaction_status and explicitly roll back as appropriate. Never treat a
+    /// COMMIT without this successful acknowledgement as committed or retry it;
+    /// discard the session and resolve the outcome independently. Closing is not
+    /// a server-side cancellation guarantee.
+    pub fn query_command_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        expected_tag: &[u8], expected_status: TransactionStatus, timeout: Duration) -> Result<CommandResult, Error>
+        ensures { self.new.timeout ≡ self.old.timeout }
+        ensures {
+            elim result [
+                Ok answer ↦ (self.new.stream ≢ None) × (self.new.status ≡ expected_status)
+                    × (answer.status ≡ expected_status) × (answer.status ≢ types.connection-TransactionStatus.Failed)
+                    × (0 < length answer.command) × (length answer.command ≤ types.wire-MAX_COMMAND_TAG_BYTES)
+                    × (specs.matches_level answer.command expected_tag.now ≡ true)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        if !crate::protocol::command_tag_size(expected_tag.len())
+            || !crate::protocol::command_success_status(expected_status)
+        {
+            return Err(Error::InvalidInput);
+        }
+        // PostgreSQL 17 command tags consist of uppercase words and optional
+        // decimal counts. This checks only the bounded expected token, not SQL.
+        let Some((&first, rest)) = expected_tag.split_first() else { return Err(Error::InvalidInput); };
+        if !first.is_ascii_uppercase() { return Err(Error::InvalidInput); }
+        let mut space = false;
+        for byte in rest {
+            if *byte == b' ' {
+                if space { return Err(Error::InvalidInput); }
+                space = true;
+            } else {
+                if !byte.is_ascii_uppercase() && !byte.is_ascii_digit() { return Err(Error::InvalidInput); }
+                space = false;
+            }
+        }
+        if space { return Err(Error::InvalidInput); }
+        let deadline = Deadline::new(timeout)?;
+        let (answer, described_rows) = self.query_until(wire::request(sql, parameters), &deadline, Some(expected_tag))?;
+        self.require_command(&answer, described_rows, expected_tag, expected_status)?;
+        if let Err(reason) = deadline.remaining() {
+            self.stream = None;
+            return Err(reason);
+        }
+        Ok(CommandResult { command: answer.command, status: self.status })
+    }
+
+    // The shared decoder's terminal NoData discriminator is authoritative,
+    // not an empty vector projection. Reject and retire a mismatched session.
+    fn require_command(&mut self, answer: &QueryResult, described_rows: bool, expected_tag: &[u8],
+        expected_status: TransactionStatus) -> Result<(), Error>
+        ensures { self.new.timeout ≡ self.old.timeout }
+        ensures {
+            elim result [
+                Ok _ ↦ (self.new ≡ self.old) × (self.new.stream ≢ None)
+                    × (self.new.status ≡ expected_status) × (described_rows ≡ false)
+                    × (length answer.now.columns ≡ 0) × (length answer.now.rows ≡ 0)
+                    × (0 < length answer.now.command) × (length answer.now.command ≤ types.wire-MAX_COMMAND_TAG_BYTES)
+                    × (expected_status ≢ types.connection-TransactionStatus.Failed)
+                    × (specs.matches_level answer.now.command expected_tag.now ≡ true)
+              | Err reason ↦ (self.new.stream ≡ None) × (reason ≡ types.Error.Protocol)
+            ]
+        }
+    {
+        if let Some(actual) = self.transaction_status() {
+            if answer.columns.is_empty() && answer.rows.is_empty()
+                && crate::protocol::command_tag_size(answer.command.len())
+                && crate::protocol::command_success_status(expected_status)
+                && crate::protocol::command_ack(described_rows, actual, expected_status)
+                && crate::protocol::same_command_tag(answer.command.as_slice(), expected_tag)
+            {
+                return Ok(());
+            }
+        }
+        self.stream = None;
+        Err(Error::Protocol)
     }
 
     // A synchronized query alone does not confirm a reset. Require NoData
     // (even a zero-column RowDescription is different) and the exact tag.
     pub(crate) fn discard_all(&mut self, deadline: &Deadline) -> Result<bool, Error> {
-        let (answer, described_rows) = self.query_until(wire::request("DISCARD ALL", &[]), deadline)?;
+        let (answer, described_rows) = self.query_until(wire::request("DISCARD ALL", &[]), deadline, None)?;
         Ok(!described_rows && answer.command.as_slice() == b"DISCARD ALL")
     }
 
     // Take the transport only after successful local validation. Once taken,
     // an error can return a live session only to report a database error.
-    fn query_until(&mut self, request: Result<Vec<u8>, Error>, deadline: &Deadline)
+    fn query_until(&mut self, request: Result<Vec<u8>, Error>, deadline: &Deadline, expected_command: Option<&[u8]>)
         -> Result<(QueryResult, bool), Error>
         ensures { self.new.timeout ≡ self.old.timeout }
         ensures {
@@ -251,7 +344,7 @@ impl<T: Transport> Session<T> {
     {
         let request = request?;
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
-        let (answer, complete) = cycle(&mut stream, deadline, &request)?;
+        let (answer, complete) = cycle(&mut stream, deadline, &request, expected_command)?;
         deadline.remaining()?;
         // An ordinary SQL error also restores the stream, then reports the code.
         let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
@@ -304,7 +397,7 @@ impl<T: Transport> Session<T> {
     }
 }
 
-fn cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8])
+fn cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8], expected_command: Option<&[u8]>)
     -> Result<(QueryResult, Complete), Error> {
     deadline.write(stream, request)?;
     let mut result = QueryResult::new();
@@ -312,6 +405,9 @@ fn cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8])
     let mut budget = Budget::query();
     loop {
         let (tag, body) = deadline.frame(stream, &mut budget)?;
+        if expected_command.is_some() && !crate::protocol::command_response_tag(tag) {
+            return Err(Error::Protocol);
+        }
         match tag {
             b'S' => wire::parameter_status(&body)?,
             b'N' => wire::notice(&body)?,
@@ -329,12 +425,41 @@ fn cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8])
                         accounting::admit_row(result.rows.len())?;
                         result.rows.push(wire::row(&body, &result.columns)?);
                     }
-                    b'C' => result.command = wire::command(&body)?,
+                    b'C' => {
+                        let command = wire::command(&body)?;
+                        if let Some(expected) = expected_command {
+                            if !crate::protocol::same_command_tag(command.as_slice(), expected) {
+                                return Err(Error::Protocol);
+                            }
+                        }
+                        result.command = command;
+                    }
                     _ => (),
                 }
             }
         }
     }
+}
+
+#[test]
+fn strict_command_scalar_edges() {
+    use crate::protocol::{command_ack, command_response_tag, command_success_status, command_tag_size, same_command_tag};
+    assert!(!command_tag_size(0));
+    assert!(command_tag_size(1));
+    assert!(command_tag_size(crate::MAX_COMMAND_TAG_BYTES));
+    assert!(!command_tag_size(crate::MAX_COMMAND_TAG_BYTES + 1));
+    assert!(!command_tag_size(usize::MAX));
+    for tag in [b'T', b'D', b'I'] { assert!(!command_response_tag(tag)); }
+    for tag in [b'1', b'2', b'n', b'C', b'E', b'N', b'S', b'Z'] { assert!(command_response_tag(tag)); }
+    assert!(same_command_tag(b"INSERT 0 1", b"INSERT 0 1"));
+    assert!(!same_command_tag(b"INSERT 0 1", b"INSERT 0 2"));
+    assert!(!same_command_tag(b"BEGIN", b"BEGIN "));
+    assert!(command_success_status(TransactionStatus::Idle));
+    assert!(command_success_status(TransactionStatus::InTransaction));
+    assert!(!command_success_status(TransactionStatus::Failed));
+    assert!(command_ack(false, TransactionStatus::Idle, TransactionStatus::Idle));
+    assert!(!command_ack(true, TransactionStatus::Idle, TransactionStatus::Idle));
+    assert!(!command_ack(false, TransactionStatus::Idle, TransactionStatus::InTransaction));
 }
 
 #[test]

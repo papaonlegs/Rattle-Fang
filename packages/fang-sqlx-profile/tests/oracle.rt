@@ -1,0 +1,128 @@
+#![dialect(Rust)]
+
+// Hosted fixture only: invoke the actual public library with independently
+// checked synthetic names and exact pinned migration metadata/source.
+use fang_sqlx_profile::{database_lock_id, Migration, Applied, Span, Digest384,
+    DigestProvider, check_manifest, check_prefix, verify_manifest, Error,
+    MAX_MIGRATIONS, MAX_SPANS_PER_MIGRATION};
+
+fn digit(byte: u8) -> u8 {
+    if byte >= b'0' && byte <= b'9' { byte - b'0' }
+    else if byte >= b'a' && byte <= b'f' { byte - b'a' + 10 }
+    else { panic!("noncanonical fixture digest") }
+}
+fn digest(text: &str) -> Digest384 {
+    let bytes = text.as_bytes();
+    assert_eq!(bytes.len(), 96);
+    let mut out = [0u8;48];
+    for index in 0..48 { out[index] = digit(bytes[2*index])*16 + digit(bytes[2*index+1]); }
+    Digest384::from_bytes(out)
+}
+fn take<'a>(args: &'a [String], cursor: &mut usize) -> &'a str {
+    let value = args[*cursor].as_str();
+    *cursor += 1;
+    value
+}
+
+struct OwnedMigration {
+    version: i64,
+    description: String,
+    source: String,
+    digest: Digest384,
+    spans: Vec<Span>,
+}
+
+// Not a SHA implementation. The independent Python oracle checks pinned
+// source and span SHA-384 before passing them here. The ordered exact-byte
+// witness returns only independently supplied digests for admitted calls.
+struct Witness<'a> {
+    expected: Vec<(&'a [u8],Digest384)>,
+    cursor: usize,
+}
+impl DigestProvider for Witness<'_> {
+    fn sha384(&mut self, source: &[u8]) -> Option<Digest384> {
+        let (expected, value) = self.expected[self.cursor];
+        assert_eq!(source, expected);
+        self.cursor += 1;
+        Some(value)
+    }
+}
+
+fn manifest(args: &[String]) {
+    let mut cursor = 0usize;
+    let count = take(args,&mut cursor).parse::<usize>().unwrap();
+    assert!(count > 0 && count <= MAX_MIGRATIONS);
+    let mut owned = Vec::new();
+    for _ in 0..count {
+        let version = take(args,&mut cursor).parse::<i64>().unwrap();
+        let description = take(args,&mut cursor).to_string();
+        let source = take(args,&mut cursor).to_string();
+        let hash = digest(take(args,&mut cursor));
+        let span_count = take(args,&mut cursor).parse::<usize>().unwrap();
+        assert!(span_count > 0 && span_count <= MAX_SPANS_PER_MIGRATION);
+        let mut spans = Vec::new();
+        for _ in 0..span_count {
+            let start = take(args,&mut cursor).parse::<usize>().unwrap();
+            let end = take(args,&mut cursor).parse::<usize>().unwrap();
+            spans.push(Span { start, end, digest: digest(take(args,&mut cursor)) });
+        }
+        owned.push(OwnedMigration { version, description, source, digest: hash, spans });
+    }
+    assert_eq!(cursor,args.len());
+    let mut migrations = Vec::new();
+    for entry in &owned {
+        migrations.push(Migration {
+            version: entry.version, description: entry.description.as_str(),
+            source: entry.source.as_bytes(), digest: entry.digest, spans: &entry.spans,
+        });
+    }
+    assert_eq!(check_manifest(&migrations),Ok(()));
+    let mut witness = Witness { expected: Vec::new(), cursor: 0 };
+    let mut applied = Vec::new();
+    let mut source_bytes = 0usize;
+    let mut span_count = 0usize;
+    for migration in &migrations {
+        witness.expected.push((migration.source,migration.digest));
+        source_bytes += migration.source.len();
+        for span in migration.spans {
+            witness.expected.push((&migration.source[span.start..span.end],span.digest));
+            span_count += 1;
+        }
+        applied.push(Applied {
+            version: migration.version, description: migration.description,
+            success: true, digest: migration.digest, execution_time: -1,
+        });
+    }
+    assert_eq!(verify_manifest(&migrations,&mut witness),Ok(()));
+    assert_eq!(witness.cursor,count + span_count);
+    for n in 0..=applied.len() {
+        assert_eq!(check_prefix(&migrations,&applied[..n]),Ok(n));
+    }
+    assert_eq!(check_prefix(&migrations,&applied[1..]),Err(Error::LedgerMismatch));
+    applied[0].success = false;
+    assert_eq!(check_prefix(&migrations,&applied),Err(Error::DirtyLedger));
+    applied[0].success = true;
+    applied[0].digest = Digest384::from_bytes([0;48]);
+    assert_eq!(check_prefix(&migrations,&applied),Err(Error::LedgerMismatch));
+    println!("manifest {} {} {} {}",count,span_count,source_bytes,witness.cursor);
+}
+
+fn main() {
+    let mut args = std::env::try_args().unwrap();
+    args.next();
+    let mode = args.next().unwrap();
+    let arguments: Vec<String> = args.collect();
+    if mode == "crc" {
+        for name in &arguments {
+            match database_lock_id(name.as_str()) {
+                Ok(value) => println!("{}",value),
+                Err(Error::DatabaseName) => println!("reject"),
+                Err(_) => panic!("unexpected database-name outcome"),
+            }
+        }
+    } else if mode == "manifest" {
+        manifest(&arguments);
+    } else {
+        panic!("unknown fixture mode");
+    }
+}

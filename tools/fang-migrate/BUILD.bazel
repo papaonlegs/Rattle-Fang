@@ -1,0 +1,23 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_migrate",
+    deps = ["@fang_postgres//:fang_postgres", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(name = "manifest_test", crate = ":fang_migrate")
+
+rattle_binary(
+    name = "migrate",
+    root = "cmd/main.rt",
+    srcs = ["cmd/main.rt"],
+    deps = [":fang_migrate", "@fang_postgres//:fang_postgres", "@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "postgres_fixture",
+    root = "tests/postgres.rt",
+    srcs = ["tests/postgres.rt"],
+    deps = [":fang_migrate", "@fang_postgres//:fang_postgres", "@rattle//library/std"],
+)

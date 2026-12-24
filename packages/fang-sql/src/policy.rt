@@ -1,0 +1,30 @@
+#![dialect(Rattle)]
+
+// PostgreSQL identifier components use a strict ASCII subset. These guards
+// are called by the public constructor, not by a detached specification model.
+#[total]
+pub(super) fn ident_length(n: usize) -> bool
+    ensures { result ≡ cond (leb n 0) false (leb n 63) }
+{ if n == 0 { false } else { n <= 63 } }
+
+#[total]
+pub(super) fn first(b: u8) -> bool
+    ensures { result ≡ (cond (leb b 64) false (cond (leb b 90) true (cond (leb b 94) false (cond (leb b 95) true (cond (leb b 96) false (leb b 122)))))) }
+{
+    if b <= 64 { false } else if b <= 90 { true }
+    else if b <= 94 { false } else if b == 95 { true }
+    else if b == 96 { false } else { b <= 122 }
+}
+
+#[total]
+pub(super) fn rest(b: u8) -> bool
+    ensures { result ≡ cond (leb b 47) false (cond (leb b 57) true (cond (leb b 64) false (cond (leb b 90) true (cond (leb b 94) false (cond (leb b 95) true (cond (leb b 96) false (leb b 122))))))) }
+{ if b <= 47 { false } else if b <= 57 { true } else { first(b) } }
+
+#[total]
+pub(super) fn next_slot(existing: usize) -> Option<usize>
+    ensures { result ≡ cond (leb existing 127) (Some (existing + 1)) None }
+{
+    if existing > 127 { return None; }
+    Some(existing + 1)
+}

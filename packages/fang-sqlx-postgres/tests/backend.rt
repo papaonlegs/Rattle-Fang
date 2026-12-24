@@ -1,0 +1,170 @@
+#![dialect(Rust)]
+
+//! Real disposable PostgreSQL fixture; never part of a production interface.
+use fang_postgres::{Connection, Field, Parameter};
+use fang_sqlx_postgres::{inspect, Error, Scope};
+use fang_sqlx_profile::{self, Digest384, Migration, Span};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+const ONE:&[u8]=b"CREATE TABLE should_not_exist(id integer);\n";
+const TWO:&[u8]=b"ALTER TABLE should_not_exist ADD COLUMN unused text;\n";
+const D1:[u8;48]=[0x7c,0xaf,0xa4,0x97,0xbd,0xe5,0x54,0x51,0x42,0xdf,0x6c,0x85,0xcf,0x9e,0x88,0x7d,0x88,0xd2,0x13,0x87,0x8b,0x01,0x9f,0x92,0x46,0x43,0x0e,0xa7,0xdf,0xf1,0x07,0xc1,0xac,0x95,0x9f,0x32,0x52,0x46,0x65,0xac,0x85,0x51,0x78,0xa3,0x23,0x99,0x0a,0xa5];
+const D2:[u8;48]=[0x13,0x61,0xe7,0x50,0xfa,0x24,0xa2,0x0c,0x19,0x75,0x91,0x56,0x96,0x20,0xfd,0xb7,0xfb,0x9d,0xb3,0x80,0xb6,0x89,0x18,0x67,0x18,0xcf,0xb8,0x48,0x6d,0x29,0xa5,0x05,0x46,0x86,0xf6,0xbb,0x10,0x66,0x49,0x9f,0xcd,0x5a,0x18,0x47,0xf8,0x60,0x6d,0x22];
+const LOCK_KEY:i64=450411424364334454;
+const LOCK:&str="SELECT pg_catalog.pg_try_advisory_lock($1::bigint)";
+const UNLOCK:&str="SELECT pg_catalog.pg_advisory_unlock($1::bigint)";
+
+fn connect()->Connection {
+    Connection::connect_loopback_trust(15435,"fang_sqlx","fang_sqlx",Duration::from_secs(5)).unwrap()
+}
+
+fn flag(db:&mut Connection,sql:&str,params:&[Parameter<'_>])->bool {
+    db.query(sql,params).unwrap().rows==vec![vec![Field::Bool(true)]]
+}
+fn statement(db:&mut Connection,sql:&str,params:&[Parameter<'_>]) {
+    db.query(sql,params).unwrap();
+}
+
+fn assert_no_source(db:&mut Connection) {
+    assert!(flag(db,"SELECT pg_catalog.to_regclass('public.should_not_exist') IS NULL",&[]));
+}
+fn assert_unlocked(db:&mut Connection) {
+    assert!(flag(db,LOCK,&[Parameter::I64(LOCK_KEY)]));
+    assert!(flag(db,UNLOCK,&[Parameter::I64(LOCK_KEY)]));
+}
+fn check(migrations:&[Migration<'_>])->Result<fang_sqlx_postgres::Report,Error> {
+    let db=connect();
+    let scope=Scope::from_trusted_identity("fang_sqlx","fang_sqlx").unwrap();
+    inspect(db,&scope,migrations,Duration::from_secs(10),&AtomicBool::new(false))
+}
+
+// An isolated inherited role/database path can put an attacker-controlled
+// schema ahead of explicitly listed pg_catalog. The fixture's operators
+// only throw (no writes); prove each really shadows then inspect a fresh
+// connection and require success without weakening identity checks.
+fn hostile_path(admin:&mut Connection,migrations:&[Migration<'_>]) {
+    statement(admin,"CREATE SCHEMA fixture_shadow_sqlx",&[]);
+    statement(admin,"CREATE FUNCTION fixture_shadow_sqlx.eq_oid(pg_catalog.oid,pg_catalog.oid) RETURNS pg_catalog.bool LANGUAGE plpgsql AS $fixture$ BEGIN RAISE EXCEPTION USING ERRCODE='P0001', MESSAGE='fixture shadow oid'; END; $fixture$",&[]);
+    statement(admin,"CREATE FUNCTION fixture_shadow_sqlx.eq_int4(pg_catalog.int4,pg_catalog.int4) RETURNS pg_catalog.bool LANGUAGE plpgsql AS $fixture$ BEGIN RAISE EXCEPTION USING ERRCODE='P0001', MESSAGE='fixture shadow int4'; END; $fixture$",&[]);
+    statement(admin,"CREATE FUNCTION fixture_shadow_sqlx.eq_text(pg_catalog.text,pg_catalog.text) RETURNS pg_catalog.bool LANGUAGE plpgsql AS $fixture$ BEGIN RAISE EXCEPTION USING ERRCODE='P0001', MESSAGE='fixture shadow text'; END; $fixture$",&[]);
+    statement(admin,"CREATE OPERATOR fixture_shadow_sqlx.= (FUNCTION=fixture_shadow_sqlx.eq_oid, LEFTARG=pg_catalog.oid, RIGHTARG=pg_catalog.oid)",&[]);
+    statement(admin,"CREATE OPERATOR fixture_shadow_sqlx.= (FUNCTION=fixture_shadow_sqlx.eq_int4, LEFTARG=pg_catalog.int4, RIGHTARG=pg_catalog.int4)",&[]);
+    statement(admin,"CREATE OPERATOR fixture_shadow_sqlx.= (FUNCTION=fixture_shadow_sqlx.eq_text, LEFTARG=pg_catalog.text, RIGHTARG=pg_catalog.text)",&[]);
+    // The test only changes the exact disposable role/database, not the
+    // existing administration connection. No SET in the inspected session.
+    statement(admin,"ALTER ROLE fang_sqlx IN DATABASE fang_sqlx SET search_path TO fixture_shadow_sqlx, pg_catalog",&[]);
+    let mut probe=connect();
+    let setting=probe.query("SELECT pg_catalog.current_setting('search_path')",&[]).unwrap();
+    assert_eq!(setting.rows,vec![vec![Field::Text(b"fixture_shadow_sqlx, pg_catalog".to_vec())]]);
+    for sql in [
+        "SELECT pg_catalog.pg_my_temp_schema() = 0::pg_catalog.oid",
+        "SELECT pg_catalog.pg_backend_pid() = pg_catalog.pg_backend_pid()",
+        "SELECT 'advisory'::pg_catalog.text = 'advisory'::pg_catalog.text",
+    ] {
+        assert_eq!(probe.query(sql,&[]),Err(fang_postgres::Error::Database(*b"P0001")));
+        assert_eq!(probe.transaction_status(),Some(fang_postgres::TransactionStatus::Idle));
+    }
+    probe.close().unwrap();
+    // Independent new connection inherits hostile path. All three native
+    // identity expressions must bypass the shadow; snapshot settings and
+    // explicit rollback/unlock still must pass.
+    assert_eq!(check(migrations).unwrap().applied(),2);
+    assert_unlocked(admin);
+    assert_no_source(admin);
+    statement(admin,"ALTER ROLE fang_sqlx IN DATABASE fang_sqlx RESET search_path",&[]);
+    statement(admin,"DROP OPERATOR fixture_shadow_sqlx.= (pg_catalog.oid,pg_catalog.oid)",&[]);
+    statement(admin,"DROP OPERATOR fixture_shadow_sqlx.= (pg_catalog.int4,pg_catalog.int4)",&[]);
+    statement(admin,"DROP OPERATOR fixture_shadow_sqlx.= (pg_catalog.text,pg_catalog.text)",&[]);
+    statement(admin,"DROP FUNCTION fixture_shadow_sqlx.eq_oid(pg_catalog.oid,pg_catalog.oid)",&[]);
+    statement(admin,"DROP FUNCTION fixture_shadow_sqlx.eq_int4(pg_catalog.int4,pg_catalog.int4)",&[]);
+    statement(admin,"DROP FUNCTION fixture_shadow_sqlx.eq_text(pg_catalog.text,pg_catalog.text)",&[]);
+    statement(admin,"DROP SCHEMA fixture_shadow_sqlx",&[]);
+    assert!(flag(admin,"SELECT pg_catalog.to_regnamespace('fixture_shadow_sqlx') IS NULL",&[]));
+    let mut restored=connect();
+    let setting=restored.query("SELECT pg_catalog.current_setting('search_path')",&[]).unwrap();
+    assert!(setting.rows!=vec![vec![Field::Text(b"fixture_shadow_sqlx, pg_catalog".to_vec())]]);
+    restored.close().unwrap();
+    assert_eq!(check(migrations).unwrap().applied(),2);
+    println!("Inherited shadow search_path: three real unqualified failures, qualified native identity and cleanup verified");
+}
+
+fn main() {
+    let args:Vec<String>=std::env::args().collect();
+    assert!(args.len()==2 && args[1]=="--disposable-ci");
+    assert_eq!(fang_sqlx_profile::database_lock_id("fang_sqlx"),Ok(LOCK_KEY));
+    let mut admin=connect();
+    assert!(flag(&mut admin,"SELECT current_database()='fang_sqlx' AND current_user='fang_sqlx' AND current_setting('server_version_num')='170006'",&[]));
+    assert!(flag(&mut admin,"SELECT NOT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public')",&[]));
+    let d1=Digest384::from_bytes(D1); let d2=Digest384::from_bytes(D2);
+    let s1=[Span{start:0,end:ONE.len(),digest:d1}];
+    let s2=[Span{start:0,end:TWO.len(),digest:d2}];
+    let migrations=[Migration{version:1,description:"create fixture",source:ONE,digest:d1,spans:&s1},
+        Migration{version:2,description:"alter fixture",source:TWO,digest:d2,spans:&s2}];
+
+    assert_eq!(check(&migrations),Err(Error::MissingLedger));assert_unlocked(&mut admin);
+    statement(&mut admin,"CREATE TABLE public._sqlx_migrations(version bigint PRIMARY KEY, description text NOT NULL, installed_on timestamptz NOT NULL DEFAULT now(), success boolean NOT NULL, checksum bytea NOT NULL, execution_time bigint NOT NULL)",&[]);
+    assert_eq!(check(&migrations).unwrap().applied(),0);
+    assert_no_source(&mut admin); assert_unlocked(&mut admin);
+    // Independently bound reference digest is not a trusted marker or fallback.
+    let bad=[Migration{version:1,description:"create fixture",source:ONE,digest:d2,spans:&s1}];
+    assert_eq!(check(&bad),Err(Error::Profile(fang_sqlx_profile::Error::SourceDigest)));
+    let wrong_span=[Span{start:0,end:ONE.len(),digest:d2}];
+    let bad=[Migration{version:1,description:"create fixture",source:ONE,digest:d1,spans:&wrong_span}];
+    assert_eq!(check(&bad),Err(Error::Profile(fang_sqlx_profile::Error::SpanDigest)));
+    assert_unlocked(&mut admin);
+
+    statement(&mut admin,"INSERT INTO public._sqlx_migrations(version,description,success,checksum,execution_time) VALUES (1,'create fixture',true,$1,-1)",&[Parameter::Bytes(&D1)]);
+    assert_eq!(check(&migrations).unwrap().applied(),1);
+    statement(&mut admin,"INSERT INTO public._sqlx_migrations(version,description,success,checksum,execution_time) VALUES (2,'alter fixture',true,$1,9)",&[Parameter::Bytes(&D2)]);
+    let report=check(&migrations).unwrap();assert_eq!(report.applied(),2);assert_eq!(report.total(),2);
+    // Deliberate ledger tamperings are isolated fixture data only.
+    statement(&mut admin,"UPDATE public._sqlx_migrations SET success=false WHERE version=1",&[]);
+    assert_eq!(check(&migrations),Err(Error::Profile(fang_sqlx_profile::Error::DirtyLedger)));
+    statement(&mut admin,"UPDATE public._sqlx_migrations SET success=true,description='wrong' WHERE version=1",&[]);
+    assert_eq!(check(&migrations),Err(Error::Profile(fang_sqlx_profile::Error::LedgerMismatch)));
+    statement(&mut admin,"UPDATE public._sqlx_migrations SET description='create fixture',execution_time=-2 WHERE version=1",&[]);
+    assert_eq!(check(&migrations),Err(Error::Profile(fang_sqlx_profile::Error::LedgerTiming)));
+    statement(&mut admin,"UPDATE public._sqlx_migrations SET execution_time=-1,checksum=$1 WHERE version=1",&[Parameter::Bytes(&D2)]);
+    assert_eq!(check(&migrations),Err(Error::Profile(fang_sqlx_profile::Error::LedgerMismatch)));
+    statement(&mut admin,"UPDATE public._sqlx_migrations SET checksum=$1 WHERE version=1",&[Parameter::Bytes(&D1)]);
+    statement(&mut admin,"INSERT INTO public._sqlx_migrations(version,description,success,checksum,execution_time) VALUES (3,'future',true,$1,0)",&[Parameter::Bytes(&D2)]);
+    assert_eq!(check(&migrations),Err(Error::Profile(fang_sqlx_profile::Error::LedgerLength)));
+    statement(&mut admin,"DELETE FROM public._sqlx_migrations WHERE version=3",&[]);
+    statement(&mut admin,"ALTER TABLE public._sqlx_migrations ENABLE ROW LEVEL SECURITY",&[]);
+    assert_eq!(check(&migrations),Err(Error::LedgerCatalog));
+    statement(&mut admin,"ALTER TABLE public._sqlx_migrations DISABLE ROW LEVEL SECURITY",&[]);
+    statement(&mut admin,"ALTER TABLE public._sqlx_migrations ALTER COLUMN installed_on DROP DEFAULT",&[]);
+    assert_eq!(check(&migrations),Err(Error::LedgerCatalog));
+    statement(&mut admin,"ALTER TABLE public._sqlx_migrations ALTER COLUMN installed_on SET DEFAULT now()",&[]);
+    assert_eq!(check(&migrations).unwrap().applied(),2);
+    assert_no_source(&mut admin);
+
+    hostile_path(&mut admin,&migrations);
+
+    // Independent holder, exact matching SQLx bigint key, no retry.
+    assert!(flag(&mut admin,LOCK,&[Parameter::I64(LOCK_KEY)]));
+    assert_eq!(check(&migrations),Err(Error::LockBusy));
+    assert!(flag(&mut admin,UNLOCK,&[Parameter::I64(LOCK_KEY)]));assert_unlocked(&mut admin);
+    // Reject a caller-owned session that already acquired an advisory lock
+    // instead of accidentally acquiring the same session lock recursively.
+    let mut held=connect();assert!(flag(&mut held,LOCK,&[Parameter::I64(LOCK_KEY)]));
+    let scope=Scope::from_trusted_identity("fang_sqlx","fang_sqlx").unwrap();
+    assert_eq!(inspect(held,&scope,&migrations,Duration::from_secs(10),&AtomicBool::new(false)),Err(Error::Identity));
+    // The server may not yet have observed the dropped transport. Poll only
+    // this synthetic cleanup probe under a bounded delay, never inspect retry.
+    let mut released=false;
+    for _ in 0..100 {
+        if flag(&mut admin,LOCK,&[Parameter::I64(LOCK_KEY)]) {released=true;break;}
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(released);assert!(flag(&mut admin,UNLOCK,&[Parameter::I64(LOCK_KEY)]));
+    let wrong=Scope::from_trusted_identity("different","fang_sqlx").unwrap();
+    assert_eq!(inspect(connect(),&wrong,&migrations,Duration::from_secs(10),&AtomicBool::new(false)),Err(Error::Identity));
+    assert_eq!(inspect(connect(),&scope,&migrations,Duration::from_secs(10),&AtomicBool::new(true)),Err(Error::Cancelled));
+    assert_eq!(check(&migrations).unwrap().applied(),2);
+    assert!(flag(&mut admin,"SELECT count(*)=2 AND bool_and(success) FROM public._sqlx_migrations",&[]));
+    assert_no_source(&mut admin);assert_unlocked(&mut admin);
+    admin.close().unwrap();
+    println!("Pinned real PostgreSQL read-only SQLx preflight: digests, exact prefix/catalog, locks/release/refusals and no source execution");
+}

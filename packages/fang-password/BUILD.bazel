@@ -1,0 +1,45 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+cc_library(
+    name = "password_shim",
+    srcs = ["shim.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    deps = ["@fang_openssl_backend//:openssl"],
+)
+
+rattle_library(
+    name = "fang_password",
+    deps = ["@fang_tls_openssl//:fang_tls_openssl", "@rattle//library/std"],
+    cc_deps = [":password_shim"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "password_test",
+    crate = ":fang_password",
+    cc_deps = [],
+    axioms = [
+        "fang_password::ffi::fang_password_argon2id_atuin",
+        "fang_tls_openssl::ffi::fang_crypto_cleanse",
+        "fang_tls_openssl::ffi::fang_crypto_constant_time_eq",
+        "fang_tls_openssl::ffi::fang_crypto_hmac_sha256",
+        "fang_tls_openssl::ffi::fang_crypto_pbkdf2_sha256",
+        "fang_tls_openssl::ffi::fang_crypto_random_fill",
+        "fang_tls_openssl::ffi::fang_crypto_sha256",
+        "fang_tls_openssl::ffi::fang_tls_close",
+        "fang_tls_openssl::ffi::fang_tls_open",
+        "fang_tls_openssl::ffi::fang_tls_read",
+        "fang_tls_openssl::ffi::fang_tls_write",
+    ],
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+cc_test(
+    name = "shim_test",
+    srcs = ["tests/shim_test.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    deps = [":password_shim", "@fang_openssl_backend//:openssl"],
+)

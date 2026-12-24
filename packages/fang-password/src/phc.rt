@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+
+// Fixed PHC grammar: no general parameter parser, unchecked integer,
+// arbitrary allocation, optional field, trailing bytes, or algorithm choice.
+use crate::{policy, Error, PasswordHash, Tag, PHC_BYTES};
+use fang_tls_openssl::cleanse;
+
+const PREFIX: &[u8] = b"$argon2id$v=19$m=19456,t=2,p=1$";
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) struct Parsed {
+    pub salt: [u8; 16],
+    pub tag: Tag,
+}
+
+// These two fixed-size cases exclude padding and require zero unused bits.
+// These functions are used only with the admitted 16/22 or 32/43 pairs.
+fn decode(input: &[u8], output: &mut [u8]) -> bool {
+    if !((input.len() == 22 && output.len() == 16)
+        || (input.len() == 43 && output.len() == 32)) { return false; }
+    let mut at = 0;
+    let mut out = 0;
+    while out + 3 <= output.len() {
+        let Some(a) = policy::base64_digit(input[at]) else { return false; };
+        let Some(b) = policy::base64_digit(input[at + 1]) else { return false; };
+        let Some(c) = policy::base64_digit(input[at + 2]) else { return false; };
+        let Some(d) = policy::base64_digit(input[at + 3]) else { return false; };
+        output[out] = a * 4 + b / 16;
+        output[out + 1] = (b % 16) * 16 + c / 4;
+        output[out + 2] = (c % 4) * 64 + d;
+        at += 4;
+        out += 3;
+    }
+    let Some(a) = policy::base64_digit(input[at]) else { return false; };
+    let Some(b) = policy::base64_digit(input[at + 1]) else { return false; };
+    if output.len() - out == 1 {
+        if !policy::salt_tail(b) { return false; }
+        output[out] = a * 4 + b / 16;
+    } else {
+        let Some(c) = policy::base64_digit(input[at + 2]) else { return false; };
+        if !policy::tag_tail(c) { return false; }
+        output[out] = a * 4 + b / 16;
+        output[out + 1] = (b % 16) * 16 + c / 4;
+    }
+    true
+}
+
+fn encode(input: &[u8], output: &mut [u8]) -> bool {
+    if !((input.len() == 16 && output.len() == 22)
+        || (input.len() == 32 && output.len() == 43)) { return false; }
+    let mut at = 0;
+    let mut out = 0;
+    while at + 3 <= input.len() {
+        let a = input[at];
+        let b = input[at + 1];
+        let c = input[at + 2];
+        output[out] = ALPHABET[(a / 4) as usize];
+        output[out + 1] = ALPHABET[((a % 4) * 16 + b / 16) as usize];
+        output[out + 2] = ALPHABET[((b % 16) * 4 + c / 64) as usize];
+        output[out + 3] = ALPHABET[(c % 64) as usize];
+        at += 3;
+        out += 4;
+    }
+    let a = input[at];
+    output[out] = ALPHABET[(a / 4) as usize];
+    if input.len() - at == 1 {
+        output[out + 1] = ALPHABET[((a % 4) * 16) as usize];
+    } else {
+        let b = input[at + 1];
+        output[out + 1] = ALPHABET[((a % 4) * 16 + b / 16) as usize];
+        output[out + 2] = ALPHABET[((b % 16) * 4) as usize];
+    }
+    true
+}
+
+pub(crate) fn parse(text: &[u8]) -> Result<Parsed, Error> {
+    policy::phc_size(text.len()).ok_or(Error::InvalidHash)?;
+    if &text[..31] != PREFIX || text[53] != b'$' { return Err(Error::InvalidHash); }
+    let mut parsed = Parsed { salt: [0; 16], tag: Tag([0; 32]) };
+    if !decode(&text[31..53], &mut parsed.salt)
+        || !decode(&text[54..97], &mut parsed.tag.0) { return Err(Error::InvalidHash); }
+    Ok(parsed)
+}
+
+pub(crate) fn format(salt: &[u8; 16], tag: &Tag) -> Result<PasswordHash, Error> {
+    let mut bytes = [0; PHC_BYTES];
+    bytes[..31].copy_from_slice(PREFIX);
+    bytes[53] = b'$';
+    if !encode(salt, &mut bytes[31..53]) || !encode(&tag.0, &mut bytes[54..97]) {
+        cleanse(&mut bytes);
+        return Err(Error::Backend);
+    }
+    Ok(PasswordHash(bytes))
+}

@@ -77,6 +77,96 @@ fn pool_test() -> Result<(), Error> {
     Ok(())
 }
 
+// Real disposable PostgreSQL 17.6 command-only acknowledgement coverage.
+fn command_test() -> Result<(), Error> {
+    let mut conn = connect()?;
+    let created = conn.query_command_with_timeout("CREATE TEMP TABLE command_items(n int4)", &[],
+        b"CREATE TABLE", TransactionStatus::Idle, TIMEOUT)?;
+    assert_eq!(created.command.as_slice(), b"CREATE TABLE");
+    assert_eq!(created.status, TransactionStatus::Idle);
+    assert_eq!(conn.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?.status, TransactionStatus::InTransaction);
+    let insert = conn.query_command_with_timeout("INSERT INTO command_items VALUES($1)", &[Parameter::I32(42)],
+        b"INSERT 0 1", TransactionStatus::InTransaction, TIMEOUT)?;
+    assert_eq!(insert.command.as_slice(), b"INSERT 0 1");
+    assert_eq!(conn.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK", TransactionStatus::Idle, TIMEOUT)?.status, TransactionStatus::Idle);
+    assert_eq!(conn.query("SELECT count(*) FROM command_items", &[])?.rows, vec![vec![Field::I64(0)]]);
+    conn.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+    conn.query_command_with_timeout("INSERT INTO command_items VALUES($1)", &[Parameter::I32(43)],
+        b"INSERT 0 1", TransactionStatus::InTransaction, TIMEOUT)?;
+    let commit = conn.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, TIMEOUT)?;
+    assert_eq!(commit.command.as_slice(), b"COMMIT");
+    assert_eq!(commit.status, TransactionStatus::Idle);
+    assert_eq!(conn.query("SELECT n FROM command_items", &[])?.rows, vec![vec![Field::I32(43)]]);
+
+    // Real SQLSTATE recovery, including failed transaction and explicit rollback.
+    conn.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+    conn.query_command_with_timeout("SET LOCAL statement_timeout = '50ms'", &[], b"SET", TransactionStatus::InTransaction, TIMEOUT)?;
+    assert_eq!(conn.query_command_with_timeout("DO $$ BEGIN PERFORM pg_sleep(1); END; $$", &[], b"DO", TransactionStatus::InTransaction, TIMEOUT),
+        Err(Error::Database(*b"57014")));
+    assert_eq!(conn.transaction_status(), Some(TransactionStatus::Failed));
+    conn.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK", TransactionStatus::Idle, TIMEOUT)?;
+    assert_eq!(conn.query("SELECT n FROM command_items", &[])?.rows, vec![vec![Field::I32(43)]]);
+
+    // The old public result deliberately cannot distinguish zero columns.
+    let empty = conn.query("SELECT FROM command_items WHERE false", &[])?;
+    assert!(empty.columns.is_empty() && empty.rows.is_empty());
+    assert_eq!(empty.command.as_slice(), b"SELECT 0");
+    assert_eq!(conn.query_command_with_timeout("SELECT FROM command_items WHERE false", &[], b"SELECT 0", TransactionStatus::Idle, TIMEOUT),
+        Err(Error::Protocol));
+    assert_eq!(conn.transaction_status(), None);
+    assert_eq!(conn.query("SELECT 1", &[]), Err(Error::Closed));
+    conn.close()?;
+
+    let mut mismatch = connect()?;
+    assert_eq!(mismatch.query_command_with_timeout("SET application_name = 'fixture'", &[], b"RESET", TransactionStatus::Idle, TIMEOUT),
+        Err(Error::Protocol));
+    assert_eq!(mismatch.transaction_status(), None);
+    let mut empty_command = connect()?;
+    assert_eq!(empty_command.query_command_with_timeout("/* empty */", &[], b"SET", TransactionStatus::Idle, TIMEOUT), Err(Error::Protocol));
+    assert_eq!(empty_command.transaction_status(), None);
+
+    // In a failed transaction PostgreSQL treats COMMIT as ROLLBACK and
+    // returns an idle ReadyForQuery. The legacy query API reports that tag;
+    // a separate strict attempt must not turn it into a COMMIT witness.
+    let mut legacy = connect()?;
+    legacy.begin()?;
+    assert_eq!(legacy.query("SELECT 1/0", &[]), Err(Error::Database(*b"22012")));
+    assert_eq!(legacy.transaction_status(), Some(TransactionStatus::Failed));
+    let rolled_back = legacy.query("COMMIT", &[])?;
+    assert_eq!(rolled_back.command.as_slice(), b"ROLLBACK");
+    assert_eq!(legacy.transaction_status(), Some(TransactionStatus::Idle));
+    legacy.close()?;
+
+    let mut aborted = connect()?;
+    aborted.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+    assert_eq!(aborted.query("SELECT 1/0", &[]), Err(Error::Database(*b"22012")));
+    assert_eq!(aborted.transaction_status(), Some(TransactionStatus::Failed));
+    assert_eq!(aborted.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, TIMEOUT),
+        Err(Error::Protocol));
+    assert_eq!(aborted.transaction_status(), None);
+    assert_eq!(aborted.query("SELECT 1", &[]), Err(Error::Closed));
+    aborted.close()?;
+
+    let mut deferred = connect()?;
+    deferred.query_command_with_timeout("CREATE TEMP TABLE command_deferred(n int4 UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+        &[], b"CREATE TABLE", TransactionStatus::Idle, TIMEOUT)?;
+    deferred.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+    deferred.query_command_with_timeout("INSERT INTO command_deferred VALUES (1), (1)", &[],
+        b"INSERT 0 2", TransactionStatus::InTransaction, TIMEOUT)?;
+    assert_eq!(deferred.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, TIMEOUT), Err(Error::Database(*b"23505")));
+    assert_eq!(deferred.transaction_status(), Some(TransactionStatus::Idle));
+    // No successful COMMIT acknowledgement. Discard, never replay.
+    drop(deferred);
+
+    let mut late = connect()?;
+    assert_eq!(late.query_command_with_timeout("DO $$ BEGIN PERFORM pg_sleep(2); END; $$", &[],
+        b"DO", TransactionStatus::Idle, Duration::from_millis(100)), Err(Error::Timeout));
+    assert_eq!(late.transaction_status(), None);
+    assert_eq!(late.query("SELECT 1", &[]), Err(Error::Closed));
+    println!("PostgreSQL 17.6 command-only acknowledgement integration passed");
+    Ok(())
+}
+
 fn main() -> Result<(), Error> {
     assert!(matches!(Connection::connect_loopback_trust(AUTH_PORT, "fang", "fang", TIMEOUT),
         Err(Error::AuthenticationRequired)));
@@ -137,6 +227,7 @@ fn main() -> Result<(), Error> {
     assert_eq!(terminated.transaction_status(), None);
     assert_eq!(connect()?.query("SELECT 2::int4", &[])?.rows, vec![vec![Field::I32(2)]]);
     pool_test()?;
+    command_test()?;
     println!("PostgreSQL 17.6 protocol integration passed");
     Ok(())
 }

@@ -1,0 +1,213 @@
+#![dialect(Rust)]
+
+//! A bounded borrowed AST. Only the PostgreSQL dialect is implemented.
+//! Values are never rendered into SQL. Identifier tokens have a separate type.
+mod policy;
+#[cfg(test)]
+mod tests;
+
+pub const MAX_COLUMNS: usize = 64;
+pub const MAX_PREDICATES: usize = 64;
+pub const MAX_JOINS: usize = 8;
+pub const MAX_ORDERS: usize = 8;
+pub const MAX_SLOTS: usize = 128;
+pub const MAX_SQL_BYTES: usize = 32 * 1024;
+pub const MAX_VALUE_BYTES: usize = 64 * 1024;
+pub const MAX_BOUND_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error { Identifier, InvalidShape, DuplicateColumn, Limit, TextNul, NullComparison }
+
+/// One ASCII identifier component, never an expression or a dotted string.
+/// Quoting preserves case and permits reserved words used as names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Id<'a>(&'a str);
+
+impl<'a> Id<'a> {
+    pub fn new(name: &'a str) -> Result<Self, Error> {
+        let bytes = name.as_bytes();
+        if !policy::ident_length(bytes.len()) || !policy::first(bytes[0]) { return Err(Error::Identifier); }
+        for &b in &bytes[1..] {
+            if !policy::rest(b) { return Err(Error::Identifier); }
+        }
+        Ok(Self(name))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Table<'a> { schema: Option<Id<'a>>, name: Id<'a> }
+impl<'a> Table<'a> {
+    pub fn named(name: Id<'a>) -> Self { Self { schema: None, name } }
+    pub fn qualified(schema: Id<'a>, name: Id<'a>) -> Self { Self { schema: Some(schema), name } }
+}
+
+#[derive(Clone, Copy)]
+pub struct Column<'a> { table: Option<Id<'a>>, name: Id<'a> }
+impl<'a> Column<'a> {
+    pub fn named(name: Id<'a>) -> Self { Self { table: None, name } }
+    pub fn qualified(table: Id<'a>, name: Id<'a>) -> Self { Self { table: Some(table), name } }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Type { Bool, I32, I64, Text, Bytes }
+
+/// Borrowed values, including typed SQL NULL. Deliberately no Debug of values.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Value<'a> { Null(Type), Bool(bool), I32(i32), I64(i64), Text(&'a str), Bytes(&'a [u8]) }
+
+impl Value<'_> {
+    fn charge(&self) -> Result<usize, Error> {
+        match self {
+            Self::Null(_) => Ok(0),
+            Self::Bool(_) => Ok(1),
+            Self::I32(_) => Ok(4),
+            Self::I64(_) => Ok(8),
+            Self::Text(s) => {
+                if s.len() > MAX_VALUE_BYTES { return Err(Error::Limit); }
+                if s.as_bytes().contains(&0) { return Err(Error::TextNul); }
+                Ok(s.len())
+            }
+            Self::Bytes(b) => if b.len() > MAX_VALUE_BYTES { Err(Error::Limit) } else { Ok(b.len()) },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Compare { Eq, Ne, Lt, Le, Gt, Ge }
+impl Compare {
+    fn sql(self) -> &'static str {
+        match self { Self::Eq => " = ", Self::Ne => " <> ", Self::Lt => " < ", Self::Le => " <= ", Self::Gt => " > ", Self::Ge => " >= " }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Predicate<'a> {
+    Compare(Column<'a>, Compare, Value<'a>),
+    IsNull(Column<'a>),
+    IsNotNull(Column<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub enum Direction { Asc, Desc }
+#[derive(Clone, Copy)]
+pub struct Order<'a> { pub column: Column<'a>, pub direction: Direction }
+#[derive(Clone, Copy)]
+pub struct InnerJoin<'a> { pub table: Table<'a>, pub left: Column<'a>, pub right: Column<'a> }
+#[derive(Clone, Copy)]
+pub struct Set<'a> { pub column: Id<'a>, pub value: Value<'a> }
+
+/// Slices are borrowed immutably, validated on every render, and never executed by this module.
+pub enum Statement<'a> {
+    Select { table: Table<'a>, columns: &'a [Column<'a>], joins: &'a [InnerJoin<'a>],
+        predicates: &'a [Predicate<'a>], order: &'a [Order<'a>], limit: Option<u32> },
+    Insert { table: Table<'a>, values: &'a [Set<'a>] },
+    Update { table: Table<'a>, values: &'a [Set<'a>], predicates: &'a [Predicate<'a>] },
+    Delete { table: Table<'a>, predicates: &'a [Predicate<'a>] },
+}
+
+/// A PostgreSQL-specific plan. No generic dialect guessing, execute method or raw builder.
+pub struct PostgresPlan<'a> { sql: String, parameters: Vec<Value<'a>>, charged: usize }
+
+impl<'a> PostgresPlan<'a> {
+    pub fn sql(&self) -> &str { self.sql.as_str() }
+    pub fn parameters(&self) -> &[Value<'a>] { &self.parameters }
+    fn text(&mut self, sql: &str) -> Result<(), Error> {
+        if sql.len() > MAX_SQL_BYTES - self.sql.len() { return Err(Error::Limit); }
+        self.sql.push_str(sql);
+        Ok(())
+    }
+    fn id(&mut self, id: Id<'_>) -> Result<(), Error> {
+        self.text("\"")?;
+        self.text(id.0)?;
+        self.text("\"")
+    }
+    fn qualified(&mut self, prefix: Option<Id<'_>>, name: Id<'_>) -> Result<(), Error> {
+        if let Some(p) = prefix { self.id(p)?; self.text(".")?; }
+        self.id(name)
+    }
+    fn table(&mut self, t: Table<'_>) -> Result<(), Error> { self.qualified(t.schema, t.name) }
+    fn column(&mut self, c: Column<'_>) -> Result<(), Error> { self.qualified(c.table, c.name) }
+    fn bind(&mut self, value: Value<'a>) -> Result<(), Error> {
+        let slot = policy::next_slot(self.parameters.len()).ok_or(Error::Limit)?;
+        let n = value.charge()?;
+        if n > MAX_BOUND_BYTES - self.charged { return Err(Error::Limit); }
+        self.text("$")?;
+        self.text(&slot.to_string())?;
+        self.parameters.push(value);
+        self.charged += n;
+        Ok(())
+    }
+    fn filters(&mut self, predicates: &[Predicate<'a>], required: bool) -> Result<(), Error> {
+        if predicates.len() > MAX_PREDICATES { return Err(Error::Limit); }
+        if required && predicates.is_empty() { return Err(Error::InvalidShape); }
+        for (i, p) in predicates.iter().enumerate() {
+            self.text(if i == 0 { " WHERE " } else { " AND " })?;
+            match *p {
+                Predicate::Compare(c, op, v) => {
+                    if matches!(v, Value::Null(_)) { return Err(Error::NullComparison); }
+                    self.column(c)?; self.text(op.sql())?; self.bind(v)?;
+                }
+                Predicate::IsNull(c) => { self.column(c)?; self.text(" IS NULL")?; }
+                Predicate::IsNotNull(c) => { self.column(c)?; self.text(" IS NOT NULL")?; }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn assignments(values: &[Set<'_>]) -> Result<(), Error> {
+    if values.is_empty() { return Err(Error::InvalidShape); }
+    if values.len() > MAX_COLUMNS { return Err(Error::Limit); }
+    for i in 0..values.len() {
+        for earlier in &values[..i] {
+            if earlier.column == values[i].column { return Err(Error::DuplicateColumn); }
+        }
+    }
+    Ok(())
+}
+
+pub fn render_postgres<'a>(stmt: &Statement<'a>) -> Result<PostgresPlan<'a>, Error> {
+    let mut p = PostgresPlan { sql: String::new(), parameters: Vec::new(), charged: 0 };
+    match stmt {
+        Statement::Select { table, columns, joins, predicates, order, limit } => {
+            if columns.is_empty() { return Err(Error::InvalidShape); }
+            if columns.len() > MAX_COLUMNS || joins.len() > MAX_JOINS || order.len() > MAX_ORDERS { return Err(Error::Limit); }
+            p.text("SELECT ")?;
+            for (i, c) in columns.iter().enumerate() {
+                if i != 0 { p.text(", ")?; } p.column(*c)?;
+            }
+            p.text(" FROM ")?; p.table(*table)?;
+            for j in *joins {
+                p.text(" INNER JOIN ")?; p.table(j.table)?; p.text(" ON ")?; p.column(j.left)?; p.text(" = ")?; p.column(j.right)?;
+            }
+            p.filters(predicates, false)?;
+            for (i, v) in order.iter().enumerate() {
+                p.text(if i == 0 { " ORDER BY " } else { ", " })?; p.column(v.column)?;
+                p.text(match v.direction { Direction::Asc => " ASC", Direction::Desc => " DESC" })?;
+            }
+            if let Some(n) = limit { p.text(" LIMIT ")?; p.bind(Value::I64(i64::from(*n)))?; }
+        }
+        Statement::Insert { table, values } => {
+            assignments(values)?; p.text("INSERT INTO ")?; p.table(*table)?; p.text(" (")?;
+            for (i, v) in values.iter().enumerate() {
+                if i != 0 { p.text(", ")?; } p.id(v.column)?;
+            }
+            p.text(") VALUES (")?;
+            for (i, v) in values.iter().enumerate() {
+                if i != 0 { p.text(", ")?; } p.bind(v.value)?;
+            }
+            p.text(")")?;
+        }
+        Statement::Update { table, values, predicates } => {
+            assignments(values)?; p.text("UPDATE ")?; p.table(*table)?; p.text(" SET ")?;
+            for (i, v) in values.iter().enumerate() {
+                if i != 0 { p.text(", ")?; } p.id(v.column)?; p.text(" = ")?; p.bind(v.value)?;
+            }
+            p.filters(predicates, true)?;
+        }
+        Statement::Delete { table, predicates } => {
+            p.text("DELETE FROM ")?; p.table(*table)?; p.filters(predicates, true)?;
+        }
+    }
+    Ok(p)
+}

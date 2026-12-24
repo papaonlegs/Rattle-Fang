@@ -1,0 +1,62 @@
+#![dialect(Rust)]
+
+//! Fixed metadata-only witness for the canonical public SQLx 0.9.1 ledger on
+//! PostgreSQL 17.6. Does not read application relations or current sequences.
+//! A matching catalog is not authorization, nor a lock against arbitrary DDL.
+pub(super) const LEDGER_SHAPE: &str = "WITH target AS (
+ SELECT c.oid,c.relowner,c.relam,c.relpersistence,c.relispartition,c.relrowsecurity,c.relforcerowsecurity
+ FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname='public' AND c.relname='_sqlx_migrations' AND c.relkind='r'
+), expected(attnum,colname,type_oid,has_default,collatable) AS (
+ VALUES (1,'version',20,false,false),(2,'description',25,false,true),
+ (3,'installed_on',1184,true,false),(4,'success',16,false,false),
+ (5,'checksum',17,false,false),(6,'execution_time',20,false,false)
+), default_collation AS (
+ SELECT col.oid FROM pg_catalog.pg_collation col
+ JOIN pg_catalog.pg_namespace n ON n.oid=col.collnamespace
+ WHERE n.nspname='pg_catalog' AND col.collname='default' AND col.collisdeterministic
+), matching_columns AS (
+ SELECT a.attnum FROM target t JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid
+ JOIN expected e ON e.attnum=a.attnum
+ WHERE a.attname=e.colname AND a.atttypid=e.type_oid::pg_catalog.oid AND a.atttypmod=-1 AND a.attnotnull
+ AND a.atthasdef=e.has_default AND NOT a.attisdropped AND a.attgenerated='' AND a.attidentity=''
+ AND a.attinhcount=0 AND a.attislocal
+ AND ((e.collatable AND a.attcollation=(SELECT oid FROM default_collation))
+      OR (NOT e.collatable AND a.attcollation=0))
+), matching_pk AS (
+ SELECT co.oid FROM target t
+ JOIN pg_catalog.pg_constraint co ON co.conrelid=t.oid
+ JOIN pg_catalog.pg_index i ON i.indrelid=t.oid AND co.conindid=i.indexrelid
+ JOIN pg_catalog.pg_class ix ON ix.oid=i.indexrelid
+ JOIN pg_catalog.pg_namespace n ON n.oid=ix.relnamespace
+ JOIN pg_catalog.pg_am am ON am.oid=ix.relam
+ WHERE co.conname='_sqlx_migrations_pkey' AND co.contype='p' AND co.convalidated
+ AND NOT co.condeferrable AND NOT co.condeferred AND co.conkey=ARRAY[1]::pg_catalog.int2[]
+ AND n.nspname='public' AND ix.relname='_sqlx_migrations_pkey' AND ix.relkind='i'
+ AND am.amname='btree' AND i.indisvalid AND i.indisready AND i.indislive
+ AND i.indisunique AND i.indimmediate AND i.indisprimary
+ AND NOT i.indisexclusion AND NOT i.indnullsnotdistinct AND i.indpred IS NULL AND i.indexprs IS NULL
+ AND i.indnatts=1 AND i.indnkeyatts=1 AND i.indkey[0]=1 AND i.indoption[0]=0 AND i.indcollation[0]=0
+ AND i.indclass[0]=(SELECT op.oid FROM pg_catalog.pg_opclass op
+ JOIN pg_catalog.pg_namespace n ON n.oid=op.opcnamespace JOIN pg_catalog.pg_am am ON am.oid=op.opcmethod
+ WHERE n.nspname='pg_catalog' AND am.amname='btree' AND op.opcname='int8_ops' AND op.opcdefault AND op.opcintype=20)
+)
+SELECT EXISTS (
+ SELECT 1 FROM target t WHERE t.relpersistence='p' AND NOT t.relispartition
+ AND t.relowner=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=CURRENT_USER)
+ AND EXISTS (SELECT 1 FROM pg_catalog.pg_am am WHERE am.oid=t.relam AND am.amname='heap')
+ AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent=t.oid OR h.inhrelid=t.oid)
+ AND NOT t.relrowsecurity AND NOT t.relforcerowsecurity
+ AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy p WHERE p.polrelid=t.oid)
+ AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger tr WHERE tr.tgrelid=t.oid)
+ AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class=t.oid)
+ AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint co WHERE co.contype='f' AND (co.conrelid=t.oid OR co.confrelid=t.oid))
+ AND (SELECT pg_catalog.count(*) FROM pg_catalog.pg_attribute a WHERE a.attrelid=t.oid AND a.attnum>0)=6
+ AND (SELECT pg_catalog.count(*) FROM matching_columns)=6
+ AND (SELECT pg_catalog.count(*) FROM pg_catalog.pg_attrdef d WHERE d.adrelid=t.oid)=1
+ AND EXISTS (SELECT 1 FROM pg_catalog.pg_attrdef d WHERE d.adrelid=t.oid AND d.adnum=3
+ AND pg_catalog.pg_get_expr(d.adbin,d.adrelid)='now()')
+ AND (SELECT pg_catalog.count(*) FROM pg_catalog.pg_constraint co WHERE co.conrelid=t.oid)=1
+ AND (SELECT pg_catalog.count(*) FROM pg_catalog.pg_index i WHERE i.indrelid=t.oid)=1
+ AND (SELECT pg_catalog.count(*) FROM matching_pk)=1
+) AS admitted";

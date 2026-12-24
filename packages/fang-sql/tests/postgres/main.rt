@@ -1,0 +1,45 @@
+#![dialect(Rust)]
+
+use fang_postgres::{Connection, Field, QueryResult};
+use fang_sql::{Column, Compare, Direction, Id, InnerJoin, Order, PostgresPlan, Predicate, Set, Statement, Table, Type, Value, render_postgres};
+use std::time::Duration;
+
+fn id(name: &str) -> Id<'_> { Id::new(name).unwrap() }
+
+fn run(conn: &mut Connection, plan: &PostgresPlan<'_>) -> QueryResult {
+    fang_sql_postgres::execute(conn, plan).unwrap()
+}
+
+fn main() {
+    let mut db = Connection::connect_loopback_trust(15432, "fang", "fang", Duration::from_secs(5)).unwrap();
+    assert_eq!(db.query("SELECT current_setting('server_version_num')::int4", &[]).unwrap().rows, vec![vec![Field::I32(170006)]]);
+    db.query("CREATE TEMP TABLE \"Order\" (\"id\" int4, \"name\" text, \"blob\" bytea, \"active\" bool)", &[]).unwrap();
+    db.query("CREATE TEMP TABLE \"Groups\" (\"id\" int4)", &[]).unwrap();
+    let t = Table::named(id("Order")); let g = Table::named(id("Groups"));
+    let payload = "O'Brien, $1; #42";
+    let vs = [Set { column:id("id"), value:Value::I32(7) }, Set { column:id("name"), value:Value::Text(payload) },
+              Set { column:id("blob"), value:Value::Bytes(&[0,255,1]) }, Set { column:id("active"), value:Value::Bool(true) }];
+    run(&mut db, &render_postgres(&Statement::Insert { table:t, values:&vs }).unwrap());
+    run(&mut db, &render_postgres(&Statement::Insert { table:g, values:&vs[..1] }).unwrap());
+    let i = Column::qualified(id("Order"),id("id")); let n = Column::qualified(id("Order"),id("name"));
+    let columns = [i,n,Column::qualified(id("Order"),id("blob")),Column::qualified(id("Order"),id("active"))];
+    let join = [InnerJoin { table:g, left:i, right:Column::qualified(id("Groups"),id("id")) }];
+    let ps = [Predicate::Compare(i,Compare::Eq,Value::I32(7))];
+    let order = [Order { column:i,direction:Direction::Desc }];
+    let select = Statement::Select { table:t,columns:&columns,joins:&join,predicates:&ps,order:&order,limit:Some(1) };
+    let select_plan = render_postgres(&select).unwrap();
+    assert_eq!(run(&mut db,&select_plan).rows,vec![vec![Field::I32(7),Field::Text(payload.as_bytes().to_vec()),Field::Bytes(vec![0,255,1]),Field::Bool(true)]]);
+    let null = [Set { column:id("name"),value:Value::Null(Type::Text) }];
+    let update = render_postgres(&Statement::Update { table:t,values:&null,predicates:&ps }).unwrap();
+    db.begin().unwrap(); run(&mut db,&update);
+    assert_eq!(run(&mut db,&select_plan).rows[0][1],Field::Null);
+    db.rollback().unwrap();
+    assert_eq!(run(&mut db,&select_plan).rows[0][1],Field::Text(payload.as_bytes().to_vec()));
+    db.begin().unwrap(); run(&mut db,&update); db.commit().unwrap();
+    assert_eq!(run(&mut db,&select_plan).rows[0][1],Field::Null);
+    let del = [Predicate::IsNull(n)];
+    run(&mut db,&render_postgres(&Statement::Delete { table:t,predicates:&del }).unwrap());
+    assert!(run(&mut db,&select_plan).rows.is_empty());
+    db.close().unwrap();
+    println!("PostgreSQL 17.6 typed builder plan: bound values, join, filtering, limit, CRUD, rollback and commit passed");
+}

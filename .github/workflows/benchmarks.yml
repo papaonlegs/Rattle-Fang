@@ -221,7 +221,8 @@ jobs:
           go-version-file: benchmarks/gin/go.mod
           cache: false
       - name: Test the harness
-        run: python3 -I -m unittest discover -s benchmarks -p 'test_run.py'
+        # One pattern for both files. A pull request branch that is older than one of them still passes.
+        run: python3 -I -m unittest discover -s benchmarks -p 'test_[cr]*.py'
       - name: Test and build the Go request generator
         run: |
           log="$RUNNER_TEMP/benchmark-output/go-build.log"

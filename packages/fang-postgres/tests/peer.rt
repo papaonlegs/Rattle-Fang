@@ -325,6 +325,153 @@ mod partial_io {
         assert_eq!(trace.output.as_slice(), &REQUEST[..sent]);
     }
 
+    fn command_reject(reply: &'static [u8], expected: Error, fault: Option<(Direction, Fault)>) {
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let mut session = open(&log, BUDGET);
+        let budget = if fault == Some((Direction::Read, Fault::Late)) { Duration::from_secs(1) } else { BUDGET };
+        let mut exchange = Exchange::new(reply, budget);
+        exchange.fault = fault;
+        *log.lock().unwrap() = exchange;
+        assert_eq!(session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, budget),
+            Err(expected));
+        assert_eq!(session.transaction_status(), None);
+        assert!(log.lock().unwrap().dropped);
+        assert_eq!(session.query("BEGIN", &[]), Err(Error::Closed));
+        assert_eq!(session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, budget),
+            Err(Error::Closed));
+        session.close().unwrap();
+        let trace = log.lock().unwrap();
+        let sent = if fault == Some((Direction::Write, Fault::Zero)) { 1 } else { REQUEST.len() };
+        assert_eq!(trace.output.as_slice(), &REQUEST[..sent]);
+    }
+
+    fn command_error(reply: &'static [u8], status: TransactionStatus, code: [u8; 5]) {
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let mut session = open(&log, BUDGET);
+        *log.lock().unwrap() = Exchange::new(reply, BUDGET);
+        assert_eq!(session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, BUDGET),
+            Err(Error::Database(code)));
+        assert_eq!(session.transaction_status(), Some(status));
+        {
+            let trace = log.lock().unwrap();
+            assert!(trace.input.is_empty() && !trace.dropped);
+            assert_eq!(trace.output.as_slice(), REQUEST);
+        }
+        // A synchronized SQLSTATE is not a successful command result. An
+        // explicit subsequent rollback is a separate exchange (no replay).
+        *log.lock().unwrap() = Exchange::new(
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dROLLBACK\0Z\0\0\0\x05I", BUDGET);
+        let rollback = session.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK", TransactionStatus::Idle, BUDGET).unwrap();
+        assert_eq!(rollback.command.as_slice(), b"ROLLBACK");
+        assert_eq!(rollback.status, TransactionStatus::Idle);
+        {
+            let trace = log.lock().unwrap();
+            assert!(trace.input.is_empty());
+            assert_eq!(trace.output.as_slice(),
+                b"P\0\0\0\x10\0ROLLBACK\0\0\0B\0\0\0\x0e\0\0\0\0\0\0\0\x01\0\x01D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\x04\x01S\0\0\0\x04");
+        }
+        // Terminate is a new timed operation, with its own deadline.
+        *log.lock().unwrap() = Exchange::new(b"", BUDGET);
+        session.close().unwrap();
+        let trace = log.lock().unwrap();
+        assert_eq!(trace.output.as_slice(), b"X\0\0\0\x04");
+        assert!(trace.dropped);
+    }
+
+    pub fn check_commands() {
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let mut session = open(&log, BUDGET);
+        *log.lock().unwrap() = Exchange::new(b"", BUDGET);
+        for tag in [b"".as_slice(), b"begin", b"BEGIN ", b" BEGIN", b"BE  GIN", b"1 BEGIN",
+            b"BEGIN\0", b"BE\xffGIN", &[b'A'; 64]]
+        {
+            assert_eq!(session.query_command_with_timeout("BEGIN", &[], tag, TransactionStatus::InTransaction, BUDGET),
+                Err(Error::InvalidInput));
+        }
+        assert_eq!(session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::Failed, BUDGET),
+            Err(Error::InvalidInput));
+        assert_eq!(session.query_command_with_timeout("bad\0sql", &[], b"BEGIN", TransactionStatus::InTransaction, BUDGET),
+            Err(Error::InvalidInput));
+        assert_eq!(session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, Duration::ZERO),
+            Err(Error::InvalidInput));
+        assert_eq!(session.transaction_status(), Some(TransactionStatus::Idle));
+        {
+            let trace = log.lock().unwrap();
+            assert!(!trace.dropped && trace.reads == 0 && trace.writes == 0);
+        }
+        *log.lock().unwrap() = Exchange::new(BEGUN, BUDGET);
+        let answer = session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, BUDGET).unwrap();
+        assert_eq!(answer.command.as_slice(), b"BEGIN");
+        assert_eq!(answer.status, TransactionStatus::InTransaction);
+        assert_eq!(session.transaction_status(), Some(TransactionStatus::InTransaction));
+        {
+            let trace = log.lock().unwrap();
+            assert!(trace.input.is_empty() && !trace.dropped);
+            assert_eq!(trace.output.as_slice(), REQUEST);
+        }
+        // The successful command's trace was checked above; close starts
+        // a separate operation rather than extending that command's deadline.
+        *log.lock().unwrap() = Exchange::new(b"", BUDGET);
+        session.close().unwrap();
+        {
+            let trace = log.lock().unwrap();
+            assert_eq!(trace.output.as_slice(), b"X\0\0\0\x04");
+            assert!(trace.dropped);
+        }
+
+        // Independent, fragmented backend transcripts. A trailing command
+        // before Ready, even one with the same tag, is not a second result.
+        let malformed: [&'static [u8]; 14] = [
+            b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x06\0\0C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x06\0\0D\0\0\0\x06\0\0C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04D\0\0\0\x06\0\0",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04I\0\0\0\x04Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x05\0",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x09BEGIN",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0bBEGIN\0\0",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aWRONG\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aWRONG\0E\0\0\0\x16SERROR\0C23505\0Mx\0\0Z\0\0\0\x05I",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05I",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05E",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x06T\0",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04Z\0\0\0\x05T",
+        ];
+        for reply in malformed { command_reject(reply, Error::Protocol, None); }
+        command_reject(BEGUN, Error::Io, Some((Direction::Read, Fault::Zero)));
+        command_reject(BEGUN, Error::Timeout, Some((Direction::Read, Fault::Blocked)));
+        command_reject(BEGUN, Error::Timeout, Some((Direction::Read, Fault::Late)));
+        command_reject(BEGUN, Error::Io, Some((Direction::Write, Fault::Zero)));
+
+        // A COMMIT which sent CommandComplete but lost its final Ready byte
+        // is not acknowledged. The actual request is sent once, then dropped.
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let mut session = open(&log, BUDGET);
+        *log.lock().unwrap() = Exchange::new(BEGUN, BUDGET);
+        session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, BUDGET).unwrap();
+        let mut committed = Exchange::new(
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0bCOMMIT\0Z\0\0\0\x05I", BUDGET);
+        committed.fault = Some((Direction::Read, Fault::Zero));
+        *log.lock().unwrap() = committed;
+        assert_eq!(session.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, BUDGET),
+            Err(Error::Io));
+        assert_eq!(session.transaction_status(), None);
+        assert!(log.lock().unwrap().dropped);
+        assert_eq!(session.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, BUDGET),
+            Err(Error::Closed));
+        session.close().unwrap();
+        assert_eq!(log.lock().unwrap().output.as_slice(),
+            b"P\0\0\0\x0e\0COMMIT\0\0\0B\0\0\0\x0e\0\0\0\0\0\0\0\x01\0\x01D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\x04\x01S\0\0\0\x04");
+
+        command_error(CANCELLED, TransactionStatus::Idle, *b"57014");
+        command_error(b"E\0\0\0\x16SERROR\0C57014\0Mx\0\0Z\0\0\0\x05T",
+            TransactionStatus::InTransaction, *b"57014");
+        command_error(b"E\0\0\0\x16SERROR\0C57014\0Mx\0\0Z\0\0\0\x05E",
+            TransactionStatus::Failed, *b"57014");
+        command_error(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0E\0\0\0\x16SERROR\0C23505\0Mx\0\0Z\0\0\0\x05I",
+            TransactionStatus::Idle, *b"23505");
+    }
+
     pub fn check() {
         let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
         let mut session = open(&log, BUDGET);
@@ -442,6 +589,7 @@ fn main() -> io::Result<()> {
     refuse(b"Z\0\0\0\x05I", Error::Protocol)?;
     session_phases()?;
     partial_io::check();
+    partial_io::check_commands();
     partial_header()?;
     reset_replies()?;
     println!("Malformed peer, deadline and pool reset tests passed");

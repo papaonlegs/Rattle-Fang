@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test", "rattle_binary")
+
+rattle_library(
+    name = "fang_sqlx_profile",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "profile_test",
+    crate = ":fang_sqlx_profile",
+    fallback = False,
+)
+
+rattle_binary(
+    name = "profile_fixture",
+    root = "tests/oracle.rt",
+    srcs = ["tests/oracle.rt"],
+    deps = [":fang_sqlx_profile", "@rattle//library/std"],
+    fallback = False,
+)

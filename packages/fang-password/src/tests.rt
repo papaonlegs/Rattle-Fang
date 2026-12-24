@@ -1,0 +1,106 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[test]
+fn scalar_boundaries() {
+    assert_eq!(policy::password_size(0), Some(0));
+    assert_eq!(policy::password_size(MAX_PASSWORD_BYTES), Some(MAX_PASSWORD_BYTES));
+    assert_eq!(policy::password_size(MAX_PASSWORD_BYTES + 1), None);
+    assert_eq!(policy::phc_size(96), None);
+    assert_eq!(policy::phc_size(97), Some(97));
+    assert_eq!(policy::phc_size(98), None);
+    assert_eq!(policy::admitted_limit(1, MEMORY_KIB - 1), None);
+    assert_eq!(policy::admitted_limit(1, MEMORY_KIB), Some(1));
+    assert_eq!(policy::admitted_limit(MAX_ACTIVE, MAX_ACTIVE * MEMORY_KIB), Some(MAX_ACTIVE));
+    assert_eq!(policy::admitted_limit(MAX_ACTIVE + 1, u32::MAX), None);
+    assert_eq!(policy::admitted_limit(0, u32::MAX), None);
+    assert_eq!(policy::reserve(7, 8), Some(8));
+    assert_eq!(policy::reserve(8, 8), None);
+    assert_eq!(policy::release(0), None);
+    assert_eq!(policy::release(8), Some(7));
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for n in 0u16..=255 {
+        let mut expected = None;
+        for (i, byte) in alphabet.iter().enumerate() {
+            if *byte == n as u8 { expected = Some(i as u8); }
+        }
+        assert_eq!(policy::base64_digit(n as u8), expected);
+        assert_eq!(policy::salt_tail(n as u8), n % 16 == 0);
+        assert_eq!(policy::tag_tail(n as u8), n % 4 == 0);
+    }
+}
+
+#[test]
+fn canonical_codec_and_rejections() {
+    for seed in 0u16..=255 {
+        let mut salt = [0u8; 16];
+        let mut tag = Tag([0; 32]);
+        for i in 0..16 { salt[i] = ((seed + i as u16 * 17) % 256) as u8; }
+        for i in 0..32 { tag.0[i] = ((seed + i as u16 * 13) % 256) as u8; }
+        let text = phc::format(&salt, &tag).unwrap();
+        let parsed = phc::parse(text.as_bytes()).unwrap();
+        assert!(parsed.salt == salt && parsed.tag.0 == tag.0);
+    }
+
+    let text = phc::format(&[0; 16], &Tag([0; 32])).unwrap();
+    let mut bytes = *text.as_bytes();
+    for index in 0..31 {
+        bytes[index] = b'!';
+        assert!(matches!(phc::parse(&bytes), Err(Error::InvalidHash)));
+        bytes[index] = text.as_bytes()[index];
+    }
+    for index in 31..97 {
+        bytes[index] = b'=';
+        assert!(matches!(phc::parse(&bytes), Err(Error::InvalidHash)));
+        bytes[index] = text.as_bytes()[index];
+    }
+    // Same decoded bytes with nonzero unused bits are noncanonical.
+    bytes[52] = b'B';
+    assert!(matches!(phc::parse(&bytes), Err(Error::InvalidHash)));
+    bytes[52] = b'A';
+    bytes[96] = b'B';
+    assert!(matches!(phc::parse(&bytes), Err(Error::InvalidHash)));
+    assert!(matches!(phc::parse(&text.as_bytes()[..96]), Err(Error::InvalidHash)));
+    assert!(matches!(phc::parse(&[0; 98]), Err(Error::InvalidHash)));
+    assert!(matches!(phc::parse(b"$argon2id$v=19$m=4294967295,t=999999,p=16$x$x"), Err(Error::InvalidHash)));
+}
+
+#[test]
+fn capacity_retained_until_permit_drop() {
+    let gate = PasswordGate::new(1, MEMORY_KIB).unwrap();
+    let held = gate.enter().unwrap();
+    // Reject invalid input before capacity/provider work.
+    assert!(matches!(gate.verify(b"fixture", b"bad"), Err(Error::InvalidHash)));
+    assert!(matches!(gate.hash(&[0; MAX_PASSWORD_BYTES + 1]), Err(Error::PasswordTooLong)));
+    assert!(matches!(gate.hash(b"fixture"), Err(Error::Busy)));
+    drop(held);
+    assert!(gate.enter().is_ok());
+    let two = PasswordGate::new(2, 2 * MEMORY_KIB).unwrap();
+    std::thread::scope(|scope| {
+        let first = two.enter().unwrap();
+        scope.spawn(|| {
+            let second = two.enter().unwrap();
+            assert!(matches!(two.enter(), Err(Error::Busy)));
+            drop(second);
+        }).join().unwrap();
+        assert!(two.enter().is_ok());
+        drop(first);
+    });
+}
+
+#[test]
+fn actual_provider_smoke_or_explicit_unavailable() {
+    // The independent hosted consumer requires success on isolated mode;
+    // this mode-neutral unit test also runs on the deliberate 3.0 negative.
+    let gate = PasswordGate::new(1, MEMORY_KIB).unwrap();
+    match gate.hash(b"synthetic fixture") {
+        Ok(hash) => {
+            assert_eq!(gate.verify(b"synthetic fixture", hash.as_bytes()), Ok(true));
+            assert_eq!(gate.verify(b"wrong fixture", hash.as_bytes()), Ok(false));
+        }
+        Err(Error::Unavailable) => (),
+        Err(_) => panic!("unexpected provider result"),
+    }
+    assert!(gate.enter().is_ok());
+}
