@@ -1,12 +1,17 @@
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.core.specs.Text.Char use to_ascii_lowercase
 from Rattle.fang.specs.Edges use Trimmed, ows
 from Rattle.fang.specs.Framing use Named
-from Rattle.fang.specs.Transfer use Checked, list, scan
+from Rattle.fang.specs.Transfer use Checked, advance, list, scan, step
 from Rattle.fang.types use protocol-framing-Coding as Coding, protocol-transfer-Position as Position
-from RattleGenerated.Prelude use Some
-from std.Bool use Bool, cond, false, true
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
+from std.Option use none, some
 from std.Path use ◌≡◌
+from text.TextBytes use bytes
 
 -- The list recognizer cannot turn a coding chain into supported framing.
 pub supported : (raw : List ℕ) → Checked raw (Some Coding.Chunked)
@@ -36,3 +41,63 @@ no_separator_after_chunked rest = grind
 pub escaped_quote : (rest : List ℕ)
     → scan Position.Quoted (92 ∷ 34 ∷ rest) ≡ scan Position.Quoted rest
 escaped_quote rest = grind
+
+-- Match the letters from index n through the end of the word, then only OWS.
+abbrev pub chunked_tail : ℕ → List ℕ → Bool
+chunked_tail n [] = eqb n 7
+chunked_tail n (b ∷ rest) =
+    elim (get_elem? (bytes "chunked") n) [
+        none ↦ eqb n 7 && only_ows (b ∷ rest)
+      | some c ↦ eqb (to_ascii_lowercase b) c && chunked_tail (n + 1) rest
+    ]
+
+abbrev pub padded_chunked : List ℕ → Bool
+padded_chunked [] = false
+padded_chunked (b ∷ rest) = cond (ows b) (padded_chunked rest) (chunked_tail 0 (b ∷ rest))
+
+abbrev pub chunked_after_comma : List ℕ → Bool
+chunked_after_comma [] = false
+chunked_after_comma (b ∷ rest) = (eqb b 44 && padded_chunked rest) || chunked_after_comma rest
+
+mismatch : (rest : List ℕ) → chunked_tail 8 rest ≡ false
+mismatch [] = grind
+mismatch (b ∷ rest) = grind
+
+matching_letter : (n b : ℕ) (rest : List ℕ)
+    → chunked_tail (advance n b) rest ≡ true → chunked_tail n (b ∷ rest) ≡ true
+matching_letter n b rest matched = grind (mismatch rest)
+
+-- At a coding boundary the final word may start here. In a name it must
+-- complete the matched prefix. Outside both it needs a later comma.
+abbrev ending : Option Position → List ℕ → Bool
+ending None text = false
+ending (Some Position.BeforeCoding) text = padded_chunked text || chunked_after_comma text
+ending (Some (Position.CodingName n)) text = chunked_tail n text || chunked_after_comma text
+ending (Some Position.AfterChunked) text = only_ows text
+ending (Some _) text = chunked_after_comma text
+
+ending_step : (s : Position) (b : ℕ) (rest : List ℕ)
+    → ending (step s b) rest ≡ true → ending (Some s) (b ∷ rest) ≡ true
+ending_step Position.BeforeCoding b rest valid = grind (matching_letter 0 b rest)
+ending_step (Position.CodingName n) b rest valid = grind (matching_letter n b rest)
+ending_step Position.AfterCoding b rest valid = grind
+ending_step Position.AfterChunked b rest valid = grind
+ending_step Position.BeforeKey b rest valid = grind
+ending_step Position.Key b rest valid = grind
+ending_step Position.AfterKey b rest valid = grind
+ending_step Position.BeforeValue b rest valid = grind
+ending_step Position.TokenValue b rest valid = grind
+ending_step Position.Quoted b rest valid = grind
+ending_step Position.Escaped b rest valid = grind
+
+scan_ending : (text : List ℕ) (state : Option Position)
+    → (elim state [ None ↦ false | Some s ↦ scan s text ]) ≡ true → ending state text ≡ true
+scan_ending text None accepted = grind
+scan_ending [] (Some s) accepted = grind
+scan_ending (b ∷ rest) (Some s) accepted = ending_step s b rest (scan_ending rest (step s b) accepted)
+
+-- The final standalone word spans the whole value apart from OWS,
+-- or follows a comma with optional OWS on either side of the word.
+pub list_ends_in_chunked : (text : List ℕ) → list text ≡ true
+    → (padded_chunked text || chunked_after_comma text) ≡ true
+list_ends_in_chunked text accepted = scan_ending text (Some Position.BeforeCoding) accepted
