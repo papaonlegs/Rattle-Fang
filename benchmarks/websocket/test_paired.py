@@ -86,6 +86,28 @@ class PairedTests(unittest.TestCase):
             self.assertIn("metrics", pair["base"])
             self.assertIsNone(pair["change"])
 
+    def test_complete_cell_uses_the_base_in_both_orders(self):
+        heads = [15, 5, 10, 20, 8, 12]
+
+        def sample(binary, client, logs, arm, budget, repetition, *args, **kwargs):
+            self.assertEqual(binary, arm)
+            row = fixture()
+            value = 10 if arm == "base" else heads[repetition - 1]
+            row["Metrics"]["Phases"][0].update(P50NS=value, P95NS=value, P99NS=value, LatencyNS=[value] * 4096)
+            return row
+
+        report = dict(cpu_model="test", base="b", head="h", ticks=100, placement=POLICY, backlog=4096, pairs=[])
+        visits = [v for v in paired.schedule(POLICY) if v[:2] == ("shared", "binary-65536")]
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), patch.object(
+                paired, "schedule", return_value=visits):
+            binaries = dict(base="base", head="head", client="client")
+            self.assertEqual(paired.measure(report, binaries, Path(tmp), sample), 0)
+            changes = [round(pair["change"]["P99NS"]) for pair in report["pairs"]]
+            self.assertEqual(changes, [50, -50, 0, 100, -20, 20])
+            summary = (Path(tmp) / "summary.md").read_text()
+            self.assertIn("| shared | binary-65536 | 6/6 |", summary)
+            self.assertIn("| +10.00 (-50.00 to +100.00) | 3 |", summary)
+
 
 if __name__ == "__main__":
     unittest.main()
