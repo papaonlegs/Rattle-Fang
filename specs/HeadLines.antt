@@ -1,14 +1,15 @@
 -- Line discipline of an HTTP/1 request head: where each line ends, which bytes it keeps, and the limits on
 -- the head, on its request line and on the number of its field lines.
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
 from Rattle.fang.types use protocol-head_lines-HEADER_LIMIT as HEADER_LIMIT,
     protocol-head_lines-HEAD_LIMIT as HEAD_LIMIT, protocol-head_lines-LINE_LIMIT as LINE_LIMIT,
     protocol-head_lines-Lines as Lines, protocol-head_lines-Step as Step
 from RattleGenerated.Prelude use None, Option, Some
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
-from native.List use length
+from native.List use length, take
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
 
 abbrev pub lines : (head line fields : ℕ) (started blank carriage : Bool) → Lines
 lines head line fields started blank carriage =
@@ -151,3 +152,26 @@ abbrev pub buffer_after : Lines → List ℕ → List ℕ → List ℕ
 buffer_after s buffer [] = buffer
 buffer_after s buffer (byte ∷ wire) =
     buffer_after (apply (verdict s byte) s) (buffered (verdict s byte) s buffer byte) wire
+
+-- The state after some bytes, taken one at a time.
+abbrev pub after_bytes : Lines → List ℕ → Lines
+after_bytes s [] = s
+after_bytes s (byte ∷ wire) = after_bytes (apply (verdict s byte) s) wire
+
+abbrev pub keeps : Step → Bool
+keeps Step.Keep = true
+keeps _ = false
+
+-- Whether the current line keeps every one of some bytes, taken one at a time.
+abbrev pub all_kept : Lines → List ℕ → Bool
+all_kept s [] = true
+all_kept s (byte ∷ wire) = keeps (verdict s byte) && all_kept (apply (verdict s byte) s) wire
+
+-- Taking the first `count` bytes at once: the line keeps each of them, and the state and the buffer are those
+-- after taking them one at a time.
+abbrev pub Run : Lines → List ℕ → List ℕ → ℕ → Lines → List ℕ → Type 0
+Run before line bytes count after buffer =
+    (count ≤ length bytes)
+        × (all_kept before (take count bytes) ≡ true)
+        × (after ≡ after_bytes before (take count bytes))
+        × (buffer ≡ buffer_after before line (take count bytes))

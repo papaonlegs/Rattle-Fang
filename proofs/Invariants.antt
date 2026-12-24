@@ -5,16 +5,17 @@ from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Sequences.Search use AllBefore, AllFrom
 from Rattle.fang.crate.given use
     content_length-decode-given, protocol-edges-split_once-given, protocol-edges-trim_end-given,
-    protocol-edges-trim_start-given, protocol-host-name-given, protocol-line_bytes-field_value-given,
-    protocol-line_bytes-method_token-given, protocol-line_bytes-target-given,
+    protocol-edges-trim_start-given, protocol-head_lines-impl-Lines-run-given, protocol-host-name-given,
+    protocol-line_bytes-field_value-given, protocol-line_bytes-method_token-given, protocol-line_bytes-target-given,
     protocol-transfer-ends_in_chunked-given
 from Rattle.fang.specs.Edges use NoDelimiter, ows
 from Rattle.fang.specs.Host use labels, name
 from Rattle.fang.specs.LineBytes use field_value, scan, target, token_bytes
 from Rattle.fang.specs.Transfer use list, scan as coding_scan
 from Rattle.fang.specs use capped_decimal
+from Rattle.fang.specs.HeadLines use plain
 from Rattle.fang.types use MAX_STREAM_LIMIT
-from native.List use length
+from native.List use length, take
 from std.Bool use true
 from std.Path use ◌≡◌
 
@@ -74,4 +75,11 @@ abbrev pub protocol-transfer-ends_in_chunked {𝓁} : protocol-transfer-ends_in_
 protocol-transfer-ends_in_chunked = record {
   loop-byte = λ now.
       coding_scan now.position now.byte-iterator ≡ list now.text.now;
+}
+
+abbrev pub protocol-head_lines-impl-Lines-run {𝓁} : protocol-head_lines-impl-Lines-run-given {𝓁, _}
+protocol-head_lines-impl-Lines-run = record {
+  loop-count = λ now.
+      now.count ≤ now.most × now.most ≤ length now.bytes.now × plain (take now.count now.bytes.now) ≡ true;
+  loop-count-measure = λ now. now.most - now.count;
 }

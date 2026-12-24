@@ -63,13 +63,14 @@ The theorems concern the specification functions, which the contracts tie to the
 
 ### Request-head line discipline
 
-`Head::push` passes each byte of a request head to [`head_lines::Lines::step`](../src/protocol/head_lines.rt). This scanner fills the line buffer. At the end of a request or field line, `Head::push` gives the buffer to `request_line` or `Fields::accept`. The following contracts apply to every input without a precondition.
+`Head::push` passes one byte of a request head to [`head_lines::Lines::step`](../src/protocol/head_lines.rt). Before each such byte, `read_head` lets `Lines::run` take the ordinary bytes that have already arrived in one go. This scanner fills the line buffer. At the end of a request or field line, `Head::push` gives the buffer to `request_line` or `Fields::accept`. The following contracts apply to every input without a precondition.
 
 | Helper | Contract |
 | --- | --- |
 | `Lines::new` | Returns the initial state of [specs/HeadLines.antt](../specs/HeadLines.antt): 8,192 bytes for the head, 2,048 for the request line and 32 field lines. |
 | `Lines::verdict` | Classifies a byte as line content, a pending CR, the LF ending the request line, a field or the head, or a rejection, as specified by `verdict`. |
 | `Lines::step` | On normal return the decision, state and buffer equal `verdict`, `apply` and `buffered` in the specification. The first content byte replaces the previous line, subsequent content bytes append to the buffer, and a rejected byte changes neither state nor buffer. A vector push may allocate and abort on heap exhaustion. |
+| `Lines::run` | Takes the first `count` of the given bytes and returns `count`. The line keeps each of these bytes, and the state and buffer equal those after `Lines::step` has taken them one at a time. The contract doesn't say that the run is as long as possible: a shorter run leaves more bytes to `step`. Copying may allocate and abort on heap exhaustion. |
 | `Lines::stop` | Sets the remaining head budget to zero and leaves the other state unchanged. With no budget, `verdict` rejects every byte. |
 
 [proofs/HeadLines.antt](../proofs/HeadLines.antt) proves the following about a head that starts in the initial state. A head is taken when the scanner reaches its end. In these theorems, “well formed” concerns only line endings, nonempty lines and the three limits. The caller checks request-line and field-line grammar and applies the framing rules separately.
@@ -78,11 +79,12 @@ The theorems concern the specification functions, which the contracts tie to the
 | --- | --- |
 | `taken_heads_are_the_well_formed_heads` | A byte sequence begins with a head that is taken, with given lines and given bytes after it, exactly when two conditions hold. The sequence is those lines, each followed by CR LF, then one more CR LF, then the bytes after the head. No line is empty or holds a CR or an LF, the head takes at most 8,192 bytes with its line endings and its final empty line, the first line takes at most 2,048 bytes with its line ending, and at most 32 lines follow it. |
 | `head_is_its_lines` | Each end of a line of a head that is taken hands over a buffer that holds exactly that line, whatever the buffer held before the head. |
+| `run_leaves_the_head_alone` | For every state, buffer, run of kept bytes and bytes after it: from the state and buffer after the run, the head ends at the same place and hands over the same lines as from those before it. The theorems above therefore also hold for a head that is read in runs. |
 | `unfinished_head_is_bounded`, `buffer_is_bounded` | For every byte sequence, a head that has neither ended nor been rejected has taken at most 8,192 bytes, and a line buffer that starts empty never holds more than 8,192 bytes. |
 
 `head_is_its_lines`, `head_is_within_its_limits` and `rendered_lines_have_their_size` establish the shape and size of a taken head. `well_formed_head_is_taken` proves the converse. The limits appear in the theorems as numbers, so a change to `HEAD_LIMIT`, `LINE_LIMIT` or `HEADER_LIMIT` fails the proof until the statements change with it.
 
-The contracts tie the specification functions to the scanner. The theorems do not cover `Head::push` or its callers. [`read_head` and `testing::first_request`](../src/lib.rt) stop feeding bytes at the first decision other than `More`. At that decision `Head::push` calls `stop` so that a further push rejects. The [protocol tests](../src/protocol.rt) exercise the caller with finite inputs.
+The contracts tie the specification functions to the scanner. The theorems do not cover `Head::push` or its callers. [`read_head` and `testing::first_request`](../src/lib.rt) stop feeding bytes at the first decision other than `More`. At that decision `Head::push` calls `stop` so that a further push rejects. The [protocol tests](../src/protocol.rt) exercise the caller with finite inputs. The tests that look for the first decision read each input byte by byte and again with runs, in pieces of 1, 2, 3, 7 and 1,024 bytes and as a whole, and require the same decision at the same byte.
 
 - `every_short_run_of_line_bytes_follows_the_line_rules` tries every sequence of up to nine tokens (`x:`, CR or LF) at the start of a head, after the bytes `GET / HTTP/1.0`, and after those bytes followed by CR LF. It compares the decision, its position and the completed request's fields with rules stated over whole lines. Cases include two completed fields.
 - `head_limits_count_every_byte` checks both sides of each limit and the position of the first rejection, including a request line or field that exceeds the byte budget before a line ending arrives.
