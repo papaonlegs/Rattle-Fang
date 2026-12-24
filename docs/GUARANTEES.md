@@ -149,7 +149,9 @@ Hosted verification is pending. The [caller tests](../src/protocol.rt) exercise 
 - Every other line is admitted exactly once and in wire order. The stored headers are those lines’ names and trimmed values, and the framing state is their fold, so the [framing theorems](#request-head-framing-selection) apply.
 - The answer is the framing decision for that method, version and state, including whether the head is an upgrade.
 
-The theorem speaks about heads that complete. The contract covers each refusal one byte at a time, but no theorem yet says that every valid head within the limits completes. [`Head::push`](../src/protocol.rt) moves the result into a `Request`; that step, `read_head` and the transport are tested, not proved. A vector push may allocate and abort on heap exhaustion.
+`valid_head_completes` proves the converse. Take any request line and field lines within the scanner's limits. If the request line is valid and permitted, the field lines are admitted in order, and the framing decision accepts them, then a sequence of calls that satisfies the contract completes that head at its last byte, whatever bytes follow. `push_is_determined` in [proofs/Determined.antt](../proofs/Determined.antt) makes it the only one: the contract of `Head::advance` allows exactly one state and one answer for each state and byte. It rests on lemmas that a cut, a trimmed value, a name's rule, a Host value and a coding list each have one reading.
+
+The contract covers each refusal one byte at a time; no theorem describes a refused head as a whole. [`Head::push`](../src/protocol.rt) moves the result into a `Request`; that step, `read_head` and the transport are tested, not proved. A vector push may allocate and abort on heap exhaustion.
 
 Hosted verification is pending.
 

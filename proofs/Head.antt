@@ -1,8 +1,8 @@
--- A completed head: the scanner hands over exactly the lines of the head, the first one is a valid request
--- line, and every later one is admitted in order under the version that the first one names.
-from Prim.Native.Nat use ℕ
+-- A completed head is its lines: the first one is a valid request line, and every later one is admitted in order
+-- under the version that the first one names. Every such head within the limits completes.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
 from Rattle.fang.crate.proofs.FieldLines use Stored, field_lines_in_order
-from Rattle.fang.crate.proofs.HeadLines use head_is_its_lines
+from Rattle.fang.crate.proofs.HeadLines use head_is_its_lines, well_formed_head_is_taken
 from Rattle.fang.specs use declared_length, port
 from Rattle.fang.specs.FieldLines use Accepted, Headers
 from Rattle.fang.specs.Framing use finish
@@ -10,13 +10,15 @@ from Rattle.fang.specs.Framing use start as no_fields
 from Rattle.fang.specs.Head use Act, Completes, FieldAfter, Onward, answer, closed, ended, head_only, is_get, is_head,
     stepped
 from Rattle.fang.specs.Head use start as no_head
-from Rattle.fang.specs.HeadLines use apply, buffered, hand, handed, kept, onward, rest, verdict
+from Rattle.fang.specs.HeadLines use all_plain, apply, buffered, filled, hand, handed, kept, onward, render,
+    rest, size, verdict
 from Rattle.fang.specs.HeadLines use start as no_bytes
 from Rattle.fang.specs.LineBytes use Words
 from Rattle.fang.types use protocol-framing-Fields as Fields, protocol-framing-Verdict as Verdict,
     protocol-Head as Reader, protocol-Start as Start, protocol-head-Outcome as Outcome,
     protocol-head_lines-Step as Line
 from RattleGenerated.Prelude use None, Option, Some
+from native.List use length
 from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
@@ -231,32 +233,218 @@ request_line_begins (byte ∷ wire) after last upgrade r fresh (next, out, pushe
 abbrev pub fresh_head : Bool → Bool → Reader
 fresh_head routed upgrade = record (no_head routed) { allow_upgrade = upgrade }
 
+-- What the bytes of a completed head say about it and about the reader at its end.
+abbrev pub HeadOf : Bool → Bool → List ℕ → List ℕ → Reader → Bool → Type 0
+HeadOf routed allow wire after last upgrade =
+    (request : List ℕ) × (fields : List (List ℕ)) × (s : Start)
+    × (rest no_bytes wire ≡ Some after)
+    × (kept no_bytes wire ≡ request ∷ fields)
+    × Words request s.method s.target s.http11
+    × (routed || is_get s.method ≡ true)
+    × Stored routed s.http11 allow fields no_fields last.fields [] last.headers
+    × (last.start ≡ Some s)
+    × (answer (is_head s.method) (finish s.http11 (is_get s.method) last.fields) ≡ Outcome.Complete upgrade)
+
 -- Whatever the bytes, a head that the reader completes is a whole head of the scanner. Its first line is a valid
 -- request line that the policy permits. Its other lines are admitted in wire order under that line's version, and
 -- the reader holds their framing and their headers. The decision is the framing decision for that request line.
 pub completed_head_is_its_lines : (routed allow : Bool) (wire after : List ℕ) (last : Reader) (upgrade : Bool)
     → Completes declared_length port (fresh_head routed allow) wire after last upgrade
-    → (request : List ℕ) × (fields : List (List ℕ)) × (s : Start)
-        × (rest no_bytes wire ≡ Some after)
-        × (kept no_bytes wire ≡ request ∷ fields)
-        × Words request s.method s.target s.http11
-        × (routed || is_get s.method ≡ true)
-        × Stored routed s.http11 allow fields no_fields last.fields [] last.headers
-        × (last.start ≡ Some s)
-        × (answer (is_head s.method) (finish s.http11 (is_get s.method) last.fields) ≡ Outcome.Complete upgrade)
+    → HeadOf routed allow wire after last upgrade
 completed_head_is_its_lines routed allow wire after last upgrade completed =
     whole (request_line_begins wire after last upgrade (fresh_head routed allow) refl completed)
   where
     whole : Begins (fresh_head routed allow) (rest no_bytes wire) (handed no_bytes [] wire) after last upgrade
-        → (request : List ℕ) × (fields : List (List ℕ)) × (s : Start)
-            × (rest no_bytes wire ≡ Some after)
-            × (kept no_bytes wire ≡ request ∷ fields)
-            × Words request s.method s.target s.http11
-            × (routed || is_get s.method ≡ true)
-            × Stored routed s.http11 allow fields no_fields last.fields [] last.headers
-            × (last.start ≡ Some s)
-            × (answer (is_head s.method) (finish s.http11 (is_get s.method) last.fields) ≡ Outcome.Complete upgrade)
+        → HeadOf routed allow wire after last upgrade
     whole (request, fields, s, first, words, permitted, (left, admitted, named, decided)) =
         (request, fields, s, left, sym (head_is_its_lines [] wire after left).1 ∙ first, words, permitted,
             field_lines_in_order routed s.http11 allow fields no_fields last.fields [] last.headers admitted,
             named, decided)
+
+-- ---- The other direction: valid lines complete
+
+abbrev Ending : List ℕ → List ℕ → Bool → Reader → Type 0
+Ending wire after upgrade r = (last : Reader) × Completes declared_length port r wire after last upgrade
+
+-- What the bytes after a stored request line have to say to complete the head.
+abbrev Fits : Reader → Start → Option (List ℕ) → List (List ℕ) → List ℕ → Bool → Type 0
+Fits r s left lines after upgrade =
+    (left ≡ Some after)
+    × (end : Fields) × (stored : Headers)
+    × Accepted declared_length port r.routed s.http11 r.allow_upgrade lines r.fields end r.headers stored
+    × (answer (is_head s.method) (finish s.http11 (is_get s.method) end) ≡ Outcome.Complete upgrade)
+
+abbrev FitsFrom : List ℕ → List ℕ → Bool → Type 0
+FitsFrom wire after upgrade =
+    (r : Reader) (s : Start)
+    → r.start ≡ Some s
+    → r.lines.started ≡ true
+    → Fits r s (rest r.lines wire) (handed r.lines r.line wire) after upgrade
+    → Ending wire after upgrade r
+
+more_then : (wire : List ℕ) (byte : ℕ) (after : List ℕ) (upgrade : Bool) (r here : Reader)
+    → Act declared_length port (verdict r.lines byte) (stepped (verdict r.lines byte) r byte) here Outcome.More
+    → Ending wire after upgrade here
+    → Ending (byte ∷ wire) after upgrade r
+more_then wire byte after upgrade r here pushed (last, later) = (last, (here, Outcome.More, pushed, later))
+
+-- The call at a byte, stated at the scanner's step `v` and moved to the step that the scanner takes.
+at_step : (r here : Reader) (byte : ℕ) (out : Outcome) (v : Line)
+    → verdict r.lines byte ≡ v
+    → Act declared_length port v (stepped v r byte) here out
+    → Act declared_length port (verdict r.lines byte) (stepped (verdict r.lines byte) r byte) here out
+at_step r here byte out v chosen =
+    subst (λ w. Act declared_length port w (stepped w r byte) here out) (sym chosen)
+
+fit_end : (wire : List ℕ) (byte : ℕ) (after : List ℕ) (upgrade : Bool) (r : Reader) (s : Start)
+    → verdict r.lines byte ≡ Line.End
+    → r.start ≡ Some s
+    → Fits r s (Some wire) [] after upgrade
+    → Ending (byte ∷ wire) after upgrade r
+fit_end wire byte after upgrade r s chosen named (left, end, stored, (same, _), decided) =
+    (closed (stepped Line.End r byte),
+        (closed (stepped Line.End r byte), Outcome.Complete upgrade,
+            at_step r (closed (stepped Line.End r byte)) byte (Outcome.Complete upgrade) Line.End chosen
+                (refl, sym (ap (λ o. ended o r.fields) named
+                    ∙ ap (λ f. answer (is_head s.method) (finish s.http11 (is_get s.method) f)) (sym same)
+                    ∙ decided)),
+            (refl, all_of_it left, refl)))
+  where
+    all_of_it : Some wire ≡ Some after → wire ≡ after
+    all_of_it same_bytes = grind only same_bytes
+
+fit_step : (wire : List ℕ) (byte : ℕ) (after : List ℕ) (upgrade : Bool)
+    → FitsFrom wire after upgrade
+    → (r : Reader) (s : Start) (v : Line)
+    → verdict r.lines byte ≡ v
+    → r.start ≡ Some s
+    → r.lines.started ≡ true
+    → Fits r s (onward v wire (rest (apply v r.lines) wire))
+        (hand v (buffered v r.lines r.line byte)
+            (handed (apply v r.lines) (buffered v r.lines r.line byte) wire)) after upgrade
+    → Ending (byte ∷ wire) after upgrade r
+fit_step wire byte after upgrade onward_from r s Line.Keep chosen named begun fits =
+    more_then wire byte after upgrade r (stepped Line.Keep r byte)
+        (at_step r (stepped Line.Keep r byte) byte Outcome.More Line.Keep chosen (refl, refl))
+        (onward_from (stepped Line.Keep r byte) s named begun fits)
+fit_step wire byte after upgrade onward_from r s Line.Hold chosen named begun fits =
+    more_then wire byte after upgrade r (stepped Line.Hold r byte)
+        (at_step r (stepped Line.Hold r byte) byte Outcome.More Line.Hold chosen (refl, refl))
+        (onward_from (stepped Line.Hold r byte) s named begun fits)
+fit_step wire byte after upgrade onward_from r s Line.RequestLine chosen named begun fits =
+    absurd (grind only (chosen, begun))
+fit_step wire byte after upgrade onward_from r s Line.Field chosen named begun
+        (left, end, stored, (next, more, step, others), decided) =
+    more_then wire byte after upgrade r (filed r byte next more)
+        (at_step r (filed r byte next more) byte Outcome.More Line.Field chosen
+            (subst (λ o. FieldAfter declared_length port o (stepped Line.Field r byte) (filed r byte next more) Outcome.More)
+                (sym named) (next, more, true, step, (refl, refl))))
+        (onward_from (filed r byte next more) s named begun (left, end, stored, others, decided))
+fit_step wire byte after upgrade onward_from r s Line.End chosen named begun fits =
+    fit_end wire byte after upgrade r s chosen named fits
+fit_step wire byte after upgrade onward_from r s Line.Reject chosen named begun (none, _, _, _, _) = absurd (grind only none)
+
+pub fitting_fields_complete : (wire after : List ℕ) (upgrade : Bool) → FitsFrom wire after upgrade
+fitting_fields_complete [] after upgrade r s named begun (none, _, _, _, _) = absurd (grind only none)
+fitting_fields_complete (byte ∷ wire) after upgrade r s named begun fits =
+    fit_step wire byte after upgrade (fitting_fields_complete wire after upgrade) r s (verdict r.lines byte) refl
+        named begun fits
+
+abbrev Valid : Reader → Option (List ℕ) → List (List ℕ) → List ℕ → List ℕ → List (List ℕ) → Start → Bool → Type 0
+Valid r left lines after request fields s upgrade =
+    (lines ≡ request ∷ fields)
+    × Words request s.method s.target s.http11
+    × (r.routed || is_get s.method ≡ true)
+    × Fits r s left fields after upgrade
+
+abbrev ValidFrom : List ℕ → List ℕ → List ℕ → List (List ℕ) → Start → Bool → Type 0
+ValidFrom wire after request fields s upgrade =
+    (r : Reader)
+    → r.lines.started ≡ false
+    → Valid r (rest r.lines wire) (handed r.lines r.line wire) after request fields s upgrade
+    → Ending wire after upgrade r
+
+valid_line : (wire : List ℕ) (byte : ℕ) (after request : List ℕ) (fields : List (List ℕ)) (s : Start) (upgrade : Bool)
+    (r : Reader)
+    → verdict r.lines byte ≡ Line.RequestLine
+    → Valid r (rest (apply Line.RequestLine r.lines) wire)
+        (r.line ∷ handed (apply Line.RequestLine r.lines) r.line wire) after request fields s upgrade
+    → Ending (byte ∷ wire) after upgrade r
+valid_line wire byte after request fields s upgrade r chosen (same, words, permitted, (left, end, stored, others, decided)) =
+    more_then wire byte after upgrade r (opened r byte s)
+        (at_step r (opened r byte s) byte Outcome.More Line.RequestLine chosen
+            (inr (s.method, s.target, s.http11,
+                subst (λ l. Words l s.method s.target s.http11) (sym (first_line same)) words,
+                subst (λ allowed. cond allowed
+                        ((opened r byte s ≡ opened r byte s) × (Outcome.More ≡ Outcome.More))
+                        ((opened r byte s ≡ closed (stepped Line.RequestLine r byte))
+                            × (Outcome.More ≡ Outcome.Reject (is_head s.method))))
+                    (sym permitted) (refl, refl))))
+        (fitting_fields_complete wire after upgrade (opened r byte s) s refl refl
+            (left, end, stored,
+                subst (λ l. Accepted declared_length port r.routed s.http11 r.allow_upgrade l r.fields end r.headers stored)
+                    (sym (later_lines same)) others,
+                decided))
+  where
+    first_line : {others : List (List ℕ)} → r.line ∷ others ≡ request ∷ fields → r.line ≡ request
+    first_line equal = grind only equal
+    later_lines : {others : List (List ℕ)} → r.line ∷ others ≡ request ∷ fields → others ≡ fields
+    later_lines equal = grind only equal
+
+valid_step : (wire : List ℕ) (byte : ℕ) (after request : List ℕ) (fields : List (List ℕ)) (s : Start) (upgrade : Bool)
+    → ValidFrom wire after request fields s upgrade
+    → (r : Reader) (v : Line)
+    → verdict r.lines byte ≡ v
+    → r.lines.started ≡ false
+    → Valid r (onward v wire (rest (apply v r.lines) wire))
+        (hand v (buffered v r.lines r.line byte)
+            (handed (apply v r.lines) (buffered v r.lines r.line byte) wire)) after request fields s upgrade
+    → Ending (byte ∷ wire) after upgrade r
+valid_step wire byte after request fields s upgrade onward_from r Line.Keep chosen fresh valid =
+    more_then wire byte after upgrade r (stepped Line.Keep r byte)
+        (at_step r (stepped Line.Keep r byte) byte Outcome.More Line.Keep chosen (refl, refl))
+        (onward_from (stepped Line.Keep r byte) fresh valid)
+valid_step wire byte after request fields s upgrade onward_from r Line.Hold chosen fresh valid =
+    more_then wire byte after upgrade r (stepped Line.Hold r byte)
+        (at_step r (stepped Line.Hold r byte) byte Outcome.More Line.Hold chosen (refl, refl))
+        (onward_from (stepped Line.Hold r byte) fresh valid)
+valid_step wire byte after request fields s upgrade _ r Line.RequestLine chosen fresh valid =
+    valid_line wire byte after request fields s upgrade r chosen valid
+valid_step wire byte after request fields s upgrade _ r Line.Field chosen fresh _ = absurd (grind only (chosen, fresh))
+valid_step wire byte after request fields s upgrade _ r Line.End chosen fresh _ = absurd (grind only (chosen, fresh))
+valid_step wire byte after request fields s upgrade _ r Line.Reject chosen fresh (_, _, _, (none, _, _, _, _)) =
+    absurd (grind only none)
+
+valid_lines_complete : (wire after request : List ℕ) (fields : List (List ℕ)) (s : Start) (upgrade : Bool)
+    → ValidFrom wire after request fields s upgrade
+valid_lines_complete [] after request fields s upgrade r fresh (_, _, _, (none, _, _, _, _)) = absurd (grind only none)
+valid_lines_complete (byte ∷ wire) after request fields s upgrade r fresh valid =
+    valid_step wire byte after request fields s upgrade (valid_lines_complete wire after request fields s upgrade) r
+        (verdict r.lines byte) refl fresh valid
+
+-- Every valid head within the limits completes. Its request line is valid and permitted, its other lines are admitted
+-- in order, and the framing decision accepts them. Since `push_is_determined`, these are the only calls there are.
+pub valid_head_completes : (routed allow : Bool) (request : List ℕ) (fields : List (List ℕ)) (after : List ℕ)
+    (s : Start) (end : Fields) (stored : Headers) (upgrade : Bool)
+    → all_plain (request ∷ fields) ≡ true
+    → filled (request ∷ fields) ≡ true
+    → size (request ∷ fields) ≤ 8192
+    → length request + 2 ≤ 2048
+    → length fields ≤ 32
+    → Words request s.method s.target s.http11
+    → routed || is_get s.method ≡ true
+    → Accepted declared_length port routed s.http11 allow fields no_fields end [] stored
+    → answer (is_head s.method) (finish s.http11 (is_get s.method) end) ≡ Outcome.Complete upgrade
+    → (last : Reader)
+        × Completes declared_length port (fresh_head routed allow) (render false (request ∷ fields) after) after last upgrade
+valid_head_completes routed allow request fields after s end stored upgrade clean full fits short few words permitted admitted decided =
+    go (well_formed_head_is_taken request fields after clean full fits short few)
+  where
+    go : (rest no_bytes (render false (request ∷ fields) after) ≡ Some after)
+            × (kept no_bytes (render false (request ∷ fields) after) ≡ request ∷ fields)
+        → Ending (render false (request ∷ fields) after) after upgrade (fresh_head routed allow)
+    go (left, lines) =
+        valid_lines_complete (render false (request ∷ fields) after) after request fields s upgrade
+            (fresh_head routed allow) refl
+            ((head_is_its_lines [] (render false (request ∷ fields) after) after left).1 ∙ lines, words, permitted,
+                (left, end, stored, admitted, decided))

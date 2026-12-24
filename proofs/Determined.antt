@@ -1,15 +1,28 @@
--- One answer for each input: a cut, a trimmed value and the rule of a name are determined by the bytes.
+-- One answer for each input: a cut, a trimmed value, the rule of a name, the reading of a line and each call of the
+-- head reader are determined by the bytes and by the state.
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Sequences.Search use AllBefore, AllFrom
 from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.fang.specs use declared_length, port
 from Rattle.fang.specs.Edges use Cut, Leading, NoDelimiter, Trailing, Trimmed, ows
-from Rattle.fang.specs.Framing use Classifies
-from Rattle.fang.types use protocol-framing-Name as Name
+from Rattle.fang.specs.FieldLines use Headers, Meaning, Step
+from Rattle.fang.specs.Framing use Classifies, Named, admit
+from Rattle.fang.specs.Head use Act, FieldAfter, Push, closed, is_get, is_head, stepped
+from Rattle.fang.specs.HeadLines use verdict
+from Rattle.fang.specs.Host use Checked as Host
+from Rattle.fang.specs.Host use name as host_name
+from Rattle.fang.specs.LineBytes use Invalid, Words, field_value, method_token, routed_method, target, version
+from Rattle.fang.specs.Transfer use Checked as Coded
+from Rattle.fang.specs.Transfer use list as coding_list
+from Rattle.fang.types use protocol-Head as Reader, protocol-Start as Start, protocol-framing-Coding as Coding,
+    protocol-framing-Field as Field, protocol-framing-Fields as Fields, protocol-framing-Name as Name,
+    protocol-head-Outcome as Outcome, protocol-head_lines-Step as Line
+from RattleGenerated.Prelude use None, Option, Some
 from native.Bool use eqb, ltb
 from native.List use drop, drop_of_length-le, length, take
-from std.Bool use Bool, false, true
-from std.List use List, [], ◌∷◌
-from std.Logic use inl, inr, ◌⊎◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 true_not_false : true ≡ false → ⊥
@@ -110,3 +123,290 @@ trimmed_is_unique bytes kept other (middle, lead, trail) (centre, front, back) =
 
 pub rule_is_unique : (name : List ℕ) (one two : Name) → Classifies name one → Classifies name two → one ≡ two
 rule_is_unique name one two first second = grind (first, second)
+
+some_inside : {A : Type 0} (a b : A) → Some a ≡ Some b → a ≡ b
+some_inside a b same = grind only same
+
+same_test : (P : Type 0) (one two : Bool) → (one ≡ true ↔ P) → (two ≡ true ↔ P) → one ≡ two
+same_test P true true first second = refl
+same_test P true false first second = sym (second.1 (first.0 refl))
+same_test P false true first second = first.1 (second.0 refl)
+same_test P false false first second = refl
+
+pub words_are_unique : (line method raw other aim : List ℕ) (one two : Bool)
+    → Words line method raw one
+    → Words line other aim two
+    → (method ≡ other) × (raw ≡ aim) × (one ≡ two)
+words_are_unique line method raw other aim one two
+        (rest, word, cut, later, _, _, said) (tail, last, split, further, _, _, says) =
+    (first.0, second.0, some_inside one two (sym said ∙ ap (λ w. version w) second.1 ∙ says))
+  where
+    first : (method ≡ other) × (rest ≡ tail)
+    first = cut_is_unique line 32 method rest other tail cut split
+    second : (raw ≡ aim) × (word ≡ last)
+    second = cut_is_unique tail 32 raw word aim last (subst (λ t. Cut t 32 raw word) first.1 later) further
+
+pub words_are_valid : (line method raw : List ℕ) (http11 : Bool) → Words line method raw http11 → Invalid line → ⊥
+words_are_valid line method raw http11 (rest, word, cut, later, routed, aimed, said) (inl none) =
+    cut_has_its_delimiter line 32 method rest cut none
+words_are_valid line method raw http11 (rest, word, cut, later, routed, aimed, said) (inr (other, tail, split, wrong)) =
+    decide (cut_is_unique line 32 method rest other tail cut split) wrong
+  where
+    decide : (method ≡ other) × (rest ≡ tail)
+        → (routed_method other ≡ false)
+            ⊎ (NoDelimiter tail 32 (length tail)
+                ⊎ ((aim : List ℕ) × (last : List ℕ) × Cut tail 32 aim last
+                    × ((target aim ≡ false) ⊎ (version last ≡ None))))
+        → ⊥
+    decide (same, _) (inl refused) = true_not_false (sym routed ∙ ap (λ m. routed_method m) same ∙ refused)
+    decide (_, same) (inr (inl none)) =
+        cut_has_its_delimiter tail 32 raw word (subst (λ t. Cut t 32 raw word) same later) none
+    decide (_, same) (inr (inr (aim, last, further, inl refused))) =
+        true_not_false (sym aimed
+            ∙ ap (λ t. target t)
+                (cut_is_unique tail 32 raw word aim last (subst (λ t. Cut t 32 raw word) same later) further).0
+            ∙ refused)
+    decide (_, same) (inr (inr (aim, last, further, inr refused))) =
+        none_is_no_some (sym said
+            ∙ ap (λ w. version w)
+                (cut_is_unique tail 32 raw word aim last (subst (λ t. Cut t 32 raw word) same later) further).1
+            ∙ refused)
+      where
+        none_is_no_some : Some http11 ≡ None → ⊥
+        none_is_no_some wrong = grind only wrong
+
+abbrev HostText : List ℕ → Bool → Type 0
+HostText text ok =
+    (NoDelimiter text 58 (length text) × (ok ≡ host_name text))
+    ⊎ ((domain : List ℕ) × (number : List ℕ) × Cut text 58 domain number
+        × (ok ≡ (host_name domain && port number)))
+
+host_text_is_unique : (text : List ℕ) (one two : Bool) → HostText text one → HostText text two → one ≡ two
+host_text_is_unique text one two (inl (_, said)) (inl (_, says)) = said ∙ sym says
+host_text_is_unique text one two (inl (none, _)) (inr (domain, number, cut, _)) =
+    cut_has_its_delimiter text 58 domain number cut none
+host_text_is_unique text one two (inr (domain, number, cut, _)) (inl (none, _)) =
+    cut_has_its_delimiter text 58 domain number cut none
+host_text_is_unique text one two (inr (domain, number, cut, said)) (inr (other, digits, split, says)) =
+    said ∙ ap (λ d. host_name d && port number) same.0 ∙ ap (λ n. host_name other && port n) same.1 ∙ sym says
+  where
+    same : (domain ≡ other) × (number ≡ digits)
+    same = cut_is_unique text 58 domain number other digits cut split
+
+pub host_is_unique : (value : List ℕ) (one two : Bool) → Host port value one → Host port value two → one ≡ two
+host_is_unique value one two (text, trim, said) (other, clean, says) =
+    host_text_is_unique other one two
+        (subst (λ t. HostText t one) (trimmed_is_unique value text other trim clean) said) says
+
+pub coding_is_unique : (value : List ℕ) (one two : Option Coding) → Coded value one → Coded value two → one ≡ two
+coding_is_unique value one two (text, trim, single, named, said) (other, clean, alone, called, says) =
+    said ∙ ap (λ b. cond b (Some Coding.Chunked) (cond (coding_list text) (Some Coding.Unsupported) None)) test
+        ∙ ap (λ t. cond alone (Some Coding.Chunked) (cond (coding_list t) (Some Coding.Unsupported) None)) same
+        ∙ sym says
+  where
+    same : text ≡ other
+    same = trimmed_is_unique value text other trim clean
+    test : single ≡ alone
+    test = same_test (Named other "chunked") single alone
+        (subst (λ t. single ≡ true ↔ Named t "chunked") same named) called
+
+-- What a field says when its name selects `rule`.
+abbrev Reads : Name → List ℕ → List ℕ → Field → Type 0
+Reads Name.Host raw kept field = (ok : Bool) × (field ≡ Field.Host ok) × Host port raw ok
+Reads Name.ContentLength raw kept field = field ≡ Field.ContentLength (declared_length kept)
+Reads Name.TransferEncoding raw kept field =
+    (coding : Option Coding) × (field ≡ Field.TransferEncoding coding) × Coded raw coding
+Reads Name.Upgrade raw kept field = (ok : Bool) × (field ≡ Field.Upgrade ok) × (ok ≡ true ↔ Named kept "websocket")
+Reads Name.Trailer raw kept field = field ≡ Field.Trailer
+Reads Name.Expect raw kept field = field ≡ Field.Expect
+Reads Name.Other raw kept field = field ≡ Field.Other
+
+read_by_rule : (name raw kept : List ℕ) (field : Field)
+    → Meaning declared_length port name raw kept field
+    → (rule : Name) × Classifies name rule × Reads rule raw kept field
+read_by_rule name raw kept (Field.Host ok) (rule, value) = (Name.Host, rule, (ok, refl, value))
+read_by_rule name raw kept (Field.ContentLength n) (rule, value) = (Name.ContentLength, rule, ap Field.ContentLength value)
+read_by_rule name raw kept (Field.TransferEncoding coding) (rule, value) =
+    (Name.TransferEncoding, rule, (coding, refl, value))
+read_by_rule name raw kept (Field.Upgrade ok) (rule, value) = (Name.Upgrade, rule, (ok, refl, value))
+read_by_rule name raw kept Field.Trailer rule = (Name.Trailer, rule, refl)
+read_by_rule name raw kept Field.Expect rule = (Name.Expect, rule, refl)
+read_by_rule name raw kept Field.Other rule = (Name.Other, rule, refl)
+
+reads_once : (rule : Name) (raw kept : List ℕ) (one two : Field)
+    → Reads rule raw kept one
+    → Reads rule raw kept two
+    → one ≡ two
+reads_once Name.Host raw kept one two (a, first, said) (b, second, says) =
+    first ∙ ap Field.Host (host_is_unique raw a b said says) ∙ sym second
+reads_once Name.ContentLength raw kept one two first second = first ∙ sym second
+reads_once Name.TransferEncoding raw kept one two (a, first, said) (b, second, says) =
+    first ∙ ap Field.TransferEncoding (coding_is_unique raw a b said says) ∙ sym second
+reads_once Name.Upgrade raw kept one two (a, first, said) (b, second, says) =
+    first ∙ ap Field.Upgrade (same_test (Named kept "websocket") a b said says) ∙ sym second
+reads_once Name.Trailer raw kept one two first second = first ∙ sym second
+reads_once Name.Expect raw kept one two first second = first ∙ sym second
+reads_once Name.Other raw kept one two first second = first ∙ sym second
+
+pub meaning_is_unique : (name raw kept : List ℕ) (one two : Field)
+    → Meaning declared_length port name raw kept one
+    → Meaning declared_length port name raw kept two
+    → one ≡ two
+meaning_is_unique name raw kept one two first second =
+    compare (read_by_rule name raw kept one first) (read_by_rule name raw kept two second)
+  where
+    compare : ((rule : Name) × Classifies name rule × Reads rule raw kept one)
+        → ((rule : Name) × Classifies name rule × Reads rule raw kept two)
+        → one ≡ two
+    compare (rule, chosen, said) (other, selected, says) =
+        reads_once other raw kept one two
+            (subst (λ r. Reads r raw kept one) (rule_is_unique name rule other chosen selected) said) says
+
+-- Two readings of one line agree on the decision, and on the state and the headers when they admit the line.
+abbrev Agree : Bool → Bool → Fields → Fields → Headers → Headers → Type 0
+Agree one two after later new more = (one ≡ two) × (one ≡ true → (after ≡ later) × (new ≡ more))
+
+abbrev Admits : Bool → Bool → Bool → Fields → List ℕ → List ℕ → Fields → Headers → Headers → Bool → Type 0
+Admits routed http11 upgrade before name raw after old new accepted =
+    (kept : List ℕ) × Trimmed raw kept × (field : Field)
+    × Meaning declared_length port name raw kept field
+    × (admit routed http11 upgrade before field ≡ cond accepted (Some after) None)
+    × (accepted ≡ true → new ≡ old ++ [ (name, kept) ])
+
+abbrev Reading : Bool → Bool → Bool → Fields → List ℕ → List ℕ → Fields → Headers → Headers → Bool → Type 0
+Reading routed http11 upgrade before name raw after old new accepted =
+    cond (method_token name && field_value raw)
+        (Admits routed http11 upgrade before name raw after old new accepted)
+        (accepted ≡ false)
+
+admits_agree : (name kept value : List ℕ) (after later : Fields) (old new more : Headers) (one two : Bool)
+    → kept ≡ value
+    → cond one (Some after) None ≡ cond two (Some later) None
+    → (one ≡ true → new ≡ old ++ [ (name, kept) ])
+    → (two ≡ true → more ≡ old ++ [ (name, value) ])
+    → Agree one two after later new more
+admits_agree name kept value after later old new more true true same decided pushed added =
+    (refl, λ _. (some_inside after later decided,
+        pushed refl ∙ ap (λ v. old ++ [ (name, v) ]) same ∙ sym (added refl)))
+admits_agree name kept value after later old new more true false same decided _ _ = absurd (grind only decided)
+admits_agree name kept value after later old new more false true same decided _ _ = absurd (grind only decided)
+admits_agree name kept value after later old new more false false same decided _ _ =
+    (refl, λ wrong. absurd (true_not_false (sym wrong)))
+
+readings_agree : (routed http11 upgrade : Bool) (before : Fields) (name raw : List ℕ) (after later : Fields)
+    (old new more : Headers) (one two valid : Bool)
+    → cond valid (Admits routed http11 upgrade before name raw after old new one) (one ≡ false)
+    → cond valid (Admits routed http11 upgrade before name raw later old more two) (two ≡ false)
+    → Agree one two after later new more
+readings_agree routed http11 upgrade before name raw after later old new more one two false refused denied =
+    (refused ∙ sym denied, λ wrong. absurd (true_not_false (sym wrong ∙ refused)))
+readings_agree routed http11 upgrade before name raw after later old new more one two true
+        (kept, trim, field, meaning, step, pushed) (value, clean, other, sense, move, added) =
+    admits_agree name kept value after later old new more one two same
+        (sym step ∙ ap (λ f. admit routed http11 upgrade before f) alike ∙ move) pushed added
+  where
+    same : kept ≡ value
+    same = trimmed_is_unique raw kept value trim clean
+    alike : field ≡ other
+    alike = meaning_is_unique name raw value field other
+        (subst (λ k. Meaning declared_length port name raw k field) same meaning) sense
+
+pub step_is_determined : (line : List ℕ) (routed http11 upgrade : Bool) (before after later : Fields)
+    (old new more : Headers) (one two : Bool)
+    → Step declared_length port line routed http11 upgrade before after old new one
+    → Step declared_length port line routed http11 upgrade before later old more two
+    → Agree one two after later new more
+step_is_determined line routed http11 upgrade before after later old new more one two (inl (_, refused)) (inl (_, denied)) =
+    (refused ∙ sym denied, λ wrong. absurd (true_not_false (sym wrong ∙ refused)))
+step_is_determined line routed http11 upgrade before after later old new more one two
+        (inl (none, _)) (inr (name, raw, cut, _)) = cut_has_its_delimiter line 58 name raw cut none
+step_is_determined line routed http11 upgrade before after later old new more one two
+        (inr (name, raw, cut, _)) (inl (none, _)) = cut_has_its_delimiter line 58 name raw cut none
+step_is_determined line routed http11 upgrade before after later old new more one two
+        (inr (name, raw, cut, read)) (inr (other, value, split, seen)) =
+    readings_agree routed http11 upgrade before other value after later old new more one two
+        (method_token other && field_value value)
+        (subst (λ v. Reading routed http11 upgrade before other v after old new one) same.1
+            (subst (λ n. Reading routed http11 upgrade before n raw after old new one) same.0 read))
+        seen
+  where
+    same : (name ≡ other) × (raw ≡ value)
+    same = cut_is_unique line 58 name raw other value cut split
+
+abbrev pub Same : Reader → Reader → Outcome → Outcome → Type 0
+Same one two said says = (one ≡ two) × (said ≡ says)
+
+abbrev Taken : Reader → Start → Reader → Outcome → Type 0
+Taken r s after out =
+    cond (r.routed || is_get s.method)
+        ((after ≡ record r { start = Some s }) × (out ≡ Outcome.More))
+        ((after ≡ closed r) × (out ≡ Outcome.Reject (is_head s.method)))
+
+taken_once : (r : Reader) (s : Start) (one two : Reader) (said says : Outcome) (allowed : Bool)
+    → cond allowed ((one ≡ record r { start = Some s }) × (said ≡ Outcome.More))
+        ((one ≡ closed r) × (said ≡ Outcome.Reject (is_head s.method)))
+    → cond allowed ((two ≡ record r { start = Some s }) × (says ≡ Outcome.More))
+        ((two ≡ closed r) × (says ≡ Outcome.Reject (is_head s.method)))
+    → Same one two said says
+taken_once r s one two said says true (first, more) (second, again) = (first ∙ sym second, more ∙ sym again)
+taken_once r s one two said says false (first, more) (second, again) = (first ∙ sym second, more ∙ sym again)
+
+filed_once : (r : Reader) (s : Start) (one two : Reader) (said says : Outcome) (after later : Fields)
+    (new more : Headers) (taken also : Bool)
+    → Agree taken also after later new more
+    → cond taken ((one ≡ record r { fields = after; headers = new }) × (said ≡ Outcome.More))
+        ((one ≡ closed r) × (said ≡ Outcome.Reject (is_head s.method)))
+    → cond also ((two ≡ record r { fields = later; headers = more }) × (says ≡ Outcome.More))
+        ((two ≡ closed r) × (says ≡ Outcome.Reject (is_head s.method)))
+    → Same one two said says
+filed_once r s one two said says after later new more true true (_, both) (first, asks) (second, again) =
+    (first ∙ ap (λ f. record r { fields = f; headers = new }) (both refl).0
+        ∙ ap (λ h. record r { fields = later; headers = h }) (both refl).1 ∙ sym second, asks ∙ sym again)
+filed_once r s one two said says after later new more true false (wrong, _) _ _ = absurd (true_not_false wrong)
+filed_once r s one two said says after later new more false true (wrong, _) _ _ = absurd (true_not_false (sym wrong))
+filed_once r s one two said says after later new more false false _ (first, asks) (second, again) =
+    (first ∙ sym second, asks ∙ sym again)
+
+field_once : (r one two : Reader) (said says : Outcome) (start : Option Start)
+    → FieldAfter declared_length port start r one said
+    → FieldAfter declared_length port start r two says
+    → Same one two said says
+field_once r one two said says None (first, asks) (second, again) = (first ∙ sym second, asks ∙ sym again)
+field_once r one two said says (Some s) (after, new, taken, step, left) (later, more, also, move, right) =
+    filed_once r s one two said says after later new more taken also
+        (step_is_determined r.line r.routed s.http11 r.allow_upgrade r.fields after later r.headers new more taken also
+            step move) left right
+
+act_once : (r one two : Reader) (said says : Outcome) (step : Line)
+    → Act declared_length port step r one said
+    → Act declared_length port step r two says
+    → Same one two said says
+act_once r one two said says Line.Keep (first, asks) (second, again) = (first ∙ sym second, asks ∙ sym again)
+act_once r one two said says Line.Hold (first, asks) (second, again) = (first ∙ sym second, asks ∙ sym again)
+act_once r one two said says Line.End (first, asks) (second, again) = (first ∙ sym second, asks ∙ sym again)
+act_once r one two said says Line.Reject (first, asks) (second, again) = (first ∙ sym second, asks ∙ sym again)
+act_once r one two said says Line.Field first second = field_once r one two said says r.start first second
+act_once r one two said says Line.RequestLine (inl (_, first, asks)) (inl (_, second, again)) =
+    (first ∙ sym second, asks ∙ sym again)
+act_once r one two said says Line.RequestLine (inl (wrong, _, _)) (inr (method, raw, http11, words, _)) =
+    absurd (words_are_valid r.line method raw http11 words wrong)
+act_once r one two said says Line.RequestLine (inr (method, raw, http11, words, _)) (inl (wrong, _, _)) =
+    absurd (words_are_valid r.line method raw http11 words wrong)
+act_once r one two said says Line.RequestLine (inr (method, raw, http11, words, left))
+        (inr (other, aim, also, phrase, right)) =
+    taken_once r (record { method = other; target = aim; http11 = also }) one two said says
+        (r.routed || is_get other) (subst (λ s. Taken r s one said) same left) right
+  where
+    alike : (method ≡ other) × (raw ≡ aim) × (http11 ≡ also)
+    alike = words_are_unique r.line method raw other aim http11 also words phrase
+    same : ◌≡◌ {A = Start} (record { method = method; target = raw; http11 = http11 })
+        (record { method = other; target = aim; http11 = also })
+    same = grind only alike
+
+-- The contract of `Head::advance` allows exactly one state and one answer for each state and byte.
+pub push_is_determined : (r : Reader) (byte : ℕ) (one two : Reader) (said says : Outcome)
+    → Push declared_length port r byte one said
+    → Push declared_length port r byte two says
+    → Same one two said says
+push_is_determined r byte one two said says =
+    act_once (stepped (verdict r.lines byte) r byte) one two said says (verdict r.lines byte)
