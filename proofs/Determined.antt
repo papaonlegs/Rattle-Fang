@@ -3,6 +3,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Sequences.Search use AllBefore, AllFrom
 from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.fang.crate.proofs.LineBytes use same_bytes
 from Rattle.fang.specs use declared_length, port
 from Rattle.fang.specs.Edges use Cut, Leading, NoDelimiter, Trailing, Trimmed, ows
 from Rattle.fang.specs.FieldLines use Headers, Meaning, Step
@@ -211,7 +212,7 @@ coding_is_unique value one two (text, trim, single, named, said) (other, clean, 
         (subst (λ t. single ≡ true ↔ Named t "chunked") same named) called
 
 -- What a field says when its name selects `rule`.
-abbrev Reads : Name → List ℕ → List ℕ → Field → Type 0
+abbrev pub Reads : Name → List ℕ → List ℕ → Field → Type 0
 Reads Name.Host raw kept field = (ok : Bool) × (field ≡ Field.Host ok) × Host port raw ok
 Reads Name.ContentLength raw kept field = field ≡ Field.ContentLength (declared_length kept)
 Reads Name.TransferEncoding raw kept field =
@@ -410,3 +411,25 @@ pub push_is_determined : (r : Reader) (byte : ℕ) (one two : Reader) (said says
     → Same one two said says
 push_is_determined r byte one two said says =
     act_once (stepped (verdict r.lines byte) r byte) one two said says (verdict r.lines byte)
+
+-- When a name selects a rule, the field says exactly what that rule reads. So no value of a field named Trailer
+-- is read as another kind, and a length is decoded from the trimmed value.
+pub field_of_its_rule : (name raw kept : List ℕ) (field : Field) (rule : Name)
+    → Classifies name rule
+    → Meaning declared_length port name raw kept field
+    → Reads rule raw kept field
+field_of_its_rule name raw kept field rule chosen meaning = settle (read_by_rule name raw kept field meaning)
+  where
+    settle : ((other : Name) × Classifies name other × Reads other raw kept field) → Reads rule raw kept field
+    settle (other, selected, says) =
+        subst (λ r. Reads r raw kept field) (rule_is_unique name other rule selected chosen) says
+
+-- The two methods that the head reader knows by name are these bytes, in upper case, and nothing else.
+pub exact_get : (method : List ℕ) → is_get method ≡ true → method ≡ [ 71, 69, 84 ]
+exact_get method matched = same_bytes method [ 71, 69, 84 ] matched
+
+pub exact_head : (method : List ℕ) → is_head method ≡ true → method ≡ [ 72, 69, 65, 68 ]
+exact_head method matched = same_bytes method [ 72, 69, 65, 68 ] matched
+
+pub get_and_head_are_known : (is_get [ 71, 69, 84 ] ≡ true) × (is_head [ 72, 69, 65, 68 ] ≡ true)
+get_and_head_are_known = (grind, grind)

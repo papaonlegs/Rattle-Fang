@@ -501,3 +501,33 @@ pub run_is_its_calls : (run wire after : List ℕ) (last : Reader) (upgrade : Bo
 run_is_its_calls [] wire after last upgrade r taken = (λ calls. calls, λ calls. calls)
 run_is_its_calls (byte ∷ run) wire after last upgrade r taken =
     run_step run wire byte after last upgrade (run_is_its_calls run wire after last upgrade) r (verdict r.lines byte) refl taken
+
+-- A head that has been decided takes no further byte. The scanner of a closed reader refuses each one.
+pub decided_head_refuses : (r : Reader) (byte : ℕ) → verdict (closed r).lines byte ≡ Line.Reject
+decided_head_refuses r byte = grind
+
+-- The call for a later byte rejects again, with the same answer to HEAD, and leaves the reader as the decision
+-- left it.
+pub decided_head_stays_decided : (r after : Reader) (byte : ℕ) (out : Outcome)
+    → Act declared_length port (verdict (closed r).lines byte) (stepped (verdict (closed r).lines byte) (closed r) byte)
+        after out
+    → (after ≡ closed r) × (out ≡ Outcome.Reject (head_only r.start))
+decided_head_stays_decided r after byte out pushed =
+    settle (subst (λ w. Act declared_length port w (stepped w (closed r) byte) after out) (decided_head_refuses r byte)
+        pushed)
+  where
+    settle : Act declared_length port Line.Reject (stepped Line.Reject (closed r) byte) after out
+        → (after ≡ closed r) × (out ≡ Outcome.Reject (head_only r.start))
+    settle (same, rejected) = (grind (same), grind (rejected))
+
+-- So no later bytes complete a head that has been decided, however many calls take them.
+pub decided_head_never_completes : (r : Reader) (wire after : List ℕ) (last : Reader) (upgrade : Bool)
+    → Completes declared_length port (closed r) wire after last upgrade → ⊥
+decided_head_never_completes r [] after last upgrade never = grind only never
+decided_head_never_completes r (byte ∷ wire) after last upgrade (next, out, pushed, onward) = grind only never
+  where
+    rejected : out ≡ Outcome.Reject (head_only r.start)
+    rejected = (decided_head_stays_decided r next byte out pushed).1
+    never : true ≡ false
+    never = subst (λ o. Onward o (Completes declared_length port next wire after last upgrade)
+        (λ decided. (decided ≡ upgrade) × (wire ≡ after) × (next ≡ last))) rejected onward
