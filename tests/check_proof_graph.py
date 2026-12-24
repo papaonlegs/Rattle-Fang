@@ -25,13 +25,29 @@ Of every file that a chain names it requires:
   takes each where its step takes one, and reads no other file of that name;
 - it is the step of the expected crate and starts from the expected root
   file, and the actions of the library read the named sources: the code, its
-  specifications and its proofs, each under its own name.
+  specifications and its proofs, each under its own name;
+- its command has each flag without a value the number of times that its
+  place in the chain needs: `--tests` once for the library with its tests and
+  never for the production library or a program, `--untracked` once, as the
+  word before the root file, `--no-fallback` once for a verdict;
+- a verdict takes the checked Linux logic and its hashes, every other step
+  the checked logic and its hashes, each made by its own target of the
+  compiler's repository, the checked logic by an action that reads the
+  compiler and those hashes; every source root of the logic is in the
+  compiler's repository, and the steps of one kind take the same roots.
+
+What the action that writes the hashes reads is not examined.
+
+With `--record` it writes what it bound: the ten actions with their commands
+and the files of the chain that each reads, and the makers of the compiler
+and the logic. That is the record to keep, in place of the whole graph.
 
 Which commit the compiler's repository is at is not in the graph: the
 workflow pins it.
 """
 import argparse
 import collections
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -41,10 +57,11 @@ import re
 # target and kind of action that may produce it; the word after the compiler
 # in its command; its crate; the root file it starts from, if it reads
 # sources; the earlier files its command names once, each with its flag, or
-# None for a plain word; the earlier files it reads without naming them; and
-# its sources, each with the flag that names it in the command, or None for
-# one that is only read.
-Link = collections.namedtuple("Link", "output owner mnemonic command crate root reads beside sources")
+# None for a plain word; the earlier files it reads without naming them; its
+# sources, each with the flag that names it in the command, or None for one
+# that is only read; and the flags without a value that its command has, each
+# exactly once.
+Link = collections.namedtuple("Link", "output owner mnemonic command crate root reads beside sources plain")
 
 # The canonical name of the module `rattle` in a Bazel 9 workspace: the
 # repository that makes the compiler, its logic and the theorems of its library.
@@ -72,6 +89,17 @@ ALLOWED = {
 }
 OUTPUT_DIRECTORY = re.compile(r"bazel-out/[^/]+/bin")
 
+# `logic_for` of the pinned rules: a verdict takes the checked Linux logic, and
+# every other step the checked logic. For each of the two: where the checked
+# logic and its hashes are below the compiler's repository, and the target and
+# kind of action of that repository that makes each.
+LOGIC = {
+    True: {"--checked-logic": ("bazel/checked_linux_logic", "//bazel:checked_linux_logic", "RattleLogic"),
+           "--logic-hashes": ("bazel/linux_logic.hashes", "//bazel:linux_logic", None)},
+    False: {"--checked-logic": ("bazel/checked_logic", "//bazel:checked_logic", "RattleLogic"),
+            "--logic-hashes": ("bazel/logic.hashes", "//bazel:logic", None)},
+}
+
 
 def chains(code, specs, proofs, root="src/lib.rt", harness="protocol_test_harness",
            program="tests/exchange_loopback", program_root="tests/exchange.rt"):
@@ -80,31 +108,33 @@ def chains(code, specs, proofs, root="src/lib.rt", harness="protocol_test_harnes
     proofs = tuple(("--antt", path) for path in proofs)
     package, _, name = program.rpartition("/")
     owner = f"//{package}:{name}"
+    tested, rooted, final = ("--tests", "--untracked"), ("--untracked",), ("--no-fallback",)
     return {
         "tests": (
             Link("fang.tests.contracts", "//:fang.tests", "RattleContracts", "contracts", "fang", root, (), (),
-                 code + tuple(("--antt", path) for path in specs)),
+                 code + tuple(("--antt", path) for path in specs), tested),
             Link("fang.tests.theorem", "//:fang.tests", "RattleTheorem", "theorem", "fang", root, (), (),
-                 code + tuple(("--spec", path) for path in specs) + proofs),
+                 code + tuple(("--spec", path) for path in specs) + proofs, tested),
             Link("fang.tests.linked-theorem", "//:fang.tests", "RattleTheorem", "theorem", "fang", root,
                  (("--contracts", "fang.tests.contracts"),),
-                 ("fang.tests.contracts.below", "fang.tests.contracts.records"), code + proofs),
+                 ("fang.tests.contracts.below", "fang.tests.contracts.records"), code + proofs, tested),
             Link(harness + ".theorem", "//:" + harness, "RattleTheorem", "theorem", harness, HARNESS_ROOT,
-                 (("--contracts", "fang.tests.contracts"),), ("fang.tests.contracts.below",), ()),
+                 (("--contracts", "fang.tests.contracts"),), ("fang.tests.contracts.below",), (), rooted),
             Link(harness + ".verdict", "//:" + harness, "RattleVerdict", "verdict", harness, None,
-                 ((None, "fang.tests.linked-theorem"), (None, harness + ".theorem")), (), ()),
+                 ((None, "fang.tests.linked-theorem"), (None, harness + ".theorem")), (), (), final),
         ),
         "production": (
             Link("fang.contracts", "//:fang", "RattleContracts", "contracts", "fang", root, (), (),
-                 code + tuple(("--antt", path) for path in specs)),
+                 code + tuple(("--antt", path) for path in specs), rooted),
             Link("fang.theorem", "//:fang", "RattleTheorem", "theorem", "fang", root,
                  (("--contracts", "fang.contracts"),), ("fang.contracts.below", "fang.contracts.records"),
-                 code + proofs),
-            Link("fang.typing", "//:fang", "RattleTyping", "typing", "fang", None, ((None, "fang.theorem"),), (), ()),
+                 code + proofs, rooted),
+            Link("fang.typing", "//:fang", "RattleTyping", "typing", "fang", None, ((None, "fang.theorem"),), (), (),
+                 ()),
             Link(program + ".theorem", owner, "RattleTheorem", "theorem", name, program_root,
-                 (("--contracts", "fang.contracts"),), ("fang.contracts.below",), ()),
+                 (("--contracts", "fang.contracts"),), ("fang.contracts.below",), (), rooted),
             Link(program + ".verdict", owner, "RattleVerdict", "verdict", name, None,
-                 ((None, "fang.typing"), (None, program + ".theorem")), (), ()),
+                 ((None, "fang.typing"), (None, program + ".theorem")), (), (), final),
         ),
     }
 
@@ -220,9 +250,10 @@ def parse(link, arguments):
             if value is None or value.startswith("-"):
                 raise AssertionError(f"{arg} has no value in the command of {link.output}")
             options.append((arg, value))
-    wanted = 1 if link.command == "verdict" else 0
-    if options.count(("--no-fallback", None)) != wanted:
-        raise AssertionError(f"{link.output} needs --no-fallback {wanted} times")
+    for flag in sorted(PLAIN):
+        wanted = 1 if flag in link.plain else 0
+        if options.count((flag, None)) != wanted:
+            raise AssertionError(f"{link.output} needs {flag} {wanted} times")
     return options, words
 
 
@@ -289,7 +320,10 @@ def check_words(graph, link, inputs, options, words, produced, library):
 
 
 def check_chain(graph, links, shared):
-    """Check one chain. `shared` collects the compiler and the logic that the chains must agree on."""
+    """Check one chain and return what it bound.
+
+    `shared` collects the compiler and the logic that the chains must agree on.
+    """
     verdict = links[-1]
     if verdict.command != "verdict":
         raise AssertionError("a chain ends in its verdict")
@@ -307,7 +341,7 @@ def check_chain(graph, links, shared):
     if any(base(path) == base(verdict.output) + ".axioms" for path in graph.paths.values()):
         raise AssertionError(f"declared axiom ledger of {verdict.output}")
 
-    produced = {}
+    produced, record = {}, []
     for link in links:
         # Another configuration may not produce a file of the chain either.
         if below_an_output_directory(link.output) != [directory + "/" + link.output]:
@@ -332,6 +366,17 @@ def check_chain(graph, links, shared):
         tools = {"compiler": (arguments[0], "compiler"),
                  "--checked-logic": (only_value(link, options, "--checked-logic"), link.mnemonic),
                  "--logic-hashes": (only_value(link, options, "--logic-hashes"), link.mnemonic)}
+        roots = tuple(value for flag, value in options if flag == "--logic")
+        for value in roots:
+            place = value.partition("=")[2].split("/")
+            if (len(place) < 3 or place[0] != "external"
+                    or not (place[1] == COMPILER_REPOSITORY or place[1].startswith(COMPILER_REPOSITORY + "+"))):
+                raise AssertionError(f"{link.output} takes a logic root outside the compiler's repository: {value}")
+        if not roots or shared.setdefault("roots", {}).setdefault(link.command == "verdict", roots) != roots:
+            raise AssertionError(f"{link.output} has other logic roots than the other steps of its kind")
+        for what, (place, _, _) in LOGIC[link.command == "verdict"].items():
+            if tools[what][0] != f"{directory}/external/{COMPILER_REPOSITORY}/{place}":
+                raise AssertionError(f"{link.output} does not take the {what} of its step: {tools[what][0]}")
         for what, (path, kind) in tools.items():
             tool = graph.only_artifact(path, what)
             read_by_id(graph, inputs, tool, f"the {what} of {link.output}")
@@ -347,46 +392,72 @@ def check_chain(graph, links, shared):
             named_once(graph, arguments, produced[name], f"{name} for {link.output}")
         check_sources(graph, link, inputs, options)
         check_words(graph, link, inputs, options, words, produced, f"{directory}/external/{COMPILER_REPOSITORY}/")
+        if link.root and arguments[arguments.index("--untracked") + 1:][:1] != [link.root]:
+            raise AssertionError(f"--untracked does not stand before the root of {link.output}")
         for path, output in outputs.items():
             produced[path[len(directory) + 1:]] = output
         print(f"{link.owner}: {link.mnemonic} -> {graph.paths[identifier]}; {len(arguments)} arguments; reads "
               + (", ".join(reads + link.beside) or "no earlier file of its chain")
               + (" and " + ", ".join(source for _, source in link.sources) if link.sources else ""), flush=True)
+        record.append({
+            "output": graph.paths[identifier], "owner": link.owner, "mnemonic": link.mnemonic,
+            "arguments": arguments, "compiler": tools["compiler"][0],
+            "checked_logic": tools["--checked-logic"][0], "logic_hashes": tools["--logic-hashes"][0],
+            "reads": [graph.paths[produced[name]] for name in reads + link.beside],
+            "root": link.root, "sources": [source for _, source in link.sources]})
+    return record
 
 
 def check_tools(graph, shared):
-    """The compiler's repository makes the compiler and the logic, each with one action."""
+    """The compiler's repository makes the compiler and the logic, each with one action of its own target."""
     directory = shared["directory"]
     compiler, repository = graph.paths[shared["compiler", "compiler"]], COMPILER_REPOSITORY
     if compiler != f"{directory}/external/{repository}/rattle":
         raise AssertionError(f"unexpected compiler: {compiler}")
-    made = {}
-    for key, tool in shared.items():
-        if key == "directory" or tool in made:
+    pinned = {f"{directory}/external/{repository}/{place}": (what, label, mnemonic)
+              for step in LOGIC.values() for what, (place, label, mnemonic) in step.items()}
+    made, tools = {}, {key: tool for key, tool in shared.items() if isinstance(key, tuple)}
+    for key, tool in tools.items():
+        if tool in made:
             continue
         path = graph.paths[tool]
         action = graph.only_producer(tool, key[0])
         if (not path.startswith(f"{directory}/external/{repository}/")
                 or not graph.owner(action).startswith(f"@@{repository}//")):
             raise AssertionError(f"the {key[0]} is not of the compiler's repository: {path}")
-        made[tool] = f"{path}, made by {graph.owner(action)} ({action['mnemonic']})"
-    for kind in sorted({key[1] for key in shared if key != "directory" and key[0] == "--checked-logic"}):
-        # The logic was checked against the very hashes that the step takes.
-        checked, hashes = shared["--checked-logic", kind], shared["--logic-hashes", kind]
-        if hashes not in graph.inputs(graph.only_producer(checked, "--checked-logic")):
+        if key[0] != "compiler":
+            what, label, mnemonic = pinned.get(path, (None, None, None))
+            if (what != key[0] or graph.owner(action) != f"@@{repository}{label}"
+                    or (mnemonic and action["mnemonic"] != mnemonic)):
+                raise AssertionError(
+                    f"the {key[0]} is not made by its target: {path}, {graph.owner(action)} ({action['mnemonic']})")
+        made[tool] = {"path": path, "owner": graph.owner(action), "mnemonic": action["mnemonic"]}
+    if sorted(row["path"] for row in made.values()) != sorted([compiler, *pinned]):
+        raise AssertionError("the chains do not use the compiler and both logics with their hashes")
+    for kind in sorted({key[1] for key in tools if key[0] == "--checked-logic"}):
+        # The compiler checked the logic, against the very hashes that the step takes.
+        checked, hashes = tools["--checked-logic", kind], tools["--logic-hashes", kind]
+        read = graph.inputs(graph.only_producer(checked, "--checked-logic"))
+        if tools["compiler", "compiler"] not in read:
+            raise AssertionError(f"the checked logic of {kind} was not made by the compiler")
+        if hashes not in read:
             raise AssertionError(f"the checked logic of {kind} was not checked against its hashes")
-    for line in sorted(set(made.values())):
-        print(line, flush=True)
+    made = sorted(made.values(), key=lambda row: row["path"])
+    for row in made:
+        print(f"{row['path']}, made by {row['owner']} ({row['mnemonic']})", flush=True)
+    return made
 
 
 def check(graph, wanted):
+    """Check both chains and return the record of what they were bound to."""
     graph, shared = Graph(graph), {}
-    for links in wanted.values():
-        check_chain(graph, links, shared)
-    check_tools(graph, shared)
-    print(f"checked {' and '.join(wanted)}: every file by artifact id below {shared['directory']}, one --no-fallback "
-          "for each verdict, known flags with their values only, none of " + ", ".join(FORBIDDEN)
-          + ", and no declared axiom ledger", flush=True)
+    bound = {name: check_chain(graph, links, shared) for name, links in wanted.items()}
+    tools = check_tools(graph, shared)
+    print(f"checked {' and '.join(wanted)}: every file by artifact id below {shared['directory']}, each flag "
+          "without a value the number of times its step needs, the logic of each step, known flags with their "
+          "values only, none of " + ", ".join(FORBIDDEN) + ", and no declared axiom ledger", flush=True)
+    return {"directory": shared["directory"], "chains": bound, "tools": tools, "refused_flags": list(FORBIDDEN),
+            "actions_in_graph": len(graph.actions)}
 
 
 def parser(description):
@@ -395,9 +466,15 @@ def parser(description):
     result.add_argument("--code", action="append", default=[], required=True)
     result.add_argument("--spec", action="append", default=[], required=True)
     result.add_argument("--proof", action="append", default=[], required=True)
+    result.add_argument("--record", type=Path, help="write the bound actions and tools here, as JSON")
     return result
 
 
 if __name__ == "__main__":
     args = parser(__doc__).parse_args()
-    check(json.loads(args.graph.read_text(encoding="utf-8")), chains(args.code, args.spec, args.proof))
+    raw = args.graph.read_bytes()
+    found = check(json.loads(raw.decode("utf-8")), chains(args.code, args.spec, args.proof))
+    if args.record:
+        # The record names the graph it was read from, which is not kept.
+        found["graph_sha256"] = hashlib.sha256(raw).hexdigest()
+        args.record.write_text(json.dumps(found, indent=1, sort_keys=True) + "\n", encoding="utf-8")

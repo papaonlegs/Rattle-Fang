@@ -69,16 +69,22 @@ jobs:
             'deps(//:protocol_test) union deps(//tests:exchange_loopback_test)' > "$RUNNER_TEMP/lines-graph.json"
           sources=(--code src/protocol/head_lines.rt --spec specs/HeadLines.antt --spec specs/Lib.antt
                    --proof proofs/HeadLines.antt --proof proofs/Lib.antt)
-          python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/lines-graph.json" "${sources[@]}"
+          python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/lines-graph.json" "${sources[@]}" \
+            --record "$RUNNER_TEMP/lines-proof-chains.json"
           # The same graph with one thing altered at a time: each must be refused
           # for its own reason, and equivalent graphs accepted.
           python3 -I tests/test_proof_graph.py "$RUNNER_TEMP/lines-graph.json" "${sources[@]}"
-          gzip -9 --keep "$RUNNER_TEMP/lines-graph.json"
-      - name: Keep the checked action graph
+          # The whole graph has the command of every action below the two
+          # targets, so it is not kept. The record has the ten bound actions
+          # with their commands, the makers of the compiler and the logic, and
+          # the digest of the graph it was read from.
+          rm "$RUNNER_TEMP/lines-graph.json"
+          test -s "$RUNNER_TEMP/lines-proof-chains.json"
+      - name: Keep the record of the bound chains
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-head-lines-action-graph
-          path: ${{ runner.temp }}/lines-graph.json.gz
+          name: fang-head-lines-proof-chains
+          path: ${{ runner.temp }}/lines-proof-chains.json
           if-no-files-found: error
       - name: Build both verdicts of that graph and run their tests
         run: |
