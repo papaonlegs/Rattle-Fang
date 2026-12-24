@@ -1,0 +1,67 @@
+from Prim.Native.Nat use ℕ
+from Rattle.fang.specs.Edges use Cut, NoDelimiter, Trimmed
+from Rattle.fang.specs.Framing use Classifies, Named, admit
+from Rattle.fang.specs.Host use Checked as Host
+from Rattle.fang.specs.LineBytes use field_value, method_token
+from Rattle.fang.specs.Transfer use Checked as Coding
+from Rattle.fang.types use protocol-framing-Field as Field, protocol-framing-Fields as Fields,
+    protocol-framing-Name as Name
+from RattleGenerated.Prelude use None, Option, Some
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌↔◌, ◌⊎◌
+from std.Path use ◌≡◌
+
+-- The name selects the interpretation. Host and transfer coding check the
+-- raw value including its edges. Length and upgrade use the retained bytes.
+abbrev pub Meaning : (List ℕ → Option ℕ) → (List ℕ → Bool)
+    → List ℕ → List ℕ → List ℕ → Field → Type 0
+Meaning _ port name raw _ (Field.Host ok) = Classifies name Name.Host × Host port raw ok
+Meaning decode _ name _ kept (Field.ContentLength n) =
+    Classifies name Name.ContentLength × (n ≡ decode kept)
+Meaning _ _ name raw _ (Field.TransferEncoding coding) =
+    Classifies name Name.TransferEncoding × Coding raw coding
+Meaning _ _ name _ kept (Field.Upgrade ok) =
+    Classifies name Name.Upgrade × (ok ≡ true ↔ Named kept "websocket")
+Meaning _ _ name _ _ Field.Trailer = Classifies name Name.Trailer
+Meaning _ _ name _ _ Field.Expect = Classifies name Name.Expect
+Meaning _ _ name _ _ Field.Other = Classifies name Name.Other
+
+abbrev pub Headers : Type 0
+Headers = List (List ℕ × List ℕ)
+
+-- A refusal can come from the split, the byte checks or the framing
+-- transition. In the last case the same field must explain the refusal.
+abbrev pub Step : (List ℕ → Option ℕ) → (List ℕ → Bool)
+    → List ℕ → Bool → Bool → Bool → Fields → Fields → Headers → Headers → Bool → Type 0
+Step decode port line routed http11 upgrade before after old new accepted =
+    (NoDelimiter line 58 (length line) × (accepted ≡ false))
+    ⊎ ((name : List ℕ) × (raw : List ℕ) × Cut line 58 name raw
+        × cond (method_token name && field_value raw)
+            ((kept : List ℕ) × Trimmed raw kept × (field : Field)
+                × Meaning decode port name raw kept field
+                × (admit routed http11 upgrade before field ≡ cond accepted (Some after) None)
+                × (accepted ≡ true → new ≡ old ++ [ (name, kept) ]))
+            (accepted ≡ false))
+
+-- A chain of successful calls carries both mutable values forward.
+abbrev pub Accepted : (List ℕ → Option ℕ) → (List ℕ → Bool)
+    → Bool → Bool → Bool → List (List ℕ) → Fields → Fields → Headers → Headers → Type 0
+Accepted _ _ _ _ _ [] before after old new = (after ≡ before) × (new ≡ old)
+Accepted decode port routed http11 upgrade (line ∷ rest) before after old new =
+    (next : Fields) × (more : Headers)
+    × Step decode port line routed http11 upgrade before next old more true
+    × Accepted decode port routed http11 upgrade rest next after more new
+
+-- Read the same lines without the framing state. Match each stored pair
+-- to its own source line and to the field that the framing fold receives.
+abbrev pub Records : (List ℕ → Option ℕ) → (List ℕ → Bool)
+    → List (List ℕ) → List Field → Headers → Type 0
+Records _ _ [] fields rows = (fields ≡ []) × (rows ≡ [])
+Records decode port (line ∷ rest) (field ∷ later) (row ∷ rows) =
+    (raw : List ℕ) × Cut line 58 row.0 raw
+    × (method_token row.0 ≡ true) × (field_value raw ≡ true)
+    × Trimmed raw row.1 × Meaning decode port row.0 raw row.1 field
+    × Records decode port rest later rows
+Records _ _ (_ ∷ _) _ _ = true ≡ false

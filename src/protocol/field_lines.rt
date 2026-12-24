@@ -1,0 +1,47 @@
+#![dialect(Rattle)]
+
+//! Read one HTTP/1 field line after the head scanner has removed CRLF.
+
+use super::edges::{split_once, trim_ows};
+use super::framing;
+use super::framing::{Field, Fields, Name};
+use super::host::valid_host;
+use super::line_bytes::{field_value, method_token};
+use super::transfer::transfer_coding;
+
+#[total]
+fn interpret(name: &[u8], raw: &[u8], kept: &[u8]) -> Field
+    ensures {
+        specs.field_lines.Meaning specs.declared_length specs.port name.now raw.now kept.now result
+    }
+{
+    match framing::classify(name) {
+        Name::Host => Field::Host(valid_host(raw)),
+        Name::ContentLength => framing::content_length(kept),
+        Name::TransferEncoding => Field::TransferEncoding(transfer_coding(raw)),
+        Name::Upgrade => framing::upgrade(kept),
+        Name::Trailer => Field::Trailer,
+        Name::Expect => Field::Expect,
+        Name::Other => Field::Other,
+    }
+}
+
+impl Fields {
+    #[total]
+    pub(super) fn accept(&mut self, line: &[u8], headers: &mut Vec<(Vec<u8>, Vec<u8>)>,
+        routed: bool, http11: bool, allow_upgrade: bool) -> bool
+        ensures transition {
+            specs.field_lines.Step specs.declared_length specs.port line.now routed http11 allow_upgrade
+                self.old self.new headers.old headers.new result
+        }
+        ensures refused { result ≡ false → (self.new ≡ self.old) × (headers.new ≡ headers.old) }
+    {
+        let Some((name, raw)) = split_once(line, b':') else { return false; };
+        if !method_token(name) || !field_value(raw) { return false; }
+        let kept = trim_ows(raw);
+        let field = interpret(name, raw, kept);
+        if !self.admit(field, routed, http11, allow_upgrade) { return false; }
+        headers.push((name.to_vec(), kept.to_vec()));
+        true
+    }
+}

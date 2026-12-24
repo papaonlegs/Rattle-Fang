@@ -1,0 +1,36 @@
+from Prim.Native.Nat use ℕ
+from Rattle.fang.specs use declared_length, port
+from Rattle.fang.specs.FieldLines use Accepted, Headers, Records, Step
+from Rattle.fang.specs.Framing use run
+from Rattle.fang.types use protocol-framing-Field as Field, protocol-framing-Fields as Fields
+from RattleGenerated.Prelude use Some
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- Feed the admitted fields in wire order to the same run used by the
+-- one-framing, Host and upgrade theorems. Keep the old headers as a prefix.
+abbrev pub Stored : Bool → Bool → Bool → List (List ℕ) → Fields → Fields → Headers → Headers → Type 0
+Stored routed http11 upgrade lines before after old new =
+    (fields : List Field) × (rows : Headers)
+    × Records declared_length port lines fields rows
+    × (run routed http11 upgrade before fields ≡ Some after)
+    × (new ≡ old ++ rows)
+
+pub prepend_line : (routed http11 upgrade : Bool) (line : List ℕ) (rest : List (List ℕ))
+    (before next after : Fields) (old more new : Headers)
+    → Step declared_length port line routed http11 upgrade before next old more true
+    → Stored routed http11 upgrade rest next after more new
+    → Stored routed http11 upgrade (line ∷ rest) before after old new
+prepend_line routed http11 upgrade line rest before next after old more new step (fields, rows, stored) =
+    grind (append_assoc)
+
+pub field_lines_in_order : (routed http11 upgrade : Bool) (lines : List (List ℕ))
+    (before after : Fields) (old new : Headers)
+    → Accepted declared_length port routed http11 upgrade lines before after old new
+    → Stored routed http11 upgrade lines before after old new
+field_lines_in_order routed http11 upgrade [] before after old new done =
+    ([], [], grind (append-nil))
+field_lines_in_order routed http11 upgrade (line ∷ rest) before after old new (next, more, step, later) =
+    prepend_line routed http11 upgrade line rest before next after old more new step
+        (field_lines_in_order routed http11 upgrade rest next after more new later)

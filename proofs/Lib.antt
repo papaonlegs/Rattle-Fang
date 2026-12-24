@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Edges
+pub mod FieldLines
 pub mod Framing
 pub mod LineBytes
 pub mod HeadLines
@@ -15,6 +16,7 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
 from native.List use drop, drop-drop, get_elem?-eq-none, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
 from Rattle.fang.specs use decimal
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-delimiter-default_tactic
@@ -28,6 +30,10 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-line_bytes-default_t
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-head_lines-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 
+pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
+byte_copy = all_equal {R = Equal} same
+
+pub ruleset protocol-field_lines-default_tactic = (auto, byte_copy)
 pub ruleset protocol-transfer-default_tactic = (auto, get_elem?-eq-none)
 pub ruleset protocol-edges-default_tactic = (auto, get_elem?-eq-none)
 
