@@ -16,9 +16,10 @@ from RattleSpecs.SystemCalls use next_entry, no_entries
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
-from native.List use drop, drop-drop, get_elem?-eq-none, take, take-append-drop
+from native.List use drop, drop-drop, get_elem?-eq-none, length-take_of_le, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
+from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
 from Rattle.fang.specs use decimal
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-delimiter-default_tactic
@@ -29,7 +30,6 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_ta
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-host-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-line_bytes-default_tactic
-pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-head_lines-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 
 pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
@@ -39,6 +39,14 @@ pub ruleset protocol-field_lines-default_tactic = (auto, byte_copy)
 pub ruleset protocol-head-default_tactic = (auto, byte_copy)
 pub ruleset protocol-transfer-default_tactic = (auto, get_elem?-eq-none)
 pub ruleset protocol-edges-default_tactic = (auto, get_elem?-eq-none)
+
+pub ruleset protocol-head_lines-default_tactic = (auto, next_plain_byte)
+
+pub protocol-head_lines-impl-Lines-run-returns {𝓁} : needs.protocol-head_lines-impl-Lines-run-returns-goal {𝓁}
+protocol-head_lines-impl-Lines-run-returns known =
+    grind (run_is_its_bytes known.args.self.old known.args.line.old
+            (take known.loop-count.count known.args.bytes.now),
+        length-take_of_le known.loop-count.count known.args.bytes.now, byte_copy)
 
 pub buffered_partition {ℓ} : {A : Type ℓ} (start count : ℕ) (buf : List A)
     → take count (drop start buf) ++ drop (start + count) buf ≡ drop start buf

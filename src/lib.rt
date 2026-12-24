@@ -153,6 +153,8 @@ fn read_head<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &
     loop {
         input.ready(stream, start, config, &may_read)?;
         while input.next < input.end {
+            input.next += head.run(&input.bytes[input.next..input.end]);
+            if input.next == input.end { break; }
             let byte = input.bytes[input.next];
             input.next += 1;
             match head.push(byte) {

@@ -8,9 +8,9 @@ from Rattle.fang.specs.FieldLines use Accepted, Headers
 from Rattle.fang.specs.Framing use finish
 from Rattle.fang.specs.Framing use start as no_fields
 from Rattle.fang.specs.Head use Act, Completes, FieldAfter, Onward, answer, closed, ended, head_only, is_get, is_head,
-    stepped
+    ran, stepped
 from Rattle.fang.specs.Head use start as no_head
-from Rattle.fang.specs.HeadLines use all_plain, apply, buffered, filled, hand, handed, kept, onward, render,
+from Rattle.fang.specs.HeadLines use all_kept, all_plain, apply, buffered, filled, hand, handed, kept, onward, render,
     rest, size, verdict
 from Rattle.fang.specs.HeadLines use start as no_bytes
 from Rattle.fang.specs.LineBytes use Words
@@ -20,7 +20,7 @@ from Rattle.fang.types use protocol-framing-Fields as Fields, protocol-framing-V
 from RattleGenerated.Prelude use None, Option, Some
 from native.List use length
 from std.Bool use Bool, cond, false, true, ◌||◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -448,3 +448,56 @@ valid_head_completes routed allow request fields after s end stored upgrade clea
             (fresh_head routed allow) refl
             ((head_is_its_lines [] (render false (request ∷ fields) after) after left).1 ∙ lines, words, permitted,
                 (left, end, stored, admitted, decided))
+
+-- ---- Bytes taken at once
+
+-- After `run` at once the other calls complete a head exactly when one call for each byte of `run` and then those
+-- calls complete it, with the same bytes left, the same last state and the same answer.
+abbrev pub SameHead : List ℕ → List ℕ → List ℕ → Reader → Bool → Reader → Type 0
+SameHead run wire after last upgrade r =
+    (Completes declared_length port (ran r run) wire after last upgrade
+        → Completes declared_length port r (run ++ wire) after last upgrade)
+    × (Completes declared_length port r (run ++ wire) after last upgrade
+        → Completes declared_length port (ran r run) wire after last upgrade)
+
+abbrev RunFrom : List ℕ → List ℕ → List ℕ → Reader → Bool → Type 0
+RunFrom run wire after last upgrade =
+    (r : Reader) → all_kept r.lines run ≡ true → SameHead run wire after last upgrade r
+
+run_step : (run wire : List ℕ) (byte : ℕ) (after : List ℕ) (last : Reader) (upgrade : Bool)
+    → RunFrom run wire after last upgrade
+    → (r : Reader) (v : Line)
+    → verdict r.lines byte ≡ v
+    → all_kept r.lines (byte ∷ run) ≡ true
+    → SameHead (byte ∷ run) wire after last upgrade r
+run_step run wire byte after last upgrade others r Line.Keep chosen taken = (one_by_one, at_once)
+  where
+    moved : Reader
+    moved = stepped (verdict r.lines byte) r byte
+    kept_state : moved ≡ stepped Line.Keep r byte
+    kept_state = ap (λ w. stepped w r byte) chosen
+    same : SameHead run wire after last upgrade moved
+    same = others moved (grind only taken)
+    one_by_one : Completes declared_length port (ran moved run) wire after last upgrade
+        → Completes declared_length port r (byte ∷ (run ++ wire)) after last upgrade
+    one_by_one calls =
+        (moved, Outcome.More, at_step r moved byte Outcome.More Line.Keep chosen (kept_state, refl), same.0 calls)
+    at_once : Completes declared_length port r (byte ∷ (run ++ wire)) after last upgrade
+        → Completes declared_length port (ran moved run) wire after last upgrade
+    at_once (next, out, pushed, later) =
+        go (subst (λ w. Act declared_length port w (stepped w r byte) next out) chosen pushed)
+      where
+        go : (next ≡ stepped Line.Keep r byte) × (out ≡ Outcome.More)
+            → Completes declared_length port (ran moved run) wire after last upgrade
+        go (state, asked) =
+            same.1 (goes_on (run ++ wire) after next moved last upgrade out (state ∙ sym kept_state) asked later)
+run_step run wire byte after last upgrade others r Line.Hold chosen taken = absurd (grind only (chosen, taken))
+run_step run wire byte after last upgrade others r Line.RequestLine chosen taken = absurd (grind only (chosen, taken))
+run_step run wire byte after last upgrade others r Line.Field chosen taken = absurd (grind only (chosen, taken))
+run_step run wire byte after last upgrade others r Line.End chosen taken = absurd (grind only (chosen, taken))
+run_step run wire byte after last upgrade others r Line.Reject chosen taken = absurd (grind only (chosen, taken))
+
+pub run_is_its_calls : (run wire after : List ℕ) (last : Reader) (upgrade : Bool) → RunFrom run wire after last upgrade
+run_is_its_calls [] wire after last upgrade r taken = (λ calls. calls, λ calls. calls)
+run_is_its_calls (byte ∷ run) wire after last upgrade r taken =
+    run_step run wire byte after last upgrade (run_is_its_calls run wire after last upgrade) r (verdict r.lines byte) refl taken

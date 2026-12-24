@@ -1,16 +1,17 @@
 -- One HTTP/1 request head, byte by byte: which line goes to which reader, under which policy, and what
 -- the reader of the head answers.
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌≤◌
 from Rattle.fang.specs.FieldLines use Headers, Step
 from Rattle.fang.specs.Framing use finish
 from Rattle.fang.specs.Framing use start as no_fields
-from Rattle.fang.specs.HeadLines use apply, buffered, lines, verdict
+from Rattle.fang.specs.HeadLines use after_bytes, all_kept, apply, buffer_after, buffered, lines, verdict
 from Rattle.fang.specs.HeadLines use start as no_bytes
 from Rattle.fang.specs.LineBytes use Invalid, Words, same
 from Rattle.fang.types use protocol-framing-Fields as Fields, protocol-framing-Verdict as Verdict,
     protocol-Head as Reader, protocol-Start as Start, protocol-head-Outcome as Outcome,
     protocol-head_lines-Lines as Lines, protocol-head_lines-Step as Line
 from RattleGenerated.Prelude use None, Option, Some
+from native.List use length, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Logic use ◌⊎◌
@@ -91,6 +92,14 @@ Act _ _ Line.Reject r after out = (after ≡ closed r) × (out ≡ Outcome.Rejec
 
 abbrev pub Push : (List ℕ → Option ℕ) → (List ℕ → Bool) → Reader → ℕ → Reader → Outcome → Type 0
 Push decode port r byte after out = Act decode port (verdict r.lines byte) (stepped (verdict r.lines byte) r byte) after out
+
+-- Several bytes that the line keeps, taken at once: only the scanner and its buffer change.
+abbrev pub ran : Reader → List ℕ → Reader
+ran r run = record r { lines = after_bytes r.lines run; line = buffer_after r.lines r.line run }
+
+abbrev pub Run : Reader → List ℕ → ℕ → Reader → Type 0
+Run r bytes count after =
+    (count ≤ length bytes) × (all_kept r.lines (take count bytes) ≡ true) × (after ≡ ran r (take count bytes))
 
 -- What follows a byte: `going` after a request for more, `done` after a completed head.
 abbrev pub Onward : Outcome → Type 0 → (Bool → Type 0) → Type 0

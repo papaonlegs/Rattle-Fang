@@ -113,6 +113,15 @@ impl Head {
         }
     }
 
+    /// Take the ordinary bytes that `bytes` starts with at once, and say how many. That does exactly what
+    /// `advance` does with them one at a time, and `advance` would answer `More` to each of them.
+    #[total]
+    pub(crate) fn run(&mut self, bytes: &[u8]) -> usize
+        ensures { specs.head.Run self.old bytes.now result self.new }
+    {
+        self.lines.run(&mut self.line, bytes)
+    }
+
     /// Take one byte. Only `More` asks for another. After a decision, further bytes are refused.
     #[total]
     pub(super) fn advance(&mut self, byte: u8) -> Outcome
