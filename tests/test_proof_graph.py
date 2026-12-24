@@ -72,7 +72,8 @@ def small_graph():
         hashes, checked = f"{RATTLE}/bazel/{kind}logic.hashes", f"{RATTLE}/bazel/checked_{kind}logic"
         arguments = [compiler, command, "--crate-name", crate, "--output", f"{BIN}/{output}", "--threads", "4",
                      "--logic-hashes", hashes, "--checked-logic", checked, "--logic",
-                     "external/rattle+/library/Prim.antt", *more]
+                     "Prim=external/rattle+/library", *more]
+        arguments += ["--logic", "Linux=external/rattle++linux+linux/src"] if command == "verdict" else []
         for flag, source in sources:
             arguments += [flag, source.split("/", 1)[1] + "=" + source] if flag else []
         for flag, name in named:
@@ -300,6 +301,59 @@ def own_compiler(output):
     return change
 
 
+def swapped_logic(outputs, flags_of_tools=("--checked-logic", "--logic-hashes")):
+    """Each of these steps takes, and reads, the logic or the hashes of the other kind of step."""
+    def other(old):
+        return old.replace("linux_", "") if "linux_" in old else old.replace("logic", "linux_logic")
+
+    def change(edit):
+        for output in outputs:
+            for flag in flags_of_tools:
+                other_tool(output, flag, other)(edit)
+    return change
+
+
+def maker(output, flag, label=None, mnemonic=None):
+    """Another target, or another kind of action, makes the logic or the hashes that this step takes."""
+    def change(edit):
+        action = edit.view.only_producer(edit.artifact(edit.tool(output, flag)), "the control")
+        if label:
+            action["targetId"] = edit.target(label)
+        if mnemonic:
+            action["mnemonic"] = mnemonic
+    return change
+
+
+def moved_untracked(output, before=None):
+    """`--untracked` stands at the end of the command, or before another word of it."""
+    def change(edit):
+        arguments = edit.arguments(output)
+        arguments.remove("--untracked")
+        arguments.insert(arguments.index(before) if before else len(arguments), "--untracked")
+    return change
+
+
+def logic_root(output, place):
+    """The first source root of the step's logic is elsewhere."""
+    def change(edit):
+        arguments = edit.arguments(output)
+        at = arguments.index("--logic") + 1
+        arguments[at] = arguments[at].partition("=")[0] + "=" + place
+    return change
+
+
+def without_tool(output, flag, tool):
+    """The action that makes this step's logic does not read the compiler, or the hashes."""
+    def change(edit):
+        made = edit.tool(output, flag)[len(edit.directory) + 1:]
+        edit.inputs(made).remove(edit.artifact(edit.tool(output, tool)))
+    return change
+
+
+def without(output, flag):
+    return lambda edit: edit.arguments(output).remove(flag)
+
+
 def ledger(output):
     return lambda edit: edit.action(output)["outputIds"].append(edit.new(edit.path(output) + ".axioms"))
 
@@ -466,16 +520,57 @@ def controls(code, specs, proofs):
          untooled("fang.typing", "compiler")),
         ("the project makes its own compiler", "the compiler is not of the compiler's repository",
          own_compiler(verdict)),
-        ("the production theorem takes the logic of another step", "fang.theorem has another --checked-logic",
-         other_tool("fang.theorem", "--checked-logic", lambda old: old.replace("checked_", "checked_linux_")
-                    if "linux" not in old else old.replace("linux_", ""))),
-        ("the production verdict takes a logic from elsewhere", f"{verdict} has another --checked-logic",
+        ("the production theorem takes the checked logic of a verdict",
+         "fang.theorem does not take the --checked-logic of its step", swapped_logic(["fang.theorem"], ["--checked-logic"])),
+        ("the production verdict takes a logic from elsewhere", f"{verdict} does not take the --checked-logic of its step",
          other_tool(verdict, "--checked-logic", "{}/external/other+/bazel/checked_linux_logic")),
-        ("both verdicts take a logic that no action makes", "missing or competing producer of --checked-logic",
+        ("both verdicts take a logic that no action makes", f"{harness} does not take the --checked-logic of its step",
          lambda edit: [other_tool(output, "--checked-logic", "{}/external/other+/bazel/checked_linux_logic")(edit)
                        for output in (harness, verdict)]),
-        ("the typing takes hashes that no action makes", "missing or competing producer of --logic-hashes",
+        ("the typing takes hashes that no action makes", "fang.typing does not take the --logic-hashes of its step",
          other_tool("fang.typing", "--logic-hashes", "{}/external/other+/bazel/logic.hashes")),
+        # The logic of each step, when every step of a kind agrees on the wrong one.
+        ("both verdicts take the logic and the hashes of the other steps",
+         f"{harness} does not take the --checked-logic of its step", swapped_logic([harness, verdict])),
+        ("every step but the verdicts takes the Linux logic and its hashes",
+         "fang.tests.contracts does not take the --checked-logic of its step",
+         swapped_logic([output for output in outputs if not output.endswith(".verdict")])),
+        ("both verdicts take the hashes of the other steps", f"{harness} does not take the --logic-hashes of its step",
+         swapped_logic([harness, verdict], ["--logic-hashes"])),
+        ("every theorem takes the Linux logic and its hashes",
+         "fang.tests.theorem does not take the --checked-logic of its step",
+         swapped_logic([output for output in outputs if output.endswith("theorem")])),
+        ("the typing takes the hashes of a verdict", "fang.typing does not take the --logic-hashes of its step",
+         swapped_logic(["fang.typing"], ["--logic-hashes"])),
+        ("another target of the compiler's repository checks the verdicts' logic",
+         "the --checked-logic is not made by its target", maker(verdict, "--checked-logic", "@@rattle+//bazel:other")),
+        ("the target of the other steps' logic checks the verdicts' logic",
+         "the --checked-logic is not made by its target",
+         maker(verdict, "--checked-logic", "@@rattle+//bazel:checked_logic")),
+        ("the target of the Linux hashes writes the other steps' hashes",
+         "the --logic-hashes is not made by its target",
+         maker("fang.theorem", "--logic-hashes", "@@rattle+//bazel:linux_logic")),
+        ("the verdicts' checked logic is made without the compiler", "was not made by the compiler",
+         without_tool(verdict, "--checked-logic", "compiler")),
+        ("the other steps' checked logic is made without the compiler", "was not made by the compiler",
+         without_tool("fang.theorem", "--checked-logic", "compiler")),
+        ("the production theorem takes a logic root outside the compiler's repository",
+         "fang.theorem takes a logic root outside the compiler's repository",
+         logic_root("fang.theorem", "detached/logic")),
+        ("the production verdict takes a logic root of another repository",
+         f"{verdict} takes a logic root outside the compiler's repository",
+         logic_root(verdict, "external/other+/logic/src")),
+        ("the harness's verdict takes one more logic root, outside the compiler's repository",
+         f"{harness} takes a logic root outside the compiler's repository",
+         flags(harness, "--logic", "Other=detached/logic")),
+        ("the typing alone takes one more logic root of the compiler's repository",
+         "fang.typing has other logic roots than the other steps of its kind",
+         flags("fang.typing", "--logic", "Other=external/rattle+/logic/other/src")),
+        ("the production verdict alone takes another logic root of the compiler's repository",
+         f"{verdict} has other logic roots than the other steps of its kind",
+         logic_root(verdict, "external/rattle+/logic/other/src")),
+        ("an action of another kind makes the checked logic of the other steps",
+         "the --checked-logic is not made by its target", maker("fang.typing", "--checked-logic", mnemonic="Genrule")),
         ("the checked logic is not an input of the production verdict",
          f"the --checked-logic of {verdict} is not an input", untooled(verdict, "--checked-logic")),
         ("the logic hashes are not an input of the production theorem",
@@ -493,6 +588,18 @@ def controls(code, specs, proofs):
          lambda edit: edit.arguments(harness).remove("--no-fallback")),
         ("the production verdict has --no-fallback twice", f"{verdict} needs --no-fallback 1 times",
          flags(verdict, "--no-fallback")),
+        ("the test theorem has --tests twice", "fang.tests.theorem needs --tests 1 times",
+         flags("fang.tests.theorem", "--tests")),
+        ("the production theorem has --untracked twice", "fang.theorem needs --untracked 1 times",
+         flags("fang.theorem", "--untracked")),
+        ("--untracked stands after the root of the production theorem",
+         "--untracked does not stand before the root of fang.theorem", moved_untracked("fang.theorem")),
+        ("--untracked stands before the crate's name in the harness's theorem",
+         f"--untracked does not stand before the root of {HARNESS}.theorem",
+         moved_untracked(HARNESS + ".theorem", "--crate-name")),
+        ("--untracked stands before another word of the test contracts",
+         "--untracked does not stand before the root of fang.tests.contracts",
+         moved_untracked("fang.tests.contracts", "--output")),
         ("the typing has a flag that is not of its step", "fang.typing is made with the unexpected flag --trusted",
          flags("fang.typing", "--trusted")),
         ("the production verdict has a short flag that is not of its step",
@@ -511,6 +618,24 @@ def controls(code, specs, proofs):
                       renamed(output, root, "detached/root.rt")))
         found.append((f"{output} does not read its root", f"{output} does not read its root {root}",
                       unread_source(output, root)))
+    # Each flag without a value, missing where its step needs it and present where it does not.
+    tested = ("fang.tests.contracts", "fang.tests.theorem", "fang.tests.linked-theorem")
+    unrooted = ("fang.typing", harness, verdict)
+    for output in outputs:
+        if output in tested:
+            found.append((f"{output} has no --tests", f"{output} needs --tests 1 times", without(output, "--tests")))
+        else:
+            found.append((f"{output} has --tests", f"{output} is made with the unexpected flag --tests"
+                          if output in unrooted else f"{output} needs --tests 0 times", flags(output, "--tests")))
+        if output in unrooted:
+            found.append((f"{output} has --untracked", f"{output} is made with the unexpected flag --untracked",
+                          flags(output, "--untracked")))
+        else:
+            found.append((f"{output} has no --untracked", f"{output} needs --untracked 1 times",
+                          without(output, "--untracked")))
+        if not output.endswith(".verdict"):
+            found.append((f"{output} has --no-fallback", f"{output} is made with the unexpected flag --no-fallback",
+                          flags(output, "--no-fallback")))
     for output in outputs:
         for words in weakening:
             found.append((f"{output} is made with {' '.join(words)}", f"{output} is made with {words[0]}",
@@ -598,7 +723,7 @@ class ProofGraphTests(unittest.TestCase):
     def test_each_control_is_refused_for_its_reason(self):
         lines = []
         count = run_controls(small_graph(), CODE, SPECS, PROOFS, lines.append)
-        self.assertEqual(count, 191)
+        self.assertEqual(count, 240)
         self.assertEqual(sum(line.startswith("refused: ") for line in lines), count)
         self.assertEqual(sum(line.startswith("accepted: ") for line in lines), len(EQUIVALENT) + 1)
 
