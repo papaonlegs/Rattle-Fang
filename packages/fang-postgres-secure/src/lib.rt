@@ -114,6 +114,14 @@ pub fn pool(config: Config, capacity: usize, operation_timeout: Duration) -> Res
     })
 }
 
+/// Explicit opt-in larger (up to fang_postgres::MAX_EXTENDED_CONNECTIONS)
+/// authenticated lazy pool. The original pool constructor remains capped at 32.
+pub fn pool_extended(config: Config, capacity: usize, operation_timeout: Duration) -> Result<Pool, Error> {
+    SessionPool::with_extended_connector(capacity, operation_timeout, move |timeout| {
+        connect(&config, timeout, operation_timeout)
+    })
+}
+
 #[test]
 fn rejects_incomplete_secure_configuration() {
     let address: SocketAddr = "127.0.0.1:5432".parse().unwrap();

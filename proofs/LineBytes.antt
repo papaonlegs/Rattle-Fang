@@ -1,8 +1,8 @@
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌-◌
 from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
 from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
-from Rattle.fang.crate.proofs.Edges use request_words_rejoin
-from Rattle.fang.specs.LineBytes use Words, same, scan, target, units, version, version_word
+from Rattle.fang.crate.proofs.Edges use cut_of_parts, free_of, request_words_rejoin
+from Rattle.fang.specs.LineBytes use Words, routed_method, same, scan, target, token_bytes, units, version, version_word
 from RattleGenerated.Prelude use Some
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -40,3 +40,34 @@ pub exact_request_line : (line method raw : List ℕ) (http11 : Bool)
 exact_request_line line method raw http11 valid =
     request_words_rejoin line method valid.0 raw valid.1 valid.2 valid.3
     ∙ ap (λ suffix. method ++ (32 ∷ (raw ++ (32 ∷ suffix)))) (exact_version valid.1 http11 valid.6)
+
+-- The converse: a routed method, a target and a version, with one space between them, are a request line. With
+-- the contract of `words`, which gives either these words or a reason the line is invalid, every such line is
+-- accepted.
+token_bytes_have_no_space : (text : List ℕ) → token_bytes text ≡ true → free_of 32 text ≡ true
+token_bytes_have_no_space [] valid = grind
+token_bytes_have_no_space (b ∷ rest) valid = grind (token_bytes_have_no_space rest)
+
+scanned_bytes_have_no_space : (digits : ℕ) (text : List ℕ) → scan digits text ≡ true → free_of 32 text ≡ true
+scanned_bytes_have_no_space digits [] valid = grind
+scanned_bytes_have_no_space digits (b ∷ rest) valid =
+    grind (scanned_bytes_have_no_space 0 rest, scanned_bytes_have_no_space 2 rest,
+        scanned_bytes_have_no_space (digits - 1) rest)
+
+target_has_no_space : (text : List ℕ) → target text ≡ true → free_of 32 text ≡ true
+target_has_no_space [] valid = grind
+target_has_no_space (b ∷ rest) valid = grind (scanned_bytes_have_no_space 0 (b ∷ rest))
+
+pub version_of_its_word : (http11 : Bool) → version (version_word http11) ≡ Some http11
+version_of_its_word true = grind
+version_of_its_word false = grind
+
+pub valid_parts_are_words : (method raw : List ℕ) (http11 : Bool)
+    → routed_method method ≡ true → target raw ≡ true
+    → Words (method ++ (32 ∷ (raw ++ (32 ∷ version_word http11)))) method raw http11
+valid_parts_are_words method raw http11 routed aimed =
+    (raw ++ (32 ∷ version_word http11), version_word http11,
+     cut_of_parts 32 method (raw ++ (32 ∷ version_word http11))
+        (token_bytes_have_no_space method (grind (routed))),
+     cut_of_parts 32 raw (version_word http11) (target_has_no_space raw aimed),
+     routed, aimed, version_of_its_word http11)

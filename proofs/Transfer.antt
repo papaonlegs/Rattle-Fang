@@ -2,13 +2,14 @@ from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.core.specs.Text.Char use to_ascii_lowercase
 from Rattle.fang.specs.Edges use Trimmed, ows
 from Rattle.fang.specs.Framing use Named
+from Rattle.fang.specs.LineBytes use token_bytes
 from Rattle.fang.specs.Transfer use Checked, advance, list, scan, step
 from Rattle.fang.types use protocol-framing-Coding as Coding, protocol-transfer-Position as Position
 from RattleGenerated.Prelude use None, Option, Some
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use none, some
 from std.Path use ◌≡◌
 from text.TextBytes use bytes
@@ -101,3 +102,38 @@ scan_ending (b ∷ rest) (Some s) accepted = ending_step s b rest (scan_ending r
 pub list_ends_in_chunked : (text : List ℕ) → list text ≡ true
     → (padded_chunked text || chunked_after_comma text) ≡ true
 list_ends_in_chunked text accepted = scan_ending text (Some Position.BeforeCoding) accepted
+
+-- The other direction, so that a scanner which refuses every list does not pass: an earlier coding that is a
+-- token and does not spell the final word, with its comma, is passed over, and what follows decides. A space
+-- before a coding is passed over too, and the final word alone is a list.
+abbrev pub spelled : ℕ → List ℕ → ℕ
+spelled n [] = n
+spelled n (b ∷ rest) = spelled (advance n b) rest
+
+name_is_scanned : (n : ℕ) (name tail : List ℕ) → token_bytes name ≡ true
+    → scan (Position.CodingName n) (name ++ tail) ≡ scan (Position.CodingName (spelled n name)) tail
+name_is_scanned n [] tail valid = grind
+name_is_scanned n (b ∷ name) tail valid = grind (name_is_scanned (advance n b) name tail)
+
+pub earlier_coding_is_passed : (b : ℕ) (name rest : List ℕ) → token_bytes (b ∷ name) ≡ true
+    → eqb (spelled 0 (b ∷ name)) 7 ≡ false
+    → list ((b ∷ name) ++ (44 ∷ rest)) ≡ list rest
+earlier_coding_is_passed b name rest valid other = grind (name_is_scanned (advance 0 b) name (44 ∷ rest))
+
+pub space_is_passed : (rest : List ℕ) → list (32 ∷ rest) ≡ list rest
+space_is_passed rest = grind
+
+pub chunked_is_a_list : list (bytes "chunked") ≡ true
+chunked_is_a_list = grind
+
+pub gzip_then_chunked_is_a_list : list (bytes "gzip, chunked") ≡ true
+gzip_then_chunked_is_a_list = grind
+
+-- A quoted value ends the list at a control byte other than the tab and at DEL, also after a backslash.
+pub control_byte_is_refused_in_quotes : (b : ℕ) (rest : List ℕ) → ltb b 32 ≡ true → eqb b 9 ≡ false
+    → (scan Position.Quoted (b ∷ rest) ≡ false) × (scan Position.Escaped (b ∷ rest) ≡ false)
+control_byte_is_refused_in_quotes b rest low other = grind
+
+pub delete_is_refused_in_quotes : (rest : List ℕ)
+    → (scan Position.Quoted (127 ∷ rest) ≡ false) × (scan Position.Escaped (127 ∷ rest) ≡ false)
+delete_is_refused_in_quotes rest = grind

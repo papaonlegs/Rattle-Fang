@@ -3,7 +3,10 @@ use crate::slots::{Admission, Held, Pending, Slots};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
+/// Compatibility limit for the original pool constructors.
 pub const MAX_CONNECTIONS: usize = 32;
+/// Explicit opt-in capacity ceiling. No sockets or per-slot storage are opened in advance.
+pub const MAX_EXTENDED_CONNECTIONS: usize = 128;
 
 /// A bounded, lazy synchronous pool with an explicit transport connector.
 pub struct SessionPool<T: Transport + Send + 'static> {
@@ -29,6 +32,19 @@ impl SessionPool<LoopbackTransport> {
             Connection::connect_loopback_trust(port, user.as_str(), database.as_str(), timeout)
         })
     }
+
+    /// Explicit opt-in larger pool, with the same loopback trust-only restriction.
+    /// A slot opens its socket lazily on checkout; the default constructor is unchanged.
+    pub fn loopback_trust_extended(port: u16, user: &str, database: &str, capacity: usize, operation_timeout: Duration)
+        -> Result<Self, Error> {
+        if port == 0 || capacity == 0 || capacity > MAX_EXTENDED_CONNECTIONS { return Err(Error::InvalidInput); }
+        wire::startup(user, database)?;
+        let user = String::from(user);
+        let database = String::from(database);
+        Self::with_extended_connector(capacity, operation_timeout, move |timeout| {
+            Connection::connect_loopback_trust(port, user.as_str(), database.as_str(), timeout)
+        })
+    }
 }
 
 impl<T: Transport + Send + 'static> SessionPool<T> {
@@ -38,6 +54,20 @@ impl<T: Transport + Send + 'static> SessionPool<T> {
     pub fn with_connector<F>(capacity: usize, operation_timeout: Duration, connector: F) -> Result<Self, Error>
     where F: Fn(Duration) -> Result<Session<T>, Error> + Send + Sync + 'static {
         let state = Slots::new(capacity).ok_or(Error::InvalidInput)?;
+        Self::with_slots(state, operation_timeout, connector)
+    }
+
+    /// Explicit opt-in up to MAX_EXTENDED_CONNECTIONS slots with the same
+    /// ownership, deadline, reset and drop behavior as with_connector.
+    /// The caller budgets database connections, memory and descriptors.
+    pub fn with_extended_connector<F>(capacity: usize, operation_timeout: Duration, connector: F) -> Result<Self, Error>
+    where F: Fn(Duration) -> Result<Session<T>, Error> + Send + Sync + 'static {
+        let state = Slots::new_extended(capacity).ok_or(Error::InvalidInput)?;
+        Self::with_slots(state, operation_timeout, connector)
+    }
+
+    fn with_slots<F>(state: Slots<Session<T>>, operation_timeout: Duration, connector: F) -> Result<Self, Error>
+    where F: Fn(Duration) -> Result<Session<T>, Error> + Send + Sync + 'static {
         Deadline::new(operation_timeout)?;
         Ok(Self {
             connector: Box::new(connector), operation_timeout,
@@ -167,10 +197,40 @@ fn rejects_invalid_capacity_before_connecting() {
 }
 
 #[test]
+fn explicit_capacity_profiles_are_lazy_and_bounded() {
+    for capacity in [1, 32] {
+        assert!(SessionPool::<LoopbackTransport>::with_connector(capacity, Duration::from_secs(1),
+            |_| panic!("constructor must not connect")).is_ok());
+    }
+    for capacity in [0, 33, 100, 128, 129] {
+        assert!(SessionPool::<LoopbackTransport>::with_connector(capacity, Duration::from_secs(1),
+            |_| panic!("constructor must not connect")).is_err());
+    }
+    for capacity in [1, 8, 16, 32, 64, 100, 128] {
+        assert!(SessionPool::<LoopbackTransport>::with_extended_connector(capacity, Duration::from_secs(1),
+            |_| panic!("constructor must not connect")).is_ok());
+        assert!(Pool::loopback_trust_extended(5432, "u", "d", capacity, Duration::from_secs(1)).is_ok());
+    }
+    for capacity in [0, 129, usize::MAX] {
+        assert!(SessionPool::<LoopbackTransport>::with_extended_connector(capacity, Duration::from_secs(1),
+            |_| panic!("constructor must not connect")).is_err());
+        assert!(Pool::loopback_trust_extended(5432, "u", "d", capacity, Duration::from_secs(1)).is_err());
+    }
+    assert!(Pool::loopback_trust_extended(0, "u", "d", 100, Duration::from_secs(1)).is_err());
+    assert!(Pool::loopback_trust_extended(5432, "u", "d", 100, Duration::ZERO).is_err());
+    assert!(Pool::loopback_trust_extended(5432, "u", "d", 100, Duration::from_secs(61)).is_err());
+}
+
+#[test]
 fn full_pool_keeps_rejected_sessions_charged_until_drop() {
-    let mut state = Slots::<usize>::new(MAX_CONNECTIONS).unwrap();
+    check_full_slots(Slots::<usize>::new(MAX_CONNECTIONS).unwrap(), MAX_CONNECTIONS);
+    check_full_slots(Slots::<usize>::new_extended(100).unwrap(), 100);
+    check_full_slots(Slots::<usize>::new_extended(MAX_EXTENDED_CONNECTIONS).unwrap(), MAX_EXTENDED_CONNECTIONS);
+}
+
+fn check_full_slots(mut state: Slots<usize>, capacity: usize) {
     let mut attempts = Vec::new();
-    for _ in 0..MAX_CONNECTIONS {
+    for _ in 0..capacity {
         let Admission::Connect(pending) = state.acquire() else { panic!("expected reservation"); };
         attempts.push(pending);
     }
@@ -191,7 +251,7 @@ fn full_pool_keeps_rejected_sessions_charged_until_drop() {
     assert_eq!(state.recycle(&mut held, 0, true, true, false), Some(0));
     assert!(matches!(state.acquire(), Admission::Wait));
     assert!(state.retire(&mut held));
-    for id in 1..MAX_CONNECTIONS {
+    for id in 1..capacity {
         let mut next = attempts.pop().unwrap();
         let mut lease = state.publish(&mut next, true, true).unwrap();
         assert!(!state.retire(&mut held));
@@ -199,7 +259,7 @@ fn full_pool_keeps_rejected_sessions_charged_until_drop() {
         assert_eq!(state.recycle(&mut lease, id, true, true, true), None);
         held = lease;
     }
-    for id in (1..MAX_CONNECTIONS).rev() {
+    for id in (1..capacity).rev() {
         assert!(matches!(state.acquire(), Admission::Reuse(n, _) if n == id));
     }
     assert!(matches!(state.acquire(), Admission::Connect(_)));
@@ -304,23 +364,31 @@ mod checkout_tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Outcome { ConnectError, Late, InTransaction, Unreleased }
 
-    fn check_refund(outcome: Outcome) {
+    fn check_refund(outcome: Outcome, extended: bool) {
         let connecting = Arc::new(Pause::new());
         let retiring = Arc::new(Pause::new());
         let next = Arc::new(AtomicBool::new(false));
         let on_connect = connecting.clone();
         let on_drop = retiring.clone();
         let selected = next.clone();
-        let pool = SessionPool::with_connector(2, TIMEOUT, move |remaining| {
+        let connector = move |remaining| {
             if !selected.swap(false, Ordering::SeqCst) { return session(false, None); }
             on_connect.stop();
             if outcome == Outcome::ConnectError { return Err(Error::Io); }
             let conn = session(outcome == Outcome::InTransaction, Some(on_drop.clone()))?;
             if outcome == Outcome::Late { thread::sleep(remaining); }
             Ok(conn)
-        }).unwrap();
+        };
+        let pool = if extended {
+            SessionPool::with_extended_connector(100, TIMEOUT, connector).unwrap()
+        } else {
+            SessionPool::with_connector(2, TIMEOUT, connector).unwrap()
+        };
 
-        let held = pool.checkout(TIMEOUT).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..(if extended { 99 } else { 1 }) {
+            held.push(pool.checkout(TIMEOUT).unwrap());
+        }
         next.store(true, Ordering::Release);
         thread::scope(|scope| {
             let worker = scope.spawn(|| {
@@ -346,10 +414,12 @@ mod checkout_tests {
 
     #[test]
     fn connector_and_lease_refund_once_after_drop() {
-        check_refund(Outcome::ConnectError);
-        check_refund(Outcome::Late);
-        check_refund(Outcome::InTransaction);
-        check_refund(Outcome::Unreleased);
+        for extended in [false, true] {
+            check_refund(Outcome::ConnectError, extended);
+            check_refund(Outcome::Late, extended);
+            check_refund(Outcome::InTransaction, extended);
+            check_refund(Outcome::Unreleased, extended);
+        }
     }
 
     #[test]

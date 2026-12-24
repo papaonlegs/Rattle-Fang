@@ -12,7 +12,10 @@ on:
       - 'MODULE.bazel'
       - 'BUILD.bazel'
       - 'tests/BUILD.bazel'
+      - 'tests/exchange.rt'
       - 'tests/check_head_lines_proofs.py'
+      - 'tests/check_proof_graph.py'
+      - 'tests/test_proof_graph.py'
       - '.github/workflows/head-lines.yml'
 
 permissions:
@@ -48,60 +51,55 @@ jobs:
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - name: Reuse checked standard library proofs
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - name: Check production theorem and typing chain
+      - name: Check the graph checker against its own controls
+        run: python3 -I -m unittest discover -s tests -p 'test_proof_graph.py'
+      - name: Bind the theorem, typing and verdict chains in the action graph
         run: |
           set -euo pipefail
           test "$(cat .bazelversion)" = 9.3.1
           test "$(bazel --version)" = "bazel 9.3.1"
           test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false //:fang
+          # Every action that the two tested targets depend on, each with its
+          # owner, its outputs, its inputs and its whole command. The checker
+          # follows artifact ids from the sources of the proof to each verdict;
+          # a file name or a path in a command alone is not evidence.
           bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false --output=text \
-            'mnemonic("RattleTheorem", outputs(".*/fang[.]tests[.]theorem", deps(//:fang)))' > "$RUNNER_TEMP/lines-theorem.txt"
-          test "$(grep -Ec '^[[:space:]]*Target: ' "$RUNNER_TEMP/lines-theorem.txt")" = 1
-          grep -E '^[[:space:]]*Target: //:fang[.]tests$' "$RUNNER_TEMP/lines-theorem.txt"
-          # The pinned rule builds a separate theorem with tests. The
-          # production shared library's typing action reads fang.theorem,
-          # not fang.tests.theorem. Check both actual theorem producers.
-          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false --output=text \
-            'mnemonic("RattleTheorem", outputs(".*/fang[.]theorem", deps(//:fang)))' > "$RUNNER_TEMP/lines-production-theorem.txt"
-          test "$(grep -Ec '^[[:space:]]*Target: ' "$RUNNER_TEMP/lines-production-theorem.txt")" = 1
-          grep -E '^[[:space:]]*Target: //:fang$' "$RUNNER_TEMP/lines-production-theorem.txt"
-          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false --output=text \
-            'mnemonic("RattleTyping", outputs(".*/fang[.]typing", inputs(".*/fang[.]theorem", deps(//:fang))))' > "$RUNNER_TEMP/lines-typing.txt"
-          test "$(grep -Ec '^[[:space:]]*Target: ' "$RUNNER_TEMP/lines-typing.txt")" = 1
-          grep -E '^[[:space:]]*Target: //:fang$' "$RUNNER_TEMP/lines-typing.txt"
-      - name: Check the no-fallback verdicts of the root harness and the production exchange
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'deps(//:protocol_test) union deps(//tests:exchange_loopback_test)' > "$RUNNER_TEMP/lines-graph.json"
+          sources=(--code src/protocol/head_lines.rt --spec specs/HeadLines.antt --spec specs/Lib.antt
+                   --proof proofs/HeadLines.antt --proof proofs/Lib.antt)
+          python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/lines-graph.json" "${sources[@]}"
+          # The same graph with one thing altered at a time: each must be refused
+          # for its own reason, and equivalent graphs accepted.
+          python3 -I tests/test_proof_graph.py "$RUNNER_TEMP/lines-graph.json" "${sources[@]}"
+          gzip -9 --keep "$RUNNER_TEMP/lines-graph.json"
+      - name: Keep the checked action graph
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-head-lines-action-graph
+          path: ${{ runner.temp }}/lines-graph.json.gz
+          if-no-files-found: error
+      - name: Build both verdicts of that graph and run their tests
         run: |
           set -euo pipefail
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:fang
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false --test_output=all //:protocol_test //tests:exchange_loopback_test
+          # The files that the checked graph ends in now exist.
+          for made in fang.theorem fang.typing fang.tests.theorem fang.tests.linked-theorem; do
+            test -f "bazel-bin/$made"
+          done
           # At this compiler pin, native verdicts with no declared axioms
-          # do not emit an axiom ledger. Inspect the actual actions and every
-          # command argument, instead of treating a missing file as evidence.
-          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false --output=jsonproto \
-            --include_commandline=true --include_artifacts=true --include_param_files=true \
-            'mnemonic("RattleVerdict", outputs(".*/protocol_test_harness[.]verdict", inputs(".*/fang[.]tests[.]linked-theorem", deps(//:protocol_test))))' > "$RUNNER_TEMP/lines-verdict.json"
-          python3 -I tests/check_head_lines_proofs.py --verdict-action "$RUNNER_TEMP/lines-verdict.json"
-          if test -e bazel-bin/protocol_test_harness.verdict.axioms; then
-            test -f bazel-bin/protocol_test_harness.verdict.axioms
-            test ! -s bazel-bin/protocol_test_harness.verdict.axioms
-          fi
-          # The exchange program serves real connections with the production
-          # library: its verdict reads the typing of //:fang, which the step
-          # above ties to fang.theorem.
-          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false --output=jsonproto \
-            --include_commandline=true --include_artifacts=true --include_param_files=true \
-            'mnemonic("RattleVerdict", outputs(".*/exchange_loopback[.]verdict", inputs(".*/fang[.]typing", deps(//tests:exchange_loopback_test))))' > "$RUNNER_TEMP/lines-production-verdict.json"
-          python3 -I tests/check_head_lines_proofs.py --production-verdict-action "$RUNNER_TEMP/lines-production-verdict.json"
-          if test -e bazel-bin/tests/exchange_loopback.verdict.axioms; then
-            test -f bazel-bin/tests/exchange_loopback.verdict.axioms
-            test ! -s bazel-bin/tests/exchange_loopback.verdict.axioms
-          fi
+          # do not emit an axiom ledger. The graph above has no action that
+          # declares one; a ledger on disk would still have to be empty.
+          for verdict in bazel-bin/protocol_test_harness.verdict bazel-bin/tests/exchange_loopback.verdict; do
+            test -f "$verdict"
+            if test -e "$verdict.axioms"; then
+              test -f "$verdict.axioms"
+              test ! -s "$verdict.axioms"
+            fi
+          done
       - name: Reject planted production semantic defects
         run: python3 -I tests/check_head_lines_proofs.py

@@ -1,6 +1,6 @@
 #![dialect(Rattle)]
 
-use crate::MAX_CONNECTIONS;
+use crate::{MAX_CONNECTIONS, MAX_EXTENDED_CONNECTIONS};
 
 // The mutex owns this vector, not a separate count of idle sessions.
 // Connecting and resetting both occupy a slot, even while the lock is free.
@@ -10,7 +10,7 @@ pub(crate) struct Slots<T> {
     leased: usize,
     reserved: usize,
     capacity: usize,
-    ghost valid: { (0 < capacity) × (capacity ≤ types.pool-MAX_CONNECTIONS) },
+    ghost valid: { (0 < capacity) × (capacity ≤ types.pool-MAX_EXTENDED_CONNECTIONS) },
     ghost bounded: { length idle + leased + reserved ≤ capacity },
 }
 
@@ -50,6 +50,20 @@ impl<T> Slots<T> {
         }
     {
         if capacity == 0 || capacity > MAX_CONNECTIONS { return None; }
+        Some(Self { idle: Vec::new(), leased: 0, reserved: 0, capacity })
+    }
+
+    #[total]
+    pub(crate) fn new_extended(capacity: usize) -> Option<Self>
+        ensures {
+            elim result [
+                None ↦ (capacity ≡ 0) ⊎ (types.pool-MAX_EXTENDED_CONNECTIONS < capacity)
+              | Some s ↦ (s.capacity ≡ capacity) × (0 < capacity) × (capacity ≤ types.pool-MAX_EXTENDED_CONNECTIONS)
+                  × (s.idle ≡ []) × (s.leased ≡ 0) × (s.reserved ≡ 0)
+            ]
+        }
+    {
+        if capacity == 0 || capacity > MAX_EXTENDED_CONNECTIONS { return None; }
         Some(Self { idle: Vec::new(), leased: 0, reserved: 0, capacity })
     }
 

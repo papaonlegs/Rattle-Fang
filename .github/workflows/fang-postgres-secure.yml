@@ -51,6 +51,10 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -71,7 +75,9 @@ jobs:
       - name: Build and verify the optional secure package
         working-directory: packages/fang-postgres-secure
         run: |
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false //:secure_backend_test
           test -s bazel-bin/secure_backend_test.verdict.axioms
           cat bazel-bin/secure_backend_test.verdict.axioms
@@ -107,7 +113,8 @@ jobs:
             --mount "type=bind,source=$dir/password-server,target=/pg-password,readonly" \
             -e POSTGRES_USER=fang -e POSTGRES_DB=fang -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
             -e POSTGRES_PASSWORD_FILE=/pg-password "$POSTGRES_IMAGE" \
-            -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key
+            -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key \
+            -c max_connections=140 -c superuser_reserved_connections=3
           docker run --detach --name fang-pg-no-tls --publish 127.0.0.1:15435:5432 \
             --mount "type=bind,source=$dir/password-server,target=/pg-password,readonly" \
             -e POSTGRES_USER=fang -e POSTGRES_DB=fang -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
@@ -123,7 +130,9 @@ jobs:
         working-directory: packages/fang-postgres-secure
         run: |
           dir="$RUNNER_TEMP/fang-pg-secure"
-          timeout 90 ./bazel-bin/secure_backend_test "$dir/password-client" "$dir/ca.pem" "$dir/wrong.pem"
+          # The disposable TLS service alone has room for 128 held leases
+          # plus the independent observer and reserved connections.
+          timeout 240 ./bazel-bin/secure_backend_test "$dir/password-client" "$dir/ca.pem" "$dir/wrong.pem"
       - name: Remove disposable services and credentials
         if: always()
         run: |

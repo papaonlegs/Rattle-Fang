@@ -227,6 +227,8 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 **FANG-035 [#363](https://github.com/hvckfy/Rattle-Fang/issues/363) — Slot transitions CI-verified.** The optional [pool](packages/fang-postgres/src/pool.rt) uses [contracts](packages/fang-postgres/src/slots.rt) for bounded admission, single-use reservation and lease permits, reset eligibility and retirement. The mutex protects the real idle list. A rejected session keeps its charge until drop. See the [guarantee matrix](docs/GUARANTEES.md) for the separate clock, wire and ownership assumptions. [Attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/51462503339/attempts/1) at `a1d5cf6d176d3a1dc23d1e68b7e315f3ca6f7cf1` checked `//:fang_postgres`, rejected the planted defects and passed the unit, peer, backend and application checks.
 
+**[#463](https://github.com/hvckfy/Rattle-Fang/issues/463) — Explicit larger PostgreSQL capacity slice.** The original 1–32 constructors stay unchanged. The optional profile admits 1–128 lazily, using the same real slot transitions; the secure adapter exposes the same opt-in. The [capacity, proof and benchmark plan](packages/fang-postgres/README.md#explicit-larger-pool-profile) requires actual 100/128 authenticated held sessions and hostile/failure boundaries in hosted CI, with exact constructor mutation controls. No production database setting change or performance claim; remaining other-driver profiles, comparative workloads and measured FD/RSS/CPU are separate acceptance work.
+
 #### First proof increment
 
 - [ ] **FANG-035: Verify bounded request size steps** — In progress; Content-Length byte step and complete digit fold CI-verified and merged
