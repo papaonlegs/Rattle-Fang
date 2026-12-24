@@ -85,6 +85,29 @@ impl Lines {
         Step::Field
     }
 
+    /// Take the bytes that `bytes` starts with, up to a carriage return, a line feed or a limit, and say how
+    /// many. That does exactly what `step` does with them one at a time, and `step` would keep each of them.
+    #[total]
+    pub(super) fn run(&mut self, line: &mut Vec<u8>, bytes: &[u8]) -> usize
+        ensures { specs.head_lines.Run self.old line.old bytes.now result self.new line.new }
+    {
+        if self.carriage { return 0; }
+        let mut most = bytes.len();
+        if self.head < most { most = self.head; }
+        if !self.started && self.line < most { most = self.line; }
+        let mut count = 0;
+        while count < most && bytes[count] != b'\r' && bytes[count] != b'\n' {
+            count += 1;
+        }
+        if count == 0 { return 0; }
+        if self.blank { line.clear(); }
+        line.extend_from_slice(bytes.split_at(count).0);
+        self.head -= count;
+        if !self.started { self.line -= count; }
+        self.blank = false;
+        count
+    }
+
     /// Take one more byte of the head. `line` receives the bytes of the current line, without its line
     /// ending, and holds the whole line when the result is `RequestLine` or `Field`. A rejected byte
     /// changes nothing.

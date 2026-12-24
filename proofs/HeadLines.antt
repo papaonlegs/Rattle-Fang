@@ -1,15 +1,17 @@
 -- Which byte sequences begin with a whole head, what each line hands over in such a head,
 -- and the bounds on unfinished heads and the line buffer.
-from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
-from Rattle.fang.specs.HeadLines use all_plain, apply, buffer_after, buffered, filled, handed, kept, later_filled, plain,
-    prefixed, render, rest, size, start, unfinished, verdict
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.fang.specs.HeadLines use after_bytes, all_kept, all_plain, apply, buffer_after, buffered, filled, handed, kept,
+    later_filled, lines, plain, prefixed, render, rest, size, start, unfinished, verdict
 from Rattle.fang.types use protocol-head_lines-Lines as Lines
 from RattleGenerated.Prelude use Some
 from std.Bool use cond, false, true
-from std.List use List, [], append-nil, append_assoc, ◌∷◌
+from native.Bool use eqb
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use ◌↔◌, ◌⊎◌, ◌≢◌
 from std.Path use ◌≡◌
-from native.List use length, length-append
+from native.List use length, length-append, take
 
 pub lines_spell_the_bytes : (s : Lines) (wire after : List ℕ)
     → rest s wire ≡ Some after
@@ -172,3 +174,38 @@ pub taken_heads_are_the_well_formed_heads : (wire after request : List ℕ) (fie
 taken_heads_are_the_well_formed_heads wire after request fields =
     grind (head_is_its_lines [] wire after, head_is_within_its_limits wire after request fields,
         well_formed_head_is_taken request fields after, rendered_lines_have_their_size (request ∷ fields) after)
+
+pub next_plain_byte : (bytes : List ℕ) (count byte : ℕ)
+    → HasAt bytes count byte
+    → eqb byte 13 ≡ false → eqb byte 10 ≡ false
+    → plain (take count bytes) ≡ true
+    → plain (take (count + 1) bytes) ≡ true
+next_plain_byte [] count byte found unheld unended clean = grind
+next_plain_byte (first ∷ rest) zero byte found unheld unended clean = grind
+next_plain_byte (first ∷ rest) (suc count) byte found unheld unended clean =
+    grind (next_plain_byte rest count byte)
+
+-- Plain bytes within the limits are kept one by one, and together they do what the whole run does.
+pub run_is_its_bytes : (s : Lines) (buffer run : List ℕ)
+    → s.carriage ≡ false
+    → plain run ≡ true
+    → length run ≤ s.head
+    → (s.started ≡ false → length run ≤ s.line)
+    → (all_kept s run ≡ true)
+        × (after_bytes s run
+            ≡ cond (eqb (length run) 0) s
+                (lines (s.head - length run) (cond s.started s.line (s.line - length run)) s.fields s.started false
+                    false))
+        × (buffer_after s buffer run ≡ cond (eqb (length run) 0) buffer ((cond s.blank [] buffer) ++ run))
+run_is_its_bytes s buffer [] unheld clean fits short = grind
+run_is_its_bytes s buffer (byte ∷ run) unheld clean fits short =
+    grind (run_is_its_bytes (apply (verdict s byte) s) (buffered (verdict s byte) s buffer byte) run, append_assoc)
+
+-- A run changes nothing about how a head goes on: the bytes after it and the lines handed over stay the same.
+pub run_leaves_the_head_alone : (s : Lines) (buffer run wire : List ℕ)
+    → all_kept s run ≡ true
+    → (rest s (run ++ wire) ≡ rest (after_bytes s run) wire)
+        × (handed s buffer (run ++ wire) ≡ handed (after_bytes s run) (buffer_after s buffer run) wire)
+run_leaves_the_head_alone s buffer [] wire taken = grind
+run_leaves_the_head_alone s buffer (byte ∷ run) wire taken =
+    grind (run_leaves_the_head_alone (apply (verdict s byte) s) (buffered (verdict s byte) s buffer byte) run wire)

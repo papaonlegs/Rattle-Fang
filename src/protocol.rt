@@ -1098,10 +1098,13 @@ impl Head {
         Progress::Reject(is_head)
     }
 
+    /// Take the ordinary bytes that `bytes` starts with at once, and say how many. The caller pushes the next one.
+    pub(super) fn run(&mut self, bytes: &[u8]) -> usize { self.lines.run(&mut self.line, bytes) }
+
     /// Only `More` asks for another byte. After a decision, further pushes reject.
     pub(super) fn push(&mut self, b: u8) -> Progress {
         match self.lines.step(&mut self.line, b) {
-            Step::Keep | Step::Hold => {}
+            Step::Keep | Step::Hold => Progress::More,
             Step::RequestLine => {
                 let Some(request) = request_line(&self.line) else { return self.reject() };
                 if !self.routed && request.1.method() != b"GET" {
@@ -1109,12 +1112,14 @@ impl Head {
                     return Progress::Reject(request.1.method() == b"HEAD");
                 }
                 self.request = Some(request);
+                Progress::More
             }
             Step::Field => {
                 let Some((version, request)) = self.request.as_mut() else { return self.reject() };
                 if !self.fields.accept(&self.line, &mut request.headers, self.routed, matches!(*version, Version::V11), self.allow_upgrade) {
                     return self.reject();
                 }
+                Progress::More
             }
             Step::End => {
                 self.lines.stop();
@@ -1125,11 +1130,10 @@ impl Head {
                     Verdict::Upgrade => request.upgrade = true,
                     Verdict::Proceed => {}
                 }
-                return Progress::Complete(version, request);
+                Progress::Complete(version, request)
             }
-            Step::Reject => return self.reject(),
+            Step::Reject => self.reject(),
         }
-        Progress::More
     }
 }
 
@@ -1873,16 +1877,46 @@ fn line_errors_preserve_a_recognized_head_method() {
 }
 
 /// The first decision about `input` as an unrouted head, and the index of the byte that it is made at.
+/// Reading it in pieces, with runs, decides the same at the same byte.
 #[cfg(test)]
 fn decide(input: &[u8]) -> (usize, Progress) {
+    let bytewise = decide_in_pieces(input, 0);
+    for piece in [1, 2, 3, 7, 1024, input.len() + 1] {
+        assert_eq!(outcome(&decide_in_pieces(input, piece)), outcome(&bytewise), "{:?} in pieces of {}", input, piece);
+    }
+    bytewise
+}
+
+/// Read `input` byte by byte, or in pieces of `piece` bytes with a run before each byte if `piece` is not zero.
+#[cfg(test)]
+fn decide_in_pieces(input: &[u8], piece: usize) -> (usize, Progress) {
     let mut head = Head::new(false);
-    for (at, &byte) in input.iter().enumerate() {
-        match head.push(byte) {
-            Progress::More => (),
+    let mut at = 0;
+    while at < input.len() {
+        if piece != 0 {
+            let end = input.len().min((at / piece + 1) * piece);
+            at += head.run(&input[at..end]);
+            if at == end { continue; }
+        }
+        match head.push(input[at]) {
+            Progress::More => at += 1,
             decision => return (at, decision),
         }
     }
-    (input.len(), Progress::More)
+    (at, Progress::More)
+}
+
+/// Where a head was decided, which decision it was, and the request of a complete head.
+#[cfg(test)]
+fn outcome(decided: &(usize, Progress)) -> (usize, usize, Option<(Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>)>) {
+    let (kind, request) = match &decided.1 {
+        Progress::More => (0, None),
+        Progress::Complete(version, request) => (if matches!(version, Version::V11) { 1 } else { 2 },
+            Some((request.target().to_vec(), request.headers.clone()))),
+        Progress::Reject(head) => (if *head { 3 } else { 4 }, None),
+        _ => (5, None),
+    };
+    (decided.0, kind, request)
 }
 
 /// The line rules stated over whole lines, for a head of `tokens` after `prefix`: a line is some tokens `x`,
