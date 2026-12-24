@@ -1,0 +1,74 @@
+#![dialect(Rattle)]
+
+use crate::{MAX_PASSWORD_BYTES, PHC_BYTES, MAX_ACTIVE, MEMORY_KIB};
+
+#[total]
+pub(crate) fn password_size(n: usize) -> Option<usize>
+    ensures { result ≡ cond (leb n 1024) (Some n) None }
+{
+    if n > MAX_PASSWORD_BYTES { return None; }
+    Some(n)
+}
+
+#[total]
+pub(crate) fn phc_size(n: usize) -> Option<usize>
+    ensures { result ≡ cond (ltb n 97) None (cond (leb n 97) (Some n) None) }
+{
+    if n < PHC_BYTES || n > PHC_BYTES { return None; }
+    Some(n)
+}
+
+#[total]
+pub(crate) fn admitted_limit(capacity: u32, memory_kib: u32) -> Option<u32>
+    ensures {
+        result ≡ cond (ltb capacity 1) None (cond (leb capacity 8)
+            (cond (leb (capacity * 19456) memory_kib) (Some capacity) None) None)
+    }
+{
+    if capacity < 1 || capacity > MAX_ACTIVE { return None; }
+    if (capacity as u64) * (MEMORY_KIB as u64) > memory_kib as u64 { return None; }
+    Some(capacity)
+}
+
+#[total]
+pub(crate) fn reserve(active: u32, capacity: u32) -> Option<u32>
+    ensures { result ≡ cond (ltb active capacity) (Some (active + 1)) None }
+{
+    if active >= capacity { return None; }
+    prove! { active + 1 ≤ capacity };
+    Some(active + 1)
+}
+
+#[total]
+pub(crate) fn release(active: u32) -> Option<u32>
+    ensures { result ≡ cond (ltb 0 active) (Some (active - 1)) None }
+{
+    if active == 0 { return None; }
+    Some(active - 1)
+}
+
+#[total]
+pub(crate) fn salt_tail(value: u8) -> bool
+    ensures { result ≡ eqb (value % 16) 0 }
+{
+    value % 16 == 0
+}
+
+#[total]
+pub(crate) fn tag_tail(value: u8) -> bool
+    ensures { result ≡ eqb (value % 4) 0 }
+{
+    value % 4 == 0
+}
+
+#[total]
+pub(crate) fn base64_digit(byte: u8) -> Option<u8>
+    ensures { result ≡ specs.base64_digit byte }
+{
+    if byte >= 65 && byte <= 90 { return Some(byte - 65); }
+    if byte >= 97 && byte <= 122 { return Some(byte - 97 + 26); }
+    if byte >= 48 && byte <= 57 { return Some(byte - 48 + 52); }
+    if byte == 43 { return Some(62); }
+    if byte == 47 { return Some(63); }
+    None
+}

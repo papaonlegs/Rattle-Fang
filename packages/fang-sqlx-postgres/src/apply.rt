@@ -1,0 +1,525 @@
+#![dialect(Rust)]
+
+//! Explicit trusted-source transactional PostgreSQL SQLx subset. The caller
+//! must independently review each immutable source/range/command and the
+//! application-specific starting-schema admission statements. This is not a
+//! parser, SQL sandbox, startup hook, or permission to run arbitrary input.
+use super::{boolean, one, Budget, Error, Run, Scope};
+use crate::policy;
+use fang_postgres::{Field, Parameter, Session, TransactionStatus, Transport};
+use fang_sqlx_profile::{self, Digest384, Migration, Span};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+/// Finite observed PostgreSQL completion tags for the reviewed transactional
+/// DDL subset. A tag is an acknowledgement, NOT proof of safe SQL before send.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DdlCommand {
+    CreateTable, CreateIndex, AlterTable, CreateFunction, CreateTrigger, CreateType,
+    DropTable, DropTrigger, DropFunction,
+}
+impl DdlCommand {
+    fn tag(self) -> &'static [u8] {
+        match self {
+            Self::CreateTable=>b"CREATE TABLE", Self::CreateIndex=>b"CREATE INDEX",
+            Self::AlterTable=>b"ALTER TABLE", Self::CreateFunction=>b"CREATE FUNCTION",
+            Self::CreateTrigger=>b"CREATE TRIGGER", Self::CreateType=>b"CREATE TYPE",
+            Self::DropTable=>b"DROP TABLE", Self::DropTrigger=>b"DROP TRIGGER",
+            Self::DropFunction=>b"DROP FUNCTION",
+        }
+    }
+}
+
+// Narrow leading keyword admission; not a SQL parser. Allow ASCII whitespace
+// and -- line comments (the pinned reviewed historical files use these).
+// Block-comment/other leading forms are intentionally outside this profile.
+// The extended protocol additionally refuses multi-statement Parse.
+fn trivia(mut bytes:&[u8])->&[u8] {
+    loop {
+        while let Some(first)=bytes.first() {
+            if !matches!(*first,b' '|b'\t'|b'\n'|b'\r'|0x0b|0x0c){break;}
+            bytes=&bytes[1..];
+        }
+        if !bytes.starts_with(b"--"){return bytes;}
+        let mut i=2usize;
+        while i<bytes.len() && bytes[i]!=b'\n' && bytes[i]!=b'\r'{i+=1;}
+        bytes=&bytes[i..];
+    }
+}
+fn keyword(bytes:&[u8])->(&[u8],&[u8]) {
+    let bytes=trivia(bytes);
+    let mut i=0usize;
+    while i<bytes.len() && matches!(bytes[i],b'A'..=b'Z'|b'a'..=b'z'){i+=1;}
+    (&bytes[..i],&bytes[i..])
+}
+fn word(bytes:&[u8],expected:&[u8])->bool {
+    bytes.len()==expected.len() && bytes.iter().zip(expected.iter())
+        .all(|(byte,upper)| (if *byte>=b'a' && *byte<=b'z' {*byte-32} else {*byte})==*upper)
+}
+fn boundary(bytes:&[u8])->bool {
+    bytes.is_empty() || bytes.starts_with(b"--") ||
+    matches!(bytes[0], b' '|b'\t'|b'\n'|b'\r'|0x0b|0x0c)
+}
+fn command_head(bytes:&[u8],command:DdlCommand)->bool {
+    let (verb,tail)=keyword(bytes);
+    let (mut object,mut rest)=keyword(tail);
+    let (expected_verb,expected_object):(&[u8],&[u8])=match command {
+        DdlCommand::CreateTable=>(b"CREATE",b"TABLE"),
+        DdlCommand::CreateIndex=>(b"CREATE",b"INDEX"),
+        DdlCommand::AlterTable=>(b"ALTER",b"TABLE"),
+        DdlCommand::CreateFunction=>(b"CREATE",b"FUNCTION"),
+        DdlCommand::CreateTrigger=>(b"CREATE",b"TRIGGER"),
+        DdlCommand::CreateType=>(b"CREATE",b"TYPE"),
+        DdlCommand::DropTable=>(b"DROP",b"TABLE"),
+        DdlCommand::DropTrigger=>(b"DROP",b"TRIGGER"),
+        DdlCommand::DropFunction=>(b"DROP",b"FUNCTION"),
+    };
+    if !word(verb,expected_verb){return false;}
+    if command==DdlCommand::CreateIndex && word(object,b"UNIQUE"){
+        let next=keyword(rest);object=next.0;rest=next.1;
+    } else if (command==DdlCommand::CreateFunction || command==DdlCommand::CreateTrigger)
+        && word(object,b"OR") {
+        let next=keyword(rest);
+        if !word(next.0,b"REPLACE"){return false;}
+        let next=keyword(next.1);object=next.0;rest=next.1;
+    }
+    word(object,expected_object) && boundary(rest)
+}
+fn witness_head(bytes:&[u8])->bool {
+    let (verb,rest)=keyword(bytes);
+    (word(verb,b"SELECT")||word(verb,b"WITH"))&&boundary(rest)
+}
+
+/// Exact source and metadata under explicitly trusted application review.
+/// Source and description are static immutable bytes; caller must never use
+/// dynamic/untrusted data, transaction commands, or side-effectful catalog
+/// admission functions. The span partition/digests are revalidated before
+/// the first write. The finite expected tags only check actual responses.
+pub struct ReviewedMigration<'a> {
+    pub version: i64,
+    pub description: &'static str,
+    pub source: &'static [u8],
+    pub digest: Digest384,
+    pub spans: &'a [Span],
+    pub commands: &'static [DdlCommand],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LedgerStart {
+    /// Require existing exact canonical SQLx public ledger.
+    Existing,
+    /// Explicit separately authorized newly created empty public profile.
+    /// Requires expected prefix zero, absent ledger, checked empty public
+    /// catalog and application admission. Not general database discovery.
+    InitializeEmpty,
+}
+
+/// Construct only from independently reviewed immutable SQL and exact
+/// application-specific historical-schema checks under maintenance exclusion.
+/// The checks are static trusted read-only statements, each returns one
+/// named Bool "admitted". They run in a held-lock READ ONLY snapshot. This
+/// API deliberately neither accepts a previous Report nor trusts a caller
+/// flag/manifest digest as application-schema authorization. The trusted
+/// caller is still responsible for the correctness of its checks and SQL.
+pub struct TrustedPlan<'a> {
+    migrations: &'a [ReviewedMigration<'a>],
+    expected_prefix: usize,
+    target_prefix: usize,
+    start: LedgerStart,
+    checks: &'a [&'static str],
+}
+
+impl<'a> TrustedPlan<'a> {
+    pub fn from_reviewed_sources(migrations:&'a [ReviewedMigration<'a>],
+        expected_prefix:usize,target_prefix:usize,start:LedgerStart,checks:&'a [&'static str])
+        -> Result<Self,ApplyProblem> {
+        let plan=Self{migrations,expected_prefix,target_prefix,start,checks};
+        let _=plan.descriptors()?;
+        Ok(plan)
+    }
+
+    fn descriptors(&self)->Result<Vec<Migration<'_>>,ApplyProblem> {
+        if !policy::prefix_range(self.expected_prefix,self.target_prefix,self.migrations.len())
+            || !policy::witness_count(self.checks.len()) {
+            return Err(ApplyProblem::InvalidPlan);
+        }
+        if self.start==LedgerStart::InitializeEmpty && (self.expected_prefix!=0 || self.target_prefix==0) {
+            return Err(ApplyProblem::InvalidPlan);
+        }
+        for check in self.checks {
+            if !policy::witness_bytes(check.len()) || check.as_bytes().contains(&0) || !witness_head(check.as_bytes()) {
+                return Err(ApplyProblem::InvalidPlan);
+            }
+        }
+        let mut descriptors=Vec::new();
+        for entry in self.migrations {
+            if !policy::command_count(entry.commands.len(),entry.spans.len()) {
+                return Err(ApplyProblem::InvalidPlan);
+            }
+            descriptors.push(Migration{version:entry.version,description:entry.description,
+                source:entry.source,digest:entry.digest,spans:entry.spans});
+        }
+        fang_sqlx_profile::check_manifest(&descriptors)
+            .map_err(|reason|ApplyProblem::Operation(Error::Profile(reason)))?;
+        // Pure admission above established the exact nonempty in-bounds
+        // UTF-8 byte partition. Reject mismatched leading DDL classes before
+        // any database query, not after a possible transaction-control send.
+        for entry in self.migrations {
+            for (span,tag) in entry.spans.iter().zip(entry.commands.iter()) {
+                if !command_head(&entry.source[span.start..span.end],*tag) {
+                    return Err(ApplyProblem::InvalidPlan);
+                }
+            }
+        }
+        Ok(descriptors)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CommitStage { InitializeLedger, Migration(i64) }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ApplyProblem {
+    InvalidPlan,
+    Operation(Error),
+    UnexpectedPrefix,
+    HistoricalSchemaRefused,
+    InitializationRefused,
+    /// COMMIT was invoked without an exact successful command-only Idle
+    /// acknowledgement. No retry; discard, reconcile on a NEW explicit run.
+    CommitUnknown(CommitStage),
+    /// Acknowledged migration commit but diagnostic UPDATE was NOT sent.
+    TimingNotRecorded(i64),
+    /// Acknowledged migration commit, separate diagnostic UPDATE invoked
+    /// without exact acknowledgement. Do not replay the migration.
+    TimingUnknown(i64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ApplyFailure {
+    /// Last exact admitted observed prefix or acknowledged committed prefix,
+    /// not a guarantee of current/future state after the lock/session is gone.
+    pub confirmed_prefix: Option<usize>,
+    /// True only when this invocation acknowledged the ledger creation commit.
+    pub created_ledger: bool,
+    pub problem: ApplyProblem,
+    /// True only for actual acknowledged explicit unlock after synchronization.
+    /// False may also mean no lock was ever acquired. Session always consumed.
+    pub lock_released: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ApplyReport {
+    pub confirmed_prefix: usize,
+    pub created_ledger: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Progress {prefix:Option<usize>,created:bool}
+impl Progress {
+    fn failure(self,problem:ApplyProblem,released:bool)->ApplyFailure {
+        ApplyFailure{confirmed_prefix:self.prefix,created_ledger:self.created,problem,lock_released:released}
+    }
+}
+
+const CONTEXT:&str="SELECT pg_catalog.current_database()::pg_catalog.text AS database_name, CURRENT_USER::pg_catalog.text AS role_name, SESSION_USER::pg_catalog.text AS session_role, pg_catalog.current_setting('server_version_num') AS server_version, pg_catalog.current_setting('client_encoding') AS client_encoding, pg_catalog.current_setting('server_encoding') AS server_encoding, pg_catalog.current_setting('transaction_isolation') AS isolation, pg_catalog.current_setting('transaction_read_only') AS read_only, pg_catalog.current_setting('search_path') AS path, pg_catalog.current_setting('row_security') AS row_security, pg_catalog.current_schema()::pg_catalog.text AS creation_schema, pg_catalog.current_schemas(true)::pg_catalog.text AS effective_path, pg_catalog.current_schemas(false)::pg_catalog.text AS explicit_path, pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.=) 0::pg_catalog.oid AS no_temp";
+const HELD:&str="SELECT pg_catalog.count(*) OPERATOR(pg_catalog.=) 1::pg_catalog.int8 AND COALESCE(pg_catalog.bool_and(granted AND classid::pg_catalog.int8 OPERATOR(pg_catalog.=) $1::pg_catalog.int8 AND objid::pg_catalog.int8 OPERATOR(pg_catalog.=) $2::pg_catalog.int8 AND objsubid::pg_catalog.int4 OPERATOR(pg_catalog.=) 1::pg_catalog.int4),false) AS held FROM pg_catalog.pg_locks WHERE pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid() AND locktype OPERATOR(pg_catalog.=) 'advisory'::pg_catalog.text";
+const EMPTY_PUBLIC:&str="WITH ns AS (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname='public') SELECT (SELECT pg_catalog.count(*) FROM ns)=1 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relnamespace IN (SELECT oid FROM ns)) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc WHERE pronamespace IN (SELECT oid FROM ns)) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type WHERE typnamespace IN (SELECT oid FROM ns)) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_operator WHERE oprnamespace IN (SELECT oid FROM ns)) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_collation WHERE collnamespace IN (SELECT oid FROM ns)) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_conversion WHERE connamespace IN (SELECT oid FROM ns)) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_opclass WHERE opcnamespace IN (SELECT oid FROM ns)) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_opfamily WHERE opfnamespace IN (SELECT oid FROM ns)) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_ts_config WHERE cfgnamespace IN (SELECT oid FROM ns)) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_ts_dict WHERE dictnamespace IN (SELECT oid FROM ns)) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_ts_parser WHERE prsnamespace IN (SELECT oid FROM ns)) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_ts_template WHERE tmplnamespace IN (SELECT oid FROM ns)) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extnamespace IN (SELECT oid FROM ns)) AS admitted";
+const CREATE:&str="CREATE TABLE public._sqlx_migrations(version bigint PRIMARY KEY, description text NOT NULL, installed_on timestamptz NOT NULL DEFAULT now(), success boolean NOT NULL, checksum bytea NOT NULL, execution_time bigint NOT NULL)";
+const INSERT:&str="INSERT INTO public._sqlx_migrations(version,description,success,checksum,execution_time) VALUES ($1,$2,true,$3,-1)";
+const TIMING:&str="UPDATE public._sqlx_migrations SET execution_time=$1 WHERE version OPERATOR(pg_catalog.=) $2::pg_catalog.int8";
+
+fn command<T:Transport>(run:&mut Run<'_,T>,sql:&str,params:&[Parameter<'_>],tag:&[u8],
+    state:TransactionStatus,cleanup:bool)->Result<(),ApplyProblem> {
+    let timeout=run.budget.remaining(cleanup).map_err(ApplyProblem::Operation)?;
+    run.db.query_command_with_timeout(sql,params,tag,state,timeout)
+        .map_err(|_|ApplyProblem::Operation(Error::Backend))?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Context { ReadOnly, LedgerWrite, ReviewedDdl }
+
+fn context<T:Transport>(run:&mut Run<'_,T>,scope:&Scope<'_>,mode:Context)->Result<(),ApplyProblem> {
+    let reply=run.query(CONTEXT,&[],TransactionStatus::InTransaction,false).map_err(ApplyProblem::Operation)?;
+    let row=one(&reply,&[(b"database_name".as_slice(),25),(b"role_name".as_slice(),25),(b"session_role".as_slice(),25),
+        (b"server_version".as_slice(),25),(b"client_encoding".as_slice(),25),(b"server_encoding".as_slice(),25),
+        (b"isolation".as_slice(),25),(b"read_only".as_slice(),25),(b"path".as_slice(),25),(b"row_security".as_slice(),25),
+        (b"creation_schema".as_slice(),25),(b"effective_path".as_slice(),25),(b"explicit_path".as_slice(),25),(b"no_temp".as_slice(),16)])
+        .map_err(ApplyProblem::Operation)?;
+    match row {
+        [Field::Text(database),Field::Text(role),Field::Text(session_role),Field::Text(version),
+            Field::Text(client),Field::Text(server),Field::Text(iso),Field::Text(readonly),
+            Field::Text(path),Field::Text(rls),Field::Text(schema),Field::Text(effective),
+            Field::Text(explicit),Field::Bool(true)]
+            if database.as_slice()==scope.database.as_bytes() && role.as_slice()==scope.role.as_bytes()
+            && session_role.as_slice()==scope.role.as_bytes() && version.as_slice()==b"170006"
+            && client.as_slice()==b"UTF8" && server.as_slice()==b"UTF8" && rls.as_slice()==b"off" => {
+            let transaction=if mode==Context::ReadOnly {
+                iso.as_slice()==b"repeatable read" && readonly.as_slice()==b"on"
+            } else {
+                iso.as_slice()==b"read committed" && readonly.as_slice()==b"off"
+            };
+            let fixed_path=if mode==Context::ReviewedDdl {
+                path.as_slice()==b"public" && schema.as_slice()==b"public"
+                    && effective.as_slice()==b"{pg_catalog,public}" && explicit.as_slice()==b"{public}"
+            } else {
+                path.as_slice()==b"pg_catalog" && schema.as_slice()==b"pg_catalog"
+                    && effective.as_slice()==b"{pg_catalog}" && explicit.as_slice()==b"{pg_catalog}"
+            };
+            if transaction && fixed_path {Ok(())} else {Err(ApplyProblem::Operation(Error::UnexpectedReply))}
+        }
+        _=>Err(ApplyProblem::Operation(Error::Identity)),
+    }
+}
+
+// Observe the exact single-BIGINT advisory-key shape and no other advisory
+// locks. PostgreSQL can collapse recursive acquisition of the same key into
+// one pg_locks row, so this is not a proof of recursion depth. Reviewed
+// sources/checks must never acquire/release locks.
+fn held<T:Transport>(run:&mut Run<'_,T>,key:i64)->Result<(),ApplyProblem> {
+    let high=key / 4294967296; let low=key % 4294967296;
+    let reply=run.query(HELD,&[Parameter::I64(high),Parameter::I64(low)],TransactionStatus::InTransaction,false)
+        .map_err(ApplyProblem::Operation)?;
+    if boolean(&reply,b"held").map_err(ApplyProblem::Operation)? {Ok(())}
+    else {Err(ApplyProblem::Operation(Error::LockUnknown))}
+}
+
+fn start<T:Transport>(run:&mut Run<'_,T>,scope:&Scope<'_>,key:i64,write:bool)->Result<(),ApplyProblem> {
+    command(run,"BEGIN",&[],b"BEGIN",TransactionStatus::InTransaction,false)?;
+    let mode=if write {"SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"}
+        else {"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"};
+    command(run,mode,&[],b"SET",TransactionStatus::InTransaction,false)?;
+    // Internal ledger/catalog SQL must never resolve a public overload.
+    // Even an implicit pg_catalog first path can prefer an exact public
+    // signature over a polymorphic catalog operator.
+    command(run,"SET LOCAL search_path TO pg_catalog",&[],b"SET",TransactionStatus::InTransaction,false)?;
+    command(run,"SET LOCAL row_security TO off",&[],b"SET",TransactionStatus::InTransaction,false)?;
+    context(run,scope,if write {Context::LedgerWrite} else {Context::ReadOnly})?;
+    held(run,key)
+}
+
+// Switch only between the two known WRITE contexts; each exact path,
+// transaction/identity and held-lock observation precedes any subsequent SQL.
+// Reviewed historical unqualified DDL creates in public, not pg_catalog.
+fn ddl_path<T:Transport>(run:&mut Run<'_,T>,scope:&Scope<'_>,key:i64,reviewed_ddl:bool)
+    ->Result<(),ApplyProblem> {
+    let (path,mode)=if reviewed_ddl {
+        ("SET LOCAL search_path TO public",Context::ReviewedDdl)
+    } else {
+        ("SET LOCAL search_path TO pg_catalog",Context::LedgerWrite)
+    };
+    command(run,path,&[],b"SET",TransactionStatus::InTransaction,false)?;
+    context(run,scope,mode)?;
+    held(run,key)
+}
+
+fn rollback<T:Transport>(run:&mut Run<'_,T>)->Result<(),ApplyProblem> {
+    match run.db.transaction_status() {
+        Some(TransactionStatus::InTransaction)|Some(TransactionStatus::Failed)=>(),
+        _=>return Err(ApplyProblem::Operation(Error::Finish)),
+    };
+    command(run,"ROLLBACK",&[],b"ROLLBACK",TransactionStatus::Idle,true)
+        .map_err(|_|ApplyProblem::Operation(Error::Finish))
+}
+
+fn empty_public<T:Transport>(run:&mut Run<'_,T>)->Result<(),ApplyProblem> {
+    let reply=run.query(EMPTY_PUBLIC,&[],TransactionStatus::InTransaction,false).map_err(ApplyProblem::Operation)?;
+    if boolean(&reply,b"admitted").map_err(ApplyProblem::Operation)? {Ok(())}
+    else {Err(ApplyProblem::InitializationRefused)}
+}
+
+fn admit<T:Transport>(run:&mut Run<'_,T>,scope:&Scope<'_>,key:i64,plan:&TrustedPlan<'_>,entries:&[Migration<'_>])
+    ->Result<usize,ApplyProblem> {
+    start(run,scope,key,false)?;
+    run.verify_digests(entries).map_err(ApplyProblem::Operation)?;
+    let actual=run.read_ledger(entries).map_err(ApplyProblem::Operation)?;
+    match (plan.start,actual) {
+        (LedgerStart::Existing,Some(count)) if count==plan.expected_prefix=>(),
+        (LedgerStart::InitializeEmpty,None)=>empty_public(run)?,
+        _=>return Err(ApplyProblem::UnexpectedPrefix),
+    };
+    for check in plan.checks {
+        let reply=run.query(*check,&[],TransactionStatus::InTransaction,false).map_err(ApplyProblem::Operation)?;
+        if !boolean(&reply,b"admitted").map_err(ApplyProblem::Operation)? {
+            return Err(ApplyProblem::HistoricalSchemaRefused);
+        }
+        // A trusted fixed check must leave the same read-only settings and
+        // advisory lock intact; verify before invoking the next check.
+        context(run,scope,Context::ReadOnly)?;
+        held(run,key)?;
+    }
+    rollback(run)?;
+    Ok(plan.expected_prefix)
+}
+
+// Check the cancellation/deadline BEFORE invoking COMMIT. After invocation
+// every nonacknowledgement is conservative unknown, including ordinary
+// SQLSTATE, malformed reply, timeout, or unexpected successful Ready status.
+fn commit<T:Transport>(run:&mut Run<'_,T>,stage:CommitStage)->Result<(),ApplyProblem> {
+    if run.db.transaction_status()!=Some(TransactionStatus::InTransaction) {
+        return Err(ApplyProblem::Operation(Error::SessionState));
+    }
+    let timeout=run.budget.remaining(false).map_err(ApplyProblem::Operation)?;
+    run.db.query_command_with_timeout("COMMIT",&[],b"COMMIT",TransactionStatus::Idle,timeout)
+        .map_err(|_|ApplyProblem::CommitUnknown(stage))?;
+    Ok(())
+}
+
+fn create_ledger<T:Transport>(run:&mut Run<'_,T>,scope:&Scope<'_>,key:i64,entries:&[Migration<'_>])
+    ->Result<(),ApplyProblem> {
+    start(run,scope,key,true)?;
+    if run.read_ledger(entries).map_err(ApplyProblem::Operation)?.is_some() {
+        return Err(ApplyProblem::InitializationRefused);
+    }
+    empty_public(run)?;
+    command(run,CREATE,&[],b"CREATE TABLE",TransactionStatus::InTransaction,false)?;
+    if run.read_ledger(entries).map_err(ApplyProblem::Operation)?!=Some(0) {
+        return Err(ApplyProblem::InitializationRefused);
+    }
+    commit(run,CommitStage::InitializeLedger)
+}
+
+fn apply_file<T:Transport>(run:&mut Run<'_,T>,scope:&Scope<'_>,key:i64,index:usize,
+    entry:&ReviewedMigration<'_>,entries:&[Migration<'_>])->Result<(),ApplyProblem> {
+    start(run,scope,key,true)?;
+    if run.read_ledger(entries).map_err(ApplyProblem::Operation)?!=Some(index) {
+        return Err(ApplyProblem::UnexpectedPrefix);
+    }
+    ddl_path(run,scope,key,true)?;
+    for (span,tag) in entry.spans.iter().zip(entry.commands.iter()) {
+        // Already checked exact immutable partition and both actual digests
+        // before any writes. Extended protocol requires one statement per span.
+        let sql=std::str::from_utf8(&entry.source[span.start..span.end])
+            .map_err(|_|ApplyProblem::InvalidPlan)?;
+        command(run,sql,&[],(*tag).tag(),TransactionStatus::InTransaction,false)?;
+        // Do not infer integrity/authorization of SQL from its response tag.
+        // Reobserve the exact transaction context and held lock before next use.
+        context(run,scope,Context::ReviewedDdl)?;
+        held(run,key)?;
+    }
+    // Return to the verified catalog-only write context before internal
+    // typed ledger changes or any shared metadata/ledger revalidation.
+    ddl_path(run,scope,key,false)?;
+    command(run,INSERT,&[Parameter::I64(entry.version),Parameter::Text(entry.description),
+        Parameter::Bytes(entry.digest.as_bytes())],b"INSERT 0 1",TransactionStatus::InTransaction,false)?;
+    if run.read_ledger(entries).map_err(ApplyProblem::Operation)?!=Some(index+1) {
+        return Err(ApplyProblem::UnexpectedPrefix);
+    }
+    commit(run,CommitStage::Migration(entry.version))
+}
+
+fn timing<T:Transport>(run:&mut Run<'_,T>,version:i64,started:Instant)->Result<(),ApplyProblem> {
+    let elapsed=started.elapsed().as_nanos();
+    if elapsed > i64::MAX as u128 {return Err(ApplyProblem::TimingNotRecorded(version));}
+    let timeout=run.budget.remaining(false).map_err(|_|ApplyProblem::TimingNotRecorded(version))?;
+    // The successful migration was already committed with execution_time=-1.
+    // UPDATE is a distinct diagnostic transaction in Idle; original session
+    // search_path is restored, so even equality is fixed to pg_catalog.
+    run.db.query_command_with_timeout(TIMING,&[Parameter::I64(elapsed as i64),Parameter::I64(version)],
+        b"UPDATE 1",TransactionStatus::Idle,timeout).map_err(|_|ApplyProblem::TimingUnknown(version))?;
+    Ok(())
+}
+
+fn apply_locked<T:Transport>(run:&mut Run<'_,T>,scope:&Scope<'_>,key:i64,plan:&TrustedPlan<'_>,
+    entries:&[Migration<'_>],progress:&mut Progress)->Result<(),ApplyProblem> {
+    let observed=admit(run,scope,key,plan,entries)?;
+    progress.prefix=Some(observed);
+    if plan.start==LedgerStart::InitializeEmpty {
+        create_ledger(run,scope,key,entries)?;
+        progress.created=true;
+    }
+    for index in observed..plan.target_prefix {
+        let entry=&plan.migrations[index];
+        let timer=Instant::now();
+        apply_file(run,scope,key,index,entry,entries)?;
+        // Advance only after actual exact COMMIT acknowledgement.
+        progress.prefix=Some(index+1);
+        timing(run,entry.version,timer)?;
+    }
+    Ok(())
+}
+
+fn release_after_failure<T:Transport>(run:&mut Run<'_,T>,key:i64,problem:ApplyProblem)->bool {
+    // A nonacknowledged COMMIT retires the owned session unconditionally.
+    // Never attempt COMMIT again or infer rollback from an ordinary Ready.
+    if matches!(problem,ApplyProblem::CommitUnknown(_)) {return false;}
+    match run.db.transaction_status() {
+        Some(TransactionStatus::Idle)=>(),
+        Some(TransactionStatus::InTransaction)|Some(TransactionStatus::Failed)=>{
+            if rollback(run).is_err(){return false;}
+        },
+        None=>return false,
+    }
+    run.release(key).is_ok()
+}
+
+/// Explicit opt-in application under one dedicated session-level SQLx lock.
+/// The reviewed SQL is static trusted source only; neither hashes nor
+/// command tags certify SQL safety or authorization. Requires separately
+/// authorized application-specific starting-schema checks and maintenance
+/// quiescence. No startup or automatic retry.
+pub fn apply<T:Transport>(session:Session<T>,scope:&Scope<'_>,plan:&TrustedPlan<'_>,
+    timeout:Duration,cancelled:&AtomicBool)->Result<ApplyReport,ApplyFailure> {
+    let mut progress=Progress{prefix:None,created:false};
+    let budget=Budget::new(timeout,cancelled).map_err(|reason|progress.failure(ApplyProblem::Operation(reason),false))?;
+    let entries=plan.descriptors().map_err(|reason|progress.failure(reason,false))?;
+    let mut run=Run{db:session,budget};
+    let key=run.identity(scope).map_err(|reason|progress.failure(ApplyProblem::Operation(reason),false))?;
+    run.acquire(key).map_err(|reason|progress.failure(ApplyProblem::Operation(reason),false))?;
+    match apply_locked(&mut run,scope,key,plan,&entries,&mut progress) {
+        Ok(())=>{
+            if run.release(key).is_err() {
+                return Err(progress.failure(ApplyProblem::Operation(Error::Finish),false));
+            }
+            Ok(ApplyReport{confirmed_prefix:plan.target_prefix,created_ledger:progress.created})
+        },
+        Err(reason)=>{
+            let released=release_after_failure(&mut run,key,reason);
+            Err(progress.failure(reason,released))
+        }
+    }
+}
+
+
+#[test]
+fn exact_reviewed_command_leading_classes() {
+    assert!(command_head(b" -- a review comment\n create table x(id int)",DdlCommand::CreateTable));
+    assert!(command_head(b"CREATE UNIQUE INDEX x_idx ON x(id)",DdlCommand::CreateIndex));
+    assert!(command_head(b"create or replace function x() returns int",DdlCommand::CreateFunction));
+    assert!(command_head(b"create or replace trigger x ",DdlCommand::CreateTrigger));
+    assert!(command_head(b"DROP FUNCTION IF EXISTS x()",DdlCommand::DropFunction));
+    assert!(!command_head(b"BEGIN",DdlCommand::CreateTable));
+    assert!(!command_head(b"-- comment\nCOMMIT",DdlCommand::CreateTable));
+    assert!(!command_head(b"DO $$ BEGIN END $$",DdlCommand::CreateFunction));
+    assert!(!command_head(b"/* unsupported leading block */ CREATE TABLE x(id int)",DdlCommand::CreateTable));
+    assert!(!command_head(b"CREATE TABLEX x(id int)",DdlCommand::CreateTable));
+    assert!(!command_head(b"CREATE TABLE x(id int)",DdlCommand::AlterTable));
+    assert!(!command_head(b"CREATE OR REPLACE TABLE x",DdlCommand::CreateTable));
+    assert!(!command_head(b"CREATE TABLE1 x(id int)",DdlCommand::CreateTable));
+    assert!(witness_head(b" -- reviewed\nWITH facts AS (SELECT true) SELECT true AS admitted"));
+    assert!(witness_head(b"SELECT true AS admitted"));
+    assert!(!witness_head(b"ROLLBACK"));
+    assert!(!witness_head(b"SELECTED"));
+}
+
+#[test]
+fn proof_linked_apply_boundaries() {
+    assert!(policy::prefix_range(0,0,0));
+    assert!(policy::prefix_range(0,64,64));
+    assert!(policy::prefix_range(64,64,64));
+    assert!(!policy::prefix_range(2,1,3));
+    assert!(!policy::prefix_range(0,4,3));
+    assert!(!policy::prefix_range(0,65,65));
+    assert!(!policy::command_count(0,0));
+    assert!(policy::command_count(1,1));
+    assert!(policy::command_count(64,64));
+    assert!(!policy::command_count(65,65));
+    assert!(!policy::command_count(2,1));
+    assert!(!policy::witness_count(0));
+    assert!(policy::witness_count(16));
+    assert!(!policy::witness_count(17));
+    assert!(!policy::witness_bytes(0));
+    assert!(policy::witness_bytes(65536));
+    assert!(!policy::witness_bytes(65537));
+}

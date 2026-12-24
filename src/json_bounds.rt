@@ -1,0 +1,35 @@
+#![dialect(Rattle)]
+
+// Byte-only admission decisions shared by the actual JSON codec call sites.
+#[total]
+pub(crate) fn valid_limit(bytes: usize, maximum: usize) -> bool
+    ensures { result ≡ cond (leb 2 bytes) (leb bytes maximum) false }
+{
+    if bytes < 2 { false } else { bytes <= maximum }
+}
+
+#[total]
+pub(crate) fn admits(bytes: usize, limit: usize) -> bool
+    ensures { result ≡ leb bytes limit }
+{
+    bytes <= limit
+}
+
+// A quote or container must reserve one final delimiter. Widen before summing:
+// four words and one byte fit into u128 at either supported word width.
+#[total]
+pub(crate) fn fits_append(limit: usize, used: usize, key: usize, value: usize, punctuation: usize) -> bool
+    ensures { result ≡ leb (used + key + value + punctuation + 1) limit }
+{
+    let total = (used as u128) + (key as u128) + (value as u128) + (punctuation as u128) + 1;
+    total <= limit as u128
+}
+
+#[total]
+pub(crate) fn nested_depth(inner: usize, maximum: usize) -> Option<usize>
+    ensures { result ≡ cond (ltb inner maximum) (Some (inner + 1)) None }
+{
+    if inner >= maximum { return None; }
+    prove! { inner + 1 ≤ maximum };
+    Some(inner + 1)
+}

@@ -28,6 +28,57 @@ pub(crate) fn same_status(actual: TransactionStatus, expected: TransactionStatus
         | (TransactionStatus::Failed, TransactionStatus::Failed))
 }
 
+// The strict command profile never admits a row descriptor, row or empty
+// query response. Ordinary phase parsing still determines every other edge.
+#[total]
+pub(crate) fn command_response_tag(tag: u8) -> bool
+    ensures {
+        cond result ((tag ≢ 84) × (tag ≢ 68) × (tag ≢ 73))
+            ((tag ≡ 84) ⊎ (tag ≡ 68) ⊎ (tag ≡ 73))
+    }
+{
+    tag != b'T' && tag != b'D' && tag != b'I'
+}
+
+#[total]
+pub(crate) fn command_tag_size(size: usize) -> bool
+    ensures {
+        cond result ((0 < size) × (size ≤ types.wire-MAX_COMMAND_TAG_BYTES))
+            ((size ≡ 0) ⊎ (types.wire-MAX_COMMAND_TAG_BYTES < size))
+    }
+{
+    size > 0 && size <= crate::MAX_COMMAND_TAG_BYTES
+}
+
+#[total]
+pub(crate) fn same_command_tag(actual: &[u8], expected: &[u8]) -> bool
+    ensures { result ≡ specs.matches_level actual.now expected.now }
+{
+    actual == expected
+}
+
+// A successful command cannot report a failed transaction. SQLSTATE recovery
+// reports that state via the existing ordinary error path instead.
+#[total]
+pub(crate) fn command_success_status(expected: TransactionStatus) -> bool
+    ensures {
+        cond result (expected ≢ types.connection-TransactionStatus.Failed)
+            (expected ≡ types.connection-TransactionStatus.Failed)
+    }
+{
+    !matches!(expected, TransactionStatus::Failed)
+}
+
+#[total]
+pub(crate) fn command_ack(described_rows: bool, actual: TransactionStatus, expected: TransactionStatus) -> bool
+    ensures {
+        cond result ((described_rows ≡ false) × (actual ≡ expected))
+            ((described_rows ≡ true) ⊎ (actual ≢ expected))
+    }
+{
+    !described_rows && same_status(actual, expected)
+}
+
 // The authenticator still decides which nonzero mechanisms and stages are valid.
 #[total]
 pub(crate) fn authentication_ok(body: &[u8]) -> Result<bool, Error>

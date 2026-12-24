@@ -40,6 +40,12 @@ fn main() -> Result<(), Error> {
     conn.begin()?;
     assert_eq!(conn.transaction_status(), Some(TransactionStatus::InTransaction));
     conn.rollback()?;
+    let begin = conn.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, timeout)?;
+    assert_eq!(begin.command.as_slice(), b"BEGIN");
+    assert_eq!(begin.status, TransactionStatus::InTransaction);
+    let end = conn.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK", TransactionStatus::Idle, timeout)?;
+    assert_eq!(end.command.as_slice(), b"ROLLBACK");
+    assert_eq!(end.status, TransactionStatus::Idle);
     conn.close()?;
 
     let pool = pool(config(15434, "localhost", &ca, &password)?, 1, timeout)?;

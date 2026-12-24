@@ -1,0 +1,39 @@
+#![dialect(Rattle)]
+
+#[total]
+pub(super) fn identity_bytes(n: usize) -> bool
+    ensures { result ≡ cond (eqb n 0) false (leb n 63) }
+{ if n == 0 { false } else { n <= 63 } }
+
+#[total]
+pub(super) fn one_row(n: usize) -> bool
+    ensures { result ≡ eqb n 1 }
+{ n == 1 }
+
+// The fixed SQL reads at most 65 rows. Reject the overflow sentinel before
+// constructing bounded public SQLx metadata rows.
+#[total]
+pub(super) fn ledger_rows(n: usize) -> bool
+    ensures { result ≡ leb n 64 }
+{ n <= 64 }
+
+
+#[total]
+pub(super) fn prefix_range(start: usize, target: usize, total: usize) -> bool
+    ensures { result ≡ (leb start target && leb target total && leb total 64) }
+{ start <= target && target <= total && total <= 64 }
+
+#[total]
+pub(super) fn command_count(commands: usize, spans: usize) -> bool
+    ensures { result ≡ (eqb commands spans && ltb 0 commands && leb commands 64) }
+{ commands == spans && commands > 0 && commands <= 64 }
+
+#[total]
+pub(super) fn witness_count(n: usize) -> bool
+    ensures { result ≡ cond (eqb n 0) false (leb n 16) }
+{ if n == 0 { false } else { n <= 16 } }
+
+#[total]
+pub(super) fn witness_bytes(n: usize) -> bool
+    ensures { result ≡ cond (eqb n 0) false (leb n 65536) }
+{ if n == 0 { false } else { n <= 65536 } }

@@ -1,0 +1,175 @@
+name: Fang JSON codec profile
+
+on:
+  pull_request:
+    paths:
+      - 'benchmarks/json-codec/**'
+      - '.github/workflows/json-codec-profile.yml'
+  workflow_dispatch:
+    inputs:
+      reference:
+        description: Exact 40-character Fang base commit
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GOOS: linux
+      GOARCH: amd64
+      GOAMD64: v1
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      BASE: ${{ inputs.reference || github.event.pull_request.base.sha }}
+      CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the exact source pair and test the independent harness
+        run: |
+          set -euo pipefail
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$CANDIDATE" =~ ^[0-9a-f]{40}$ && "$BASE" != "$CANDIDATE" ]]
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          git cat-file -e "$BASE^{commit}"
+          git merge-base --is-ancestor "$BASE" "$CANDIDATE"
+          git diff --exit-code "$BASE" "$CANDIDATE" -- benchmarks/client benchmarks/run.py
+          mkdir "$RUNNER_TEMP/json-profile" "$RUNNER_TEMP/json-profile-bin"
+          python3 -I -m unittest discover -s benchmarks/json-codec -p 'test_*.py'
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: github.event_name == 'pull_request'
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Build identical proof-enabled O3 default consumer and candidate-only large consumer
+        run: |
+          set -euo pipefail
+          revision="$RUNNER_TEMP/json-profile-revision"
+          work="$RUNNER_TEMP/json-profile-workspace"
+          out="$RUNNER_TEMP/json-profile"
+          bin="$RUNNER_TEMP/json-profile-bin"
+          mkdir "$work"
+          for file in .bazelversion BUILD.bazel MODULE.bazel default.rt large.rt; do
+            cp "benchmarks/json-codec/$file" "$work/$file"
+          done
+          sha256sum "$work"/{.bazelversion,BUILD.bazel,MODULE.bazel,default.rt,large.rt} > "$out/fixture.sha256"
+          git worktree add --detach "$revision" "$BASE"
+          for arm in base head; do
+            wanted="$BASE"
+            if [[ "$arm" == head ]]; then wanted="$CANDIDATE"; fi
+            git -C "$revision" checkout --detach "$wanted"
+            test "$(git -C "$revision" rev-parse HEAD)" = "$wanted"
+            test -z "$(git -C "$revision" status --porcelain --untracked-files=all)"
+            test "$(cat "$revision/.bazelversion")" = 9.3.1
+            sha256sum -c "$out/fixture.sha256"
+            (
+              cd "$work"
+              test "$(cat .bazelversion)" = 9.3.1
+              test "$(bazel --version)" = "bazel 9.3.1"
+              test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+              bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+                --sandbox_default_allow_network=false //:json_default_server
+              bazel --batch aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+                --sandbox_default_allow_network=false --output=jsonproto \
+                --include_commandline=true --include_artifacts=true --include_param_files=true \
+                'mnemonic("RattleVerdict", outputs(".*/json_default_server[.]verdict", deps(//:json_default_server)))' > "$out/$arm-verdict.json"
+              python3 -I "$GITHUB_WORKSPACE/benchmarks/json-codec/check_verdict.py" "$out/$arm-verdict.json" json_default_server
+              if test -e bazel-bin/json_default_server.verdict.axioms; then
+                test -f bazel-bin/json_default_server.verdict.axioms
+                test ! -s bazel-bin/json_default_server.verdict.axioms
+              fi
+              install -m 755 bazel-bin/json_default_server "$bin/$arm"
+              if [[ "$arm" == head ]]; then
+                bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+                  --sandbox_default_allow_network=false //:json_large_server
+                bazel --batch aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+                  --sandbox_default_allow_network=false --output=jsonproto \
+                  --include_commandline=true --include_artifacts=true --include_param_files=true \
+                  'mnemonic("RattleVerdict", outputs(".*/json_large_server[.]verdict", deps(//:json_large_server)))' > "$out/large-head-verdict.json"
+                python3 -I "$GITHUB_WORKSPACE/benchmarks/json-codec/check_verdict.py" "$out/large-head-verdict.json" json_large_server
+                if test -e bazel-bin/json_large_server.verdict.axioms; then
+                  test -f bazel-bin/json_large_server.verdict.axioms
+                  test ! -s bazel-bin/json_large_server.verdict.axioms
+                fi
+                install -m 755 bazel-bin/json_large_server "$bin/large-head"
+              fi
+            ) > "$out/$arm-build.log" 2>&1
+            cat "$out/$arm-build.log"
+            sha256sum -c "$out/fixture.sha256"
+          done
+      - name: Build one diagnostic client from the unchanged checked-in generator
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/json-profile-client"
+          out="$RUNNER_TEMP/json-profile"
+          bin="$RUNNER_TEMP/json-profile-bin"
+          mkdir "$work"
+          python3 -I benchmarks/json-codec/prepare_client.py benchmarks/client/main.go "$work/main.go"
+          cp benchmarks/client/main_test.go "$work/main_test.go"
+          cp benchmarks/json-codec/client_profile_test.go "$work/client_profile_test.go"
+          sha256sum benchmarks/client/main.go benchmarks/client/main_test.go benchmarks/run.py \
+            benchmarks/json-codec/prepare_client.py benchmarks/json-codec/measure.py \
+            benchmarks/json-codec/check_verdict.py benchmarks/json-codec/client_profile_test.go > "$out/harness-source.sha256"
+          (
+            cd "$work"
+            test "$(go env GOVERSION)" = go1.26.12
+            gofmt -w main.go client_profile_test.go
+            go test main.go main_test.go client_profile_test.go
+            go build -trimpath -o "$bin/client" main.go
+          ) > "$out/client-build.log" 2>&1
+          cat "$out/client-build.log"
+          cp "$work/main.go" "$out/materialized-client.go"
+          sha256sum "$bin/"* | tee "$out/images.sha256"
+      - name: Measure matched small codec and candidate-only large JSON
+        run: |
+          set -euo pipefail
+          sudo ip netns add jsonprofile
+          sudo ip -n jsonprofile link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/jsonprofile --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" "RATTLE_COMMIT=$RATTLE_COMMIT" \
+            "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" "ImageVersion=${ImageVersion:-unknown}" \
+            python3 -I benchmarks/json-codec/measure.py --base "$BASE" --head "$CANDIDATE" \
+              --bin-dir "$RUNNER_TEMP/json-profile-bin" --output "$RUNNER_TEMP/json-profile" \
+              2>&1 | tee "$RUNNER_TEMP/json-profile/harness.log"
+      - name: Publish diagnostic summary
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/json-profile/summary.md" ]]; then
+            cat "$RUNNER_TEMP/json-profile/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Retain raw samples, source and binary hashes and build logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-json-codec-profile-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/json-profile/
+          retention-days: 30
+          if-no-files-found: error

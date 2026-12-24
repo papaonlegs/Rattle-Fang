@@ -5,10 +5,12 @@ refused uploads, measures small requests on another connection, and reads the me
 of the server. Then every upload ends, and the server must accept uploads again.
 """
 
+import json
 import re
 import select
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -55,9 +57,10 @@ def ok(text):
     return (head + text).encode()
 
 
-def upload_head(chunked):
-    framing = "Transfer-Encoding: chunked" if chunked else f"Content-Length: {BODY}"
-    return f"POST /upload HTTP/1.1\r\nHost: localhost\r\n{framing}\r\n\r\n".encode()
+def upload_head(chunked, path="/upload", length=BODY, json_media=False):
+    framing = "Transfer-Encoding: chunked" if chunked else f"Content-Length: {length}"
+    media = "Content-Type: application/json\r\n" if json_media else ""
+    return f"POST {path} HTTP/1.1\r\nHost: localhost\r\n{media}{framing}\r\n\r\n".encode()
 
 
 def peak_memory(pid):
@@ -85,11 +88,11 @@ def refuse(client):
     client.close()
 
 
-def check_fixed_length(port, budget):
+def check_fixed_length(port, budget, path="/upload", length=BODY, json_media=False):
     """Declare every body first, so the refused clients have sent nothing in vain."""
     clients = [connect(port) for _ in range(CLIENTS)]
     for client in clients:
-        client.sendall(upload_head(False))
+        client.sendall(upload_head(False, path, length, json_media))
     refused = []
     if budget:
         deadline = time.monotonic() + 10
@@ -154,7 +157,61 @@ def run(budget):
     return peak - idle
 
 
+def run_json(path, payload, expected_count):
+    """Two admitted 1 MiB JSON uploads in flight, then release and recover.
+
+    The body reservation bounds buffered wire bytes; record RSS, not a purported
+    JSON allocation quota. Sending both final bytes before reading either reply
+    allows concurrent handlers without asserting that their allocations overlap.
+    """
+    expect(len(payload), MIB, "JSON workload bytes")
+    # Python's standard JSON decoder independently validates this valid ASCII subset.
+    decoded = json.loads(payload)
+    if path == "/json-string":
+        expect(isinstance(decoded, str), True, "reference JSON string")
+    else:
+        expect(isinstance(decoded, list) and all(item == 0 for item in decoded), True, "reference JSON array")
+    expect(len(decoded), expected_count, "reference decoded count")
+    del decoded
+    expected = ok(str(expected_count))
+    with subprocess.Popen([BINARY, "json-budget"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as server:
+        admitted = []
+        try:
+            port = int(server.stdout.readline().removeprefix("READY "))
+            idle = peak_memory(server.pid)
+            admitted = check_fixed_length(port, True, path, len(payload), True)
+            for client in admitted:
+                client.sendall(payload[:-1])
+            for client in admitted:
+                client.sendall(payload[-1:])
+            for client in admitted:
+                expect(read_exactly(client, len(expected)), expected, "admitted JSON")
+                client.close()
+            # Reuse the aggregate budget after both callbacks release their request bodies.
+            with connect(port) as client:
+                client.sendall(upload_head(False, path, len(payload), True) + payload)
+                expect(read_exactly(client, len(expected)), expected, "JSON recovery")
+            peak = peak_memory(server.pid)
+            server.stdin.close()
+            expect(server.wait(timeout=10), 0, "JSON fixture exit")
+        finally:
+            for client in admitted:
+                client.close()
+            if server.poll() is None:
+                server.kill()
+    print(f"{path}: {FITTING}/{CLIENTS} admitted, peak {(peak - idle) / MIB:.1f} MiB above idle, "
+          "both decoded and recovery passed")
+
+
 def main():
+    if sys.argv[1:] == ["--json"]:
+        run_json("/json-string", b'"' + b"x" * (MIB - 2) + b'"', MIB - 2)
+        many = b"[" + b",".join([b"0"] * 8191) + b"]"
+        run_json("/json-nodes", many + b" " * (MIB - len(many)), 8191)
+        return
+    if len(sys.argv) != 1:
+        raise ValueError("unexpected fixture argument")
     unbounded = run(False)
     bounded = run(True)
     if unbounded < CLIENTS * BODY * 0.9:

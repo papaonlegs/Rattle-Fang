@@ -2028,6 +2028,22 @@
       "path": "fang::JsonArray::string",
       "scope": "experimental_pre_1_core"
     },
+    "fang::JsonArray::with_limits|method|impl JsonArray": {
+      "attributes": [],
+      "bindings": {
+        "JsonArray": "crate::json_record::JsonArray",
+        "JsonLimits": "crate::json::JsonLimits"
+      },
+      "declaration": "impl JsonArray ; pub fn with_limits ( limits : JsonLimits ) -> Self",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonArray"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonArray",
+      "path": "fang::JsonArray::with_limits",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::JsonArray|struct": {
       "attributes": [],
       "bindings": {},
@@ -2263,6 +2279,67 @@
       "origin": "crate::json::JsonIntegerError",
       "path": "fang::JsonIntegerError",
       "reexport": "crate::json::JsonIntegerError",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonLimits::max_bytes|method|impl JsonLimits": {
+      "attributes": [],
+      "bindings": {
+        "JsonLimits": "crate::json::JsonLimits"
+      },
+      "declaration": "impl JsonLimits ; pub fn max_bytes ( & self ) -> usize",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonLimits"
+      },
+      "kind": "method",
+      "origin": "crate::json::JsonLimits",
+      "path": "fang::JsonLimits::max_bytes",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonLimits::new|method|impl JsonLimits": {
+      "attributes": [],
+      "bindings": {
+        "JsonLimits": "crate::json::JsonLimits"
+      },
+      "declaration": "impl JsonLimits ; pub fn new ( max_bytes : usize ) -> Option < Self >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonLimits"
+      },
+      "kind": "method",
+      "origin": "crate::json::JsonLimits",
+      "path": "fang::JsonLimits::new",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonLimits::standard|method|impl JsonLimits": {
+      "attributes": [],
+      "bindings": {
+        "JsonLimits": "crate::json::JsonLimits"
+      },
+      "declaration": "impl JsonLimits ; pub fn standard ( ) -> Self",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonLimits"
+      },
+      "kind": "method",
+      "origin": "crate::json::JsonLimits",
+      "path": "fang::JsonLimits::standard",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonLimits|struct": {
+      "attributes": [
+        "derive ( Clone , Copy )"
+      ],
+      "bindings": {},
+      "declaration": "pub struct JsonLimits",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::json::JsonLimits",
+      "path": "fang::JsonLimits",
+      "reexport": "crate::json::JsonLimits",
       "scope": "experimental_pre_1_core"
     },
     "fang::JsonObject::boolean|method|impl < 'a > JsonObject < 'a >": {
@@ -2601,6 +2678,23 @@
       "path": "fang::JsonText::field",
       "scope": "experimental_pre_1_core"
     },
+    "fang::JsonText::parse_with_limits|method|impl < 'a > JsonText < 'a >": {
+      "attributes": [],
+      "bindings": {
+        "JsonError": "crate::json::JsonError",
+        "JsonLimits": "crate::json::JsonLimits",
+        "JsonText": "crate::json::JsonText"
+      },
+      "declaration": "impl < 'a > JsonText < 'a > ; pub fn parse_with_limits ( bytes : & 'a [ u8 ] , limits : JsonLimits ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl < 'a > JsonText < 'a >"
+      },
+      "kind": "method",
+      "origin": "crate::json::JsonText",
+      "path": "fang::JsonText::parse_with_limits",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::JsonText::parse|method|impl < 'a > JsonText < 'a >": {
       "attributes": [],
       "bindings": {
@@ -2629,6 +2723,23 @@
       "origin": "crate::json::JsonText",
       "path": "fang::JsonText",
       "reexport": "crate::json::JsonText",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonTree::parse_with_limits|method|impl < 'a > JsonTree < 'a >": {
+      "attributes": [],
+      "bindings": {
+        "JsonError": "crate::json::JsonError",
+        "JsonLimits": "crate::json::JsonLimits",
+        "JsonTree": "crate::json_tree::JsonTree"
+      },
+      "declaration": "impl < 'a > JsonTree < 'a > ; pub fn parse_with_limits ( bytes : & 'a [ u8 ] , limits : JsonLimits ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl < 'a > JsonTree < 'a >"
+      },
+      "kind": "method",
+      "origin": "crate::json_tree::JsonTree",
+      "path": "fang::JsonTree::parse_with_limits",
       "scope": "experimental_pre_1_core"
     },
     "fang::JsonTree::parse|method|impl < 'a > JsonTree < 'a >": {
@@ -3008,6 +3119,22 @@
       "kind": "method",
       "origin": "crate::json_record::JsonWriter",
       "path": "fang::JsonWriter::string",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonWriter::with_limits|method|impl JsonWriter": {
+      "attributes": [],
+      "bindings": {
+        "JsonLimits": "crate::json::JsonLimits",
+        "JsonWriter": "crate::json_record::JsonWriter"
+      },
+      "declaration": "impl JsonWriter ; pub fn with_limits ( limits : JsonLimits ) -> Self",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonWriter"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonWriter",
+      "path": "fang::JsonWriter::with_limits",
       "scope": "experimental_pre_1_core"
     },
     "fang::JsonWriter|struct": {
@@ -3678,6 +3805,24 @@
       "path": "fang::Request::interruption",
       "scope": "experimental_pre_1_core"
     },
+    "fang::Request::json_object_with_limits|method|impl Request": {
+      "attributes": [],
+      "bindings": {
+        "JsonLimits": "crate::json::JsonLimits",
+        "JsonObject": "crate::json_record::JsonObject",
+        "JsonRecordError": "crate::json_record::JsonRecordError",
+        "Request": "crate::protocol::Request"
+      },
+      "declaration": "impl Request ; pub fn json_object_with_limits ( & self , limits : JsonLimits ) -> Result < JsonObject < '_ > , JsonRecordError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Request"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Request",
+      "path": "fang::Request::json_object_with_limits",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::Request::json_object|method|impl Request": {
       "attributes": [],
       "bindings": {
@@ -3695,6 +3840,24 @@
       "path": "fang::Request::json_object",
       "scope": "experimental_pre_1_core"
     },
+    "fang::Request::json_tree_with_limits|method|impl Request": {
+      "attributes": [],
+      "bindings": {
+        "InputError": "crate::input_error::InputError",
+        "JsonLimits": "crate::json::JsonLimits",
+        "JsonTree": "crate::json_tree::JsonTree",
+        "Request": "crate::protocol::Request"
+      },
+      "declaration": "impl Request ; pub fn json_tree_with_limits ( & self , limits : JsonLimits ) -> Result < JsonTree < '_ > , InputError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Request"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Request",
+      "path": "fang::Request::json_tree_with_limits",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::Request::json_tree|method|impl Request": {
       "attributes": [],
       "bindings": {
@@ -3710,6 +3873,24 @@
       "kind": "method",
       "origin": "crate::protocol::Request",
       "path": "fang::Request::json_tree",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Request::json_with_limits|method|impl Request": {
+      "attributes": [],
+      "bindings": {
+        "JsonError": "crate::json::JsonError",
+        "JsonLimits": "crate::json::JsonLimits",
+        "JsonText": "crate::json::JsonText",
+        "Request": "crate::protocol::Request"
+      },
+      "declaration": "impl Request ; pub fn json_with_limits ( & self , limits : JsonLimits ) -> Result < JsonText < '_ > , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Request"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Request",
+      "path": "fang::Request::json_with_limits",
       "scope": "experimental_pre_1_core"
     },
     "fang::Request::json|method|impl Request": {
@@ -4368,6 +4549,24 @@
       "path": "fang::Response::html",
       "scope": "experimental_pre_1_core"
     },
+    "fang::Response::json_string_with_limits|method|impl Response": {
+      "attributes": [],
+      "bindings": {
+        "JsonError": "crate::json::JsonError",
+        "JsonLimits": "crate::json::JsonLimits",
+        "Response": "crate::protocol::Response",
+        "Status": "crate::protocol::Status"
+      },
+      "declaration": "impl Response ; pub fn json_string_with_limits ( status : Status , value : & [ u8 ] , limits : JsonLimits ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Response"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Response",
+      "path": "fang::Response::json_string_with_limits",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::Response::json_string|method|impl Response": {
       "attributes": [],
       "bindings": {
@@ -4383,6 +4582,24 @@
       "kind": "method",
       "origin": "crate::protocol::Response",
       "path": "fang::Response::json_string",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Response::json_with_limits|method|impl Response": {
+      "attributes": [],
+      "bindings": {
+        "JsonError": "crate::json::JsonError",
+        "JsonLimits": "crate::json::JsonLimits",
+        "Response": "crate::protocol::Response",
+        "Status": "crate::protocol::Status"
+      },
+      "declaration": "impl Response ; pub fn json_with_limits ( status : Status , body : Vec < u8 > , limits : JsonLimits ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Response"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Response",
+      "path": "fang::Response::json_with_limits",
       "scope": "experimental_pre_1_core"
     },
     "fang::Response::json|method|impl Response": {
@@ -6607,6 +6824,20 @@
       "origin": "crate::mime::mime_type_for_name",
       "path": "fang::mime_type_for_name",
       "reexport": "crate::mime::mime_type_for_name",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::quote_json_string_with_limits|fn": {
+      "attributes": [],
+      "bindings": {
+        "JsonError": "crate::json::JsonError",
+        "JsonLimits": "crate::json::JsonLimits"
+      },
+      "declaration": "pub fn quote_json_string_with_limits ( bytes : & [ u8 ] , limits : JsonLimits ) -> Result < Vec < u8 > , JsonError >",
+      "details": {},
+      "kind": "fn",
+      "origin": "crate::json::quote_json_string_with_limits",
+      "path": "fang::quote_json_string_with_limits",
+      "reexport": "crate::json::quote_json_string_with_limits",
       "scope": "experimental_pre_1_core"
     },
     "fang::quote_json_string|fn": {

@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang::{App, ApplicationError, ConcurrentConfig, Request, RequestValues, Response, Server, ServerConfig};
+use fang::{App, ApplicationError, ConcurrentConfig, JsonLimits, Request, RequestValues, Response, Server, ServerConfig};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -9,15 +9,36 @@ use std::time::Duration;
 const BODY: usize = 4194304;
 /// Room for two complete bodies.
 const BUDGET: usize = 2 * BODY;
+const JSON_BODY: usize = 1048576;
 
 fn size(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
     Response::text(&request.body().len().to_string())
 }
 
+fn json_string(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let limits = JsonLimits::new(JSON_BODY).ok_or(ApplicationError::Internal)?;
+    let tree = request.json_tree_with_limits(limits).map_err(|_| ApplicationError::BadRequest)?;
+    let value = tree.root().string().map_err(|_| ApplicationError::BadRequest)?;
+    Response::text(&value.len().to_string())
+}
+
+fn json_nodes(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let limits = JsonLimits::new(JSON_BODY).ok_or(ApplicationError::Internal)?;
+    let tree = request.json_tree_with_limits(limits).map_err(|_| ApplicationError::BadRequest)?;
+    let items = tree.root().items().map_err(|_| ApplicationError::BadRequest)?;
+    for item in &items {
+        if item.integer().map_err(|_| ApplicationError::BadRequest)? != 0 { return Err(ApplicationError::BadRequest); }
+    }
+    Response::text(&items.len().to_string())
+}
+
 /// Serve until stdin closes. The argument `budget` turns the budget on.
+/// `json-budget` reserves room for two 1 MiB JSON request bodies.
 fn main() -> io::Result<()> {
     let mut app = App::new();
     app.post(b"/upload", size)?;
+    app.post(b"/json-string", json_string)?;
+    app.post(b"/json-nodes", json_nodes)?;
     app.get(b"/ready", |_: &Request, _: &mut RequestValues| Response::text("ready"))?;
     let router = app.into_router()?;
     let patience = Duration::from_secs(60);
@@ -26,8 +47,14 @@ fn main() -> io::Result<()> {
     let mut args = std::env::args();
     let _ = args.next_bytes();
     if let Some(option) = args.next_bytes() {
-        if option != b"budget" { return Err(io::ErrorKind::InvalidInput.into()); }
-        config.request_body_budget = Some(BUDGET);
+        if option == b"budget" {
+            config.request_body_budget = Some(BUDGET);
+        } else if option == b"json-budget" {
+            config.request_body_limit = JSON_BODY;
+            config.request_body_budget = Some(2 * JSON_BODY);
+        } else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
     }
     let server = Server::bind_with_keep_alive("127.0.0.1:0", config, 100)?;
     let port = server.local_addr()?.port();

@@ -1,0 +1,27 @@
+#![dialect(Rust)]
+
+use fang_api_auth::{ApiToken, LegacyCliToken, TokenKey};
+use std::io::{self, Write};
+
+fn main() -> io::Result<()> {
+    // All values here are synthetic CI fixtures. No actual application secrets.
+    let key = TokenKey::import(&[7; 32]).unwrap();
+    let fixture = ApiToken::parse(b"fat1_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX").unwrap();
+    let known = key.digest(&fixture).unwrap();
+    assert!(key.verify(&fixture, known.as_bytes()) == Ok(true));
+    let legacy = LegacyCliToken::generate().unwrap();
+    let generated = ApiToken::generate().unwrap();
+    let second = ApiToken::generate().unwrap();
+    let digest = key.digest(&generated).unwrap();
+    assert!(key.verify(&generated, digest.as_bytes()) == Ok(true));
+    assert!(key.verify(&second, digest.as_bytes()) == Ok(false));
+    assert!(generated.as_bytes() != second.as_bytes());
+    // Binary stdout is captured by the independent oracle, never printed in CI.
+    let mut stdout = io::stdout();
+    stdout.write_all(known.as_bytes())?;
+    stdout.write_all(legacy.as_bytes())?;
+    stdout.write_all(generated.as_bytes())?;
+    stdout.write_all(second.as_bytes())?;
+    stdout.write_all(digest.as_bytes())?;
+    stdout.flush()
+}

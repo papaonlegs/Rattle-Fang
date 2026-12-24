@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as policy-password_size-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as policy-phc_size-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as policy-admitted_limit-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as policy-reserve-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as policy-release-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as policy-salt_tail-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as policy-tag_tail-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as policy-base64_digit-default_tactic

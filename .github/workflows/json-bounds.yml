@@ -1,0 +1,107 @@
+name: Fang JSON byte bounds
+
+on:
+  pull_request:
+    paths:
+      - 'src/json*.rt'
+      - 'src/lib.rt'
+      - 'proofs/**'
+      - 'specs/**'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+      - 'BUILD.bazel'
+      - 'src/protocol.rt'
+      - 'tests/check_json_bounds_proofs.py'
+      - 'tests/consumer/large_body_example.rt'
+      - 'tests/consumer/body_budget_fixture.rt'
+      - 'tests/consumer/check-body-budget.py'
+      - 'tests/consumer/BUILD.bazel'
+      - 'tests/consumer/MODULE.bazel'
+      - '.github/workflows/json-bounds.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  negative-proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check production theorem and typing chain
+        run: |
+          set -euo pipefail
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:fang
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=text \
+            'mnemonic("RattleTheorem", outputs(".*/fang[.]tests[.]theorem", deps(//:fang)))' > "$RUNNER_TEMP/json-theorem.txt"
+          test "$(grep -Ec '^[[:space:]]*Target: ' "$RUNNER_TEMP/json-theorem.txt")" = 1
+          grep -E '^[[:space:]]*Target: //:fang[.]tests$' "$RUNNER_TEMP/json-theorem.txt"
+          # The pinned rule builds a separate theorem with tests. The
+          # production shared library's typing action reads fang.theorem,
+          # not fang.tests.theorem. Check both actual theorem producers.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=text \
+            'mnemonic("RattleTheorem", outputs(".*/fang[.]theorem", deps(//:fang)))' > "$RUNNER_TEMP/json-production-theorem.txt"
+          test "$(grep -Ec '^[[:space:]]*Target: ' "$RUNNER_TEMP/json-production-theorem.txt")" = 1
+          grep -E '^[[:space:]]*Target: //:fang$' "$RUNNER_TEMP/json-production-theorem.txt"
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=text \
+            'mnemonic("RattleTyping", outputs(".*/fang[.]typing", inputs(".*/fang[.]theorem", deps(//:fang))))' > "$RUNNER_TEMP/json-typing.txt"
+          test "$(grep -Ec '^[[:space:]]*Target: ' "$RUNNER_TEMP/json-typing.txt")" = 1
+          grep -E '^[[:space:]]*Target: //:fang$' "$RUNNER_TEMP/json-typing.txt"
+      - name: Check root protocol harness and finite JSON fixtures
+        run: |
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --test_output=all //:protocol_test
+          # At this compiler pin, native verdicts with no declared axioms
+          # do not emit an axiom ledger. Inspect the actual action and every
+          # command argument, instead of treating a missing file as evidence.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'mnemonic("RattleVerdict", outputs(".*/protocol_test_harness[.]verdict", inputs(".*/fang[.]tests[.]linked-theorem", deps(//:protocol_test))))' > "$RUNNER_TEMP/json-verdict.json"
+          python3 -I tests/check_json_bounds_proofs.py --verdict-action "$RUNNER_TEMP/json-verdict.json"
+          if test -e bazel-bin/protocol_test_harness.verdict.axioms; then
+            test -f bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -s bazel-bin/protocol_test_harness.verdict.axioms
+          fi
+      - name: Exercise separate HTTP/1 JSON consumer and aggregate transport budget
+        working-directory: tests/consumer
+        run: |
+          test "$(cat .bazelversion)" = 9.3.1
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --test_output=all //:large_body_example_test
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:body_budget_fixture
+          timeout 90s python3 -I check-body-budget.py --json
+      - name: Reject planted production semantic defects
+        run: python3 -I tests/check_json_bounds_proofs.py

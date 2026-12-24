@@ -1,13 +1,27 @@
 #![dialect(Rust)]
 
 use fang::{testing::exchange, App, ApplicationError, Response, Status};
-use fang_postgres::{Field, Parameter, Pool};
+use fang_postgres::{Connection, Field, Parameter, Pool, TransactionStatus};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// Hosted fixture only: the backend trusts local loopback connections.
 fn main() -> io::Result<()> {
+    // The independent application can use the optional strict session API
+    // without changing its existing pooled query route.
+    let timeout = Duration::from_secs(2);
+    let mut session = Connection::connect_loopback_trust(15432, "fang", "fang", timeout)
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "command fixture connection failed"))?;
+    let begin = session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, timeout)
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "command fixture begin failed"))?;
+    assert_eq!(begin.command.as_slice(), b"BEGIN");
+    assert_eq!(begin.status, TransactionStatus::InTransaction);
+    let end = session.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK", TransactionStatus::Idle, timeout)
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "command fixture rollback failed"))?;
+    assert_eq!(end.command.as_slice(), b"ROLLBACK");
+    assert_eq!(end.status, TransactionStatus::Idle);
+    session.close().map_err(|_| io::Error::new(io::ErrorKind::Other, "command fixture close failed"))?;
     let pool = Arc::new(Pool::loopback_trust(15432, "fang", "fang", 4, Duration::from_secs(2))
         .map_err(|_| io::Error::new(io::ErrorKind::Other, "pool configuration failed"))?);
     let mut app = App::new();

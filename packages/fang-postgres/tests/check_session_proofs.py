@@ -52,6 +52,37 @@ CASES = [
     ("protocol", "impl-Phase-finish", "_ => return Err(Error::Protocol),", "_ => Ok(false),"),
     ("protocol", "impl-Phase-finish", "Self::Recover(code) => Err(code)", "Self::Recover(_) => Ok(false)"),
     ("protocol", "impl-Complete-restore", "*status = self.status;", "*status = TransactionStatus::Idle;"),
+    # Strict command acknowledgement uses the existing checked phase and
+    # restoration, with additional production guards at dispatch/publication.
+    ("protocol", None, "size > 0 && size <= crate::MAX_COMMAND_TAG_BYTES",
+        "size <= crate::MAX_COMMAND_TAG_BYTES && size > 0"),
+    ("protocol", "command_response_tag", "tag != b'T' && tag != b'D' && tag != b'I'",
+        "tag != b'D' && tag != b'I'"),
+    ("protocol", "command_response_tag", "tag != b'T' && tag != b'D' && tag != b'I'",
+        "tag != b'T' && tag != b'I'"),
+    ("protocol", "command_response_tag", "tag != b'T' && tag != b'D' && tag != b'I'",
+        "tag != b'T' && tag != b'D'"),
+    ("protocol", "command_tag_size", "size > 0 && size <= crate::MAX_COMMAND_TAG_BYTES",
+        "size <= crate::MAX_COMMAND_TAG_BYTES"),
+    ("protocol", "command_tag_size", "size > 0 && size <= crate::MAX_COMMAND_TAG_BYTES",
+        "size > 0 && size < crate::MAX_COMMAND_TAG_BYTES"),
+    ("protocol", "same_command_tag", "actual == expected", "actual.len() == expected.len()"),
+    ("protocol", "command_success_status", "!matches!(expected, TransactionStatus::Failed)", "true"),
+    ("protocol", "command_ack", "!described_rows && same_status(actual, expected)", "same_status(actual, expected)"),
+    ("protocol", "command_ack", "!described_rows && same_status(actual, expected)", "!described_rows"),
+    ("connection", "impl-Session-T-require_command", "answer.columns.is_empty() && answer.rows.is_empty()",
+        "answer.rows.is_empty()"),
+    ("connection", "impl-Session-T-require_command",
+        "&& crate::protocol::command_tag_size(answer.command.len())", ""),
+    ("connection", "impl-Session-T-require_command",
+        "&& crate::protocol::command_success_status(expected_status)\n                && crate::protocol::command_ack",
+        "&& crate::protocol::command_ack"),
+    ("connection", "impl-Session-T-require_command",
+        "self.stream = None;\n        Err(Error::Protocol)\n    }\n\n    // A synchronized query",
+        "Err(Error::Protocol)\n    }\n\n    // A synchronized query"),
+    ("connection", "impl-Session-T-query_command_with_timeout",
+        "Ok(CommandResult { command: answer.command, status: self.status })",
+        "Ok(CommandResult { command: answer.command, status: TransactionStatus::Failed })"),
 ]
 
 
@@ -64,7 +95,7 @@ def check(work, module, method):
     if run.returncode == 0:
         if method is not None:
             raise SystemExit(f"Accepted the defect in {module}-{method}")
-        print("Equivalent guard accepted")
+        print("Restored pristine session accepted" if module == "restored session" else "Equivalent guard accepted")
         return
     if method is not None and run.returncode == 1:
         # The library and its test build can report the same failed proof.
@@ -101,6 +132,8 @@ def main():
             source.write_text(original.replace(before, after))
             check(work, module, method)
             source.write_text(original)
+        # Rebuild the pristine production source after all isolated edits.
+        check(work, "restored session", None)
 
 
 if __name__ == "__main__":

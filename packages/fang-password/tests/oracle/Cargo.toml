@@ -1,0 +1,10 @@
+[package]
+name = "fang-password-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Independent synthetic CI-only reference, never a Bazel/Fang dependency.
+[dependencies]
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "password-hash"] }
+password-hash = { version = "=0.5.0", default-features = false, features = ["alloc"] }

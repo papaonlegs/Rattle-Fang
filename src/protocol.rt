@@ -18,8 +18,8 @@ use self::head_lines::{Lines, Step};
 use self::line_bytes::token;
 #[cfg(test)]
 use self::transfer::transfer_coding;
-use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonObject, JsonRecordError, JsonText, JsonTree,
-    RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
+use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonLimits, JsonObject, JsonRecordError,
+    JsonText, JsonTree, RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
 use crate::{BodyReader, MAX_STREAM_LIMIT};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -258,6 +258,25 @@ impl Request {
     pub fn json_tree(&self) -> Result<JsonTree<'_>, InputError> {
         if !self.has_media_type(b"application/json") { return Err(unreadable()); }
         JsonTree::parse(self.body()).map_err(|_| unreadable())
+    }
+
+    /// Validate the admitted buffered JSON body with an explicit document byte ceiling.
+    /// This does not change the listener's request body cap or transport reservation budget.
+    pub fn json_with_limits(&self, limits: JsonLimits) -> Result<JsonText<'_>, JsonError> {
+        if !self.has_media_type(b"application/json") { return Err(JsonError::MediaType); }
+        JsonText::parse_with_limits(self.body(), limits)
+    }
+
+    /// The flat object helper with an explicit document byte ceiling.
+    pub fn json_object_with_limits(&self, limits: JsonLimits) -> Result<JsonObject<'_>, JsonRecordError> {
+        Ok(JsonObject::new(self.json_with_limits(limits).map_err(|_| JsonRecordError::Document)?))
+    }
+
+    /// Index the admitted buffered JSON body once under an explicit document byte ceiling.
+    /// Media type, depth, value count and document-error behavior are unchanged.
+    pub fn json_tree_with_limits(&self, limits: JsonLimits) -> Result<JsonTree<'_>, InputError> {
+        if !self.has_media_type(b"application/json") { return Err(unreadable()); }
+        JsonTree::parse_with_limits(self.body(), limits).map_err(|_| unreadable())
     }
 
     fn has_media_type(&self, expected: &[u8]) -> bool {
@@ -714,6 +733,22 @@ impl Response {
     pub fn json_string(status: Status, value: &[u8]) -> Result<Self, JsonError> {
         if status.forbids_content() { return Err(JsonError::NoContent); }
         Self::json(status, crate::quote_json_string(value)?)
+    }
+
+    /// Validate owned JSON bytes under an explicit document byte ceiling. The listener still
+    /// applies its configured application response body cap independently.
+    pub fn json_with_limits(status: Status, body: Vec<u8>, limits: JsonLimits) -> Result<Self, JsonError> {
+        if status.forbids_content() { return Err(JsonError::NoContent); }
+        JsonText::parse_with_limits(&body, limits)?;
+        let mut response = Self::new(status, body).ok_or(JsonError::TooLarge)?;
+        response.insert(b"Content-Type", b"application/json".to_vec());
+        Ok(response)
+    }
+
+    /// Quote a UTF-8 string using an explicit encoded-document byte ceiling.
+    pub fn json_string_with_limits(status: Status, value: &[u8], limits: JsonLimits) -> Result<Self, JsonError> {
+        if status.forbids_content() { return Err(JsonError::NoContent); }
+        Self::json_with_limits(status, crate::quote_json_string_with_limits(value, limits)?, limits)
     }
 
     /// Reject bodies above 64 MiB and nonempty bodies for 204, 205 and 304. The server applies its own,
@@ -2610,6 +2645,55 @@ fn json_string_response_limits_and_head() {
     assert!(matches!(Response::json_string(Status::Ok, &value), Err(JsonError::TooLarge)));
     assert!(matches!(Response::json_string(Status::Ok, b"\xff"), Err(JsonError::Invalid)));
     assert!(matches!(Response::json_string(Status::NoContent, b"\xff"), Err(JsonError::NoContent)));
+}
+
+#[test]
+fn explicit_json_request_limits_preserve_media_grammar_and_default() {
+    let limits = JsonLimits::new(131072).unwrap();
+    let mut request = Request::from_line(b"POST", b"/");
+    request.body = b"{\"text\":\"".to_vec();
+    request.body.resize(limits.max_bytes() - 2, b'x');
+    request.body.extend_from_slice(b"\"}");
+    assert!(matches!(request.json_with_limits(limits), Err(JsonError::MediaType)));
+    request.headers.push((b"Content-Type".to_vec(), b"application/json; charset=utf-8".to_vec()));
+    assert!(matches!(request.json(), Err(JsonError::TooLarge)));
+    assert!(request.json_tree().is_err());
+    assert!(matches!(request.json_object(), Err(JsonRecordError::Document)));
+    let value = request.json_with_limits(limits).unwrap().field("text").unwrap().unwrap().decode_string().unwrap();
+    assert_eq!(value.len(), limits.max_bytes() - 11);
+    assert_eq!(request.json_object_with_limits(limits).unwrap().string("text").unwrap(), value);
+    let tree = request.json_tree_with_limits(limits).unwrap();
+    assert_eq!(tree.root().field("text").unwrap().string().unwrap(), value);
+    assert!(matches!(request.json_with_limits(JsonLimits::new(limits.max_bytes() - 1).unwrap()), Err(JsonError::TooLarge)));
+    request.headers.push((b"content-type".to_vec(), b"application/json".to_vec()));
+    assert!(matches!(request.json_with_limits(limits), Err(JsonError::MediaType)));
+    assert!(matches!(request.json_object_with_limits(limits), Err(JsonRecordError::Document)));
+    assert!(request.json_tree_with_limits(limits).is_err());
+    request.headers.pop();
+    request.body = b"\"\\ud800\"".to_vec();
+    assert!(matches!(request.json_with_limits(limits), Err(JsonError::Invalid)));
+    assert!(request.json_tree_with_limits(limits).is_err());
+}
+
+#[test]
+fn explicit_json_responses_preserve_body_status_and_head() {
+    let limits = JsonLimits::new(131072).unwrap();
+    let mut value = vec![b'x'; limits.max_bytes() - 8];
+    value.push(0);
+    let mut response = Response::json_string_with_limits(Status::Ok, &value, limits).unwrap();
+    assert_eq!(response.body.len(), limits.max_bytes());
+    assert!(response.body.ends_with(b"\\u0000\""));
+    assert!(response.content_type(b"text/plain").is_err());
+    assert_eq!(handler_response(Version::V11, &response, b"HEAD", false).unwrap().as_slice(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n");
+    assert!(matches!(Response::json(Status::Ok, response.body.clone()), Err(JsonError::TooLarge)));
+    assert!(response.within_limit(limits.max_bytes() - 1).is_err());
+    value.push(b'x');
+    assert!(matches!(Response::json_string_with_limits(Status::Ok, &value, limits), Err(JsonError::TooLarge)));
+    assert!(matches!(Response::json_with_limits(Status::Ok, b"\"\\ud800\"".to_vec(), limits), Err(JsonError::Invalid)));
+    assert!(matches!(Response::json_with_limits(Status::NoContent, b"\xff".to_vec(), limits), Err(JsonError::NoContent)));
+    assert!(matches!(Response::json_string_with_limits(Status::ResetContent, b"\xff", limits), Err(JsonError::NoContent)));
+    assert!(matches!(Response::json_string_with_limits(Status::NotModified, b"\xff", limits), Err(JsonError::NoContent)));
 }
 
 #[test]

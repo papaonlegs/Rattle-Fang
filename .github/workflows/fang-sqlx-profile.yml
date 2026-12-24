@@ -1,0 +1,124 @@
+name: Fang SQLx PostgreSQL profile
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-sqlx-profile/**'
+      - '.github/workflows/fang-sqlx-profile.yml'
+      - '.bazelversion'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-sqlx-profile/**'
+      - '.github/workflows/fang-sqlx-profile.yml'
+      - '.bazelversion'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check native profile contracts and public fixture
+        working-directory: packages/fang-sqlx-profile
+        run: |
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:fang_sqlx_profile //:profile_fixture
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --test_output=all //:profile_test
+          # The pinned native compiler omits an axiom ledger when no axiom
+          # is declared. Verify each actual checked verdict producer and its
+          # complete linked-theorem command, not absence of a file alone.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'mnemonic("RattleVerdict", outputs(".*/profile_test_harness[.]verdict", inputs(".*/fang_sqlx_profile[.]tests[.]linked-theorem", deps(//:profile_test))))' > "$RUNNER_TEMP/sqlx-test-verdict.json"
+          python3 -I tests/check_verdict.py test "$RUNNER_TEMP/sqlx-test-verdict.json"
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'mnemonic("RattleVerdict", outputs(".*/profile_fixture[.]verdict", inputs(".*/fang_sqlx_profile[.]typing", deps(//:profile_fixture))))' > "$RUNNER_TEMP/sqlx-fixture-verdict.json"
+          python3 -I tests/check_verdict.py fixture "$RUNNER_TEMP/sqlx-fixture-verdict.json"
+          for ledger in bazel-bin/profile_test_harness.verdict.axioms bazel-bin/profile_fixture.verdict.axioms; do
+            if test -e "$ledger" || test -L "$ledger"; then
+              test -f "$ledger"
+              test ! -s "$ledger"
+            fi
+          done
+      - name: Read pinned upstream migration source only
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: atuinsh/atuin
+          ref: d57805f70157da858c3d7fb6644315cc7720f1dc
+          path: sqlx-reference
+          persist-credentials: false
+      - name: Compare independent CRC and exact migration/source span SHA-384
+        working-directory: packages/fang-sqlx-profile
+        run: python3 -I tests/compare_oracle.py bazel-bin/profile_fixture "$GITHUB_WORKSPACE/sqlx-reference"
+
+  negative-proofs:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Reject planted profile defects and prove equivalent/restored source
+        working-directory: packages/fang-sqlx-profile
+        run: |
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          python3 -I tests/check_proofs.py

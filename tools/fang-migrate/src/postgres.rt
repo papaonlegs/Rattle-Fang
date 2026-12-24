@@ -1,0 +1,87 @@
+//! One database-scoped transaction lock, one transaction for the whole apply.
+//! Existing history is checked before any target DDL. Plan uses a readonly
+//! repeatable snapshot and never creates metadata or takes the writer lock.
+use super::{Error, Manifest, Migration, HEADER};
+use fang_postgres::{Field, Parameter, QueryResult, Session, Transport, TransactionStatus};
+
+const PRESENT: &str = "SELECT pg_catalog.to_regclass('public.__fang_migrations') IS NOT NULL";
+const HISTORY: &str = "SELECT version, digest FROM public.__fang_migrations ORDER BY version LIMIT 65";
+const CREATE: &str = "CREATE TABLE public.__fang_migrations (version integer PRIMARY KEY CHECK (version BETWEEN 1 AND 64), digest bytea NOT NULL CHECK (pg_catalog.octet_length(digest)=32))";
+const APPEND: &str = "INSERT INTO public.__fang_migrations(version,digest) VALUES ($1,$2)";
+// Fixed coordination namespace for this tool; the server scopes advisory locks
+// to one database. Metadata names never come from the manifest.
+const LOCK: &str = "SELECT pg_catalog.pg_try_advisory_xact_lock(1178685005, 1)";
+
+fn query<T: Transport>(db: &mut Session<T>, sql: &str, params: &[Parameter<'_>]) -> Result<QueryResult,Error> {
+    db.query(sql,params).map_err(|_|Error::Backend)
+}
+
+fn flag(result: &QueryResult) -> Result<bool,Error> {
+    match result.rows.as_slice() {
+        [row] => match row.as_slice() { [Field::Bool(v)]=>Ok(*v), _=>Err(Error::Backend) },
+        _=>Err(Error::Backend),
+    }
+}
+
+fn digest<T:Transport>(db:&mut Session<T>, migration:&Migration<'_>) -> Result<Vec<u8>,Error> {
+    // Includes grammar version, line number and exact canonical line bytes.
+    let bytes=format!("{}\n{}\n", HEADER, migration.source);
+    let response=query(db,"SELECT pg_catalog.sha256($1::bytea)",&[Parameter::Bytes(bytes.as_bytes())])?;
+    match response.rows.as_slice() {
+        [row] => match row.as_slice() { [Field::Bytes(v)] if v.len()==32 => Ok(v.clone()), _=>Err(Error::Backend) },
+        _=>Err(Error::Backend),
+    }
+}
+
+fn process<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>, write:bool) -> Result<Vec<i32>,Error> {
+    // Do not inherit a stale repeatable-read writer snapshot from the session.
+    let mode=if write { "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE" }
+        else { "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY" };
+    query(db,mode,&[])?;
+    query(db,"SET LOCAL search_path TO pg_catalog",&[])?;
+    if write && !flag(&query(db,LOCK,&[])?)? { return Err(Error::Busy); }
+    let exists=flag(&query(db,PRESENT,&[])?)?;
+    let history=if exists { query(db,HISTORY,&[])?.rows } else { Vec::new() };
+    if history.len()>manifest.entries.len() { return Err(Error::Drift); }
+    let mut digests=Vec::new();
+    for (index,m) in manifest.entries.iter().enumerate() {
+        let hash=digest(db,m)?;
+        if let Some(record)=history.get(index) {
+            match record.as_slice() {
+                [Field::I32(n),Field::Bytes(stored)] if *n==m.version && stored.len()==32 && stored==&hash => {},
+                _=>return Err(Error::Drift),
+            }
+        }
+        digests.push(hash);
+    }
+    if write && !exists { query(db,CREATE,&[])?; }
+    let mut pending=Vec::new();
+    for (i,m) in manifest.entries.iter().enumerate().skip(history.len()) {
+        if write {
+            query(db,&m.ddl(),&[])?;
+            query(db,APPEND,&[Parameter::I32(m.version),Parameter::Bytes(&digests[i])])?;
+        }
+        pending.push(m.version);
+    }
+    Ok(pending)
+}
+
+fn transaction<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>, write:bool) -> Result<Vec<i32>,Error> {
+    if db.transaction_status()!=Some(TransactionStatus::Idle) { return Err(Error::State); }
+    db.begin().map_err(|_|Error::Backend)?;
+    match process(db,manifest,write) {
+        Ok(ids) => { db.commit().map_err(|_|Error::Backend)?; Ok(ids) },
+        Err(e) => { db.rollback().map_err(|_|Error::Backend)?; Err(e) },
+    }
+}
+
+/// Return pending ordinals without mutating the database. A later apply rechecks.
+pub fn plan<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>) -> Result<Vec<i32>,Error> {
+    transaction(db,manifest,false)
+}
+
+/// Explicit apply; returns ordinals only after the commit is acknowledged.
+/// A transport loss during commit leaves its outcome unknown: reconnect and plan.
+pub fn apply<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>) -> Result<Vec<i32>,Error> {
+    transaction(db,manifest,true)
+}

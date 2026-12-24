@@ -1,0 +1,129 @@
+name: Fang optional opaque token profiles
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-api-auth/**'
+      - 'packages/fang-crypto/**'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - '.github/workflows/fang-api-auth.yml'
+      - '.bazelversion'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-api-auth/**'
+      - 'packages/fang-crypto/**'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - '.github/workflows/fang-api-auth.yml'
+      - '.bazelversion'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  provider:
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Install pinned independent peer and system-mode reference
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Prove scalar admission and check the native conditional ledger
+        working-directory: packages/fang-api-auth
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          options=(--override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false)
+          bazel test "${options[@]}" --test_output=errors //:token_test
+          bazel build "${options[@]}" //:token_test_harness
+          test -s bazel-bin/token_test_harness.verdict.axioms
+          cat bazel-bin/token_test_harness.verdict.axioms
+          awk '/^axiom / { sub(/,$/, "", $2); print $2 }' bazel-bin/token_test_harness.verdict.axioms | LC_ALL=C sort > "$RUNNER_TEMP/token-native-axioms.txt"
+          diff -u expected-axioms.txt "$RUNNER_TEMP/token-native-axioms.txt"
+      - name: Targeted semantic admission mutations and restored positive
+        if: matrix.provider == 'isolated'
+        run: python3 -I packages/fang-api-auth/tests/check_policy_proofs.py
+      - name: Build exact independent module consumer
+        working-directory: packages/fang-api-auth/consumer
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false //:consumer
+          test -s bazel-bin/consumer.verdict.axioms
+          cat bazel-bin/consumer.verdict.axioms
+          awk '/^axiom / { sub(/,$/, "", $2); print $2 }' bazel-bin/consumer.verdict.axioms | LC_ALL=C sort > "$RUNNER_TEMP/token-consumer-axioms.txt"
+          diff -u ../expected-axioms.txt "$RUNNER_TEMP/token-consumer-axioms.txt"
+          cmp "$RUNNER_TEMP/token-native-axioms.txt" "$RUNNER_TEMP/token-consumer-axioms.txt"
+      - name: Record actual selected provider graph and consumer dynamic linkage
+        working-directory: packages/fang-api-auth/consumer
+        env:
+          MODE: ${{ matrix.provider }}
+        run: |
+          evidence="$RUNNER_TEMP/fang-api-auth-provider-$MODE"
+          mkdir -p "$evidence"
+          flags=(--override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=$MODE" --sandbox_default_allow_network=false)
+          bazel cquery 'deps(//:consumer)' --output=starlark --starlark:expr='str(target.label)' "${flags[@]}" > "$evidence/configured-graph.txt"
+          python3 -I ../../fang-openssl-backend/ci/check_graph.py "$MODE" "$evidence/configured-graph.txt"
+          readelf -d bazel-bin/consumer > "$evidence/consumer-elf.txt"
+          cat "$evidence/consumer-elf.txt"
+          if [[ "$MODE" = isolated ]]; then
+            if grep -E 'NEEDED.*lib(ssl|crypto)\.so' "$evidence/consumer-elf.txt"; then exit 1; fi
+          else
+            grep -E 'NEEDED.*libcrypto\.so\.3' "$evidence/consumer-elf.txt"
+          fi
+          sha256sum bazel-bin/consumer > "$evidence/consumer-sha256.txt"
+          cp "$RUNNER_TEMP/token-native-axioms.txt" "$RUNNER_TEMP/token-consumer-axioms.txt" "$evidence/"
+      - name: Retain configured provider and exact consumer linkage evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-api-auth-provider-${{ matrix.provider }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fang-api-auth-provider-${{ matrix.provider }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Independent synthetic token codec and keyed digest interoperability
+        run: |
+          python3 -I packages/fang-api-auth/tests/independent.py \
+            "$GITHUB_WORKSPACE/packages/fang-api-auth/consumer/bazel-bin/consumer"

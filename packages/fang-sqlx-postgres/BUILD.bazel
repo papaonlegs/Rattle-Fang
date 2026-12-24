@@ -1,0 +1,29 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test", "rattle_binary")
+
+rattle_library(
+    name = "fang_sqlx_postgres",
+    deps = ["@fang_postgres//:fang_postgres", "@fang_sqlx_profile//:fang_sqlx_profile", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "preflight_test",
+    crate = ":fang_sqlx_postgres",
+    fallback = False,
+)
+
+rattle_binary(
+    name = "preflight_fixture",
+    root = "tests/backend.rt",
+    srcs = ["tests/backend.rt"],
+    deps = [":fang_sqlx_postgres", "@fang_postgres//:fang_postgres", "@fang_sqlx_profile//:fang_sqlx_profile", "@rattle//library/std"],
+    fallback = False,
+)
+
+rattle_binary(
+    name = "apply_fixture",
+    root = "tests/apply_backend.rt",
+    srcs = ["tests/apply_backend.rt"],
+    deps = [":fang_sqlx_postgres", "@fang_postgres//:fang_postgres", "@fang_sqlx_profile//:fang_sqlx_profile", "@rattle//library/std"],
+    fallback = False,
+)
