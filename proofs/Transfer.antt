@@ -15,7 +15,8 @@ supported raw checked = (checked.0, checked.1, checked.3.0 (grind only checked.4
 
 pub unsupported : (raw : List ℕ) → Checked raw (Some Coding.Unsupported)
     → (text : List ℕ) × Trimmed raw text × (list text ≡ true) × ¬ (Named text "chunked")
-unsupported raw checked = (checked.0, checked.1, grind (checked.3, checked.4))
+unsupported raw checked =
+    (checked.0, checked.1, grind only checked.4, λ named. grind only (checked.3.1 named, checked.4))
 
 abbrev pub only_ows : List ℕ → Bool
 only_ows [] = true
