@@ -7,6 +7,7 @@ small graph built here. With a graph file and its sources they run on that
 graph: hosted CI gives them the real one.
 """
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -678,8 +679,138 @@ EQUIVALENT = (("the actions in the opposite order", reversed_actions), ("every i
 
 
 def accepted(graph, wanted):
+    """The record of a graph that the checker accepts."""
     with contextlib.redirect_stdout(io.StringIO()):
-        checker.check(graph, wanted)
+        return checker.check(graph, wanted)
+
+
+# Text that the record's own guard would let through, so that only not copying it keeps it out.
+MARKER = "kept-nowhere-91f2c7"
+
+
+def threads(output):
+    """A value that the checker does not compare is another one: the number of threads."""
+    def change(edit):
+        arguments = edit.arguments(output)
+        if "--threads" in arguments:
+            arguments[arguments.index("--threads") + 1] = MARKER
+        else:
+            arguments[2:2] = ["--threads", MARKER]
+    return change
+
+
+def environment(output):
+    return lambda edit: edit.action(output).__setitem__("environmentVariables", [{"key": "TOKEN", "value": MARKER}])
+
+
+def root_names(outputs):
+    """Every step of one kind takes its first logic root under another name."""
+    def change(edit):
+        for output in outputs:
+            arguments = edit.arguments(output)
+            at = arguments.index("--logic") + 1
+            arguments[at] = MARKER + "=" + arguments[at].partition("=")[2]
+    return change
+
+
+def configuration(edit):
+    """The build configuration has another name, everywhere."""
+    name = edit.directory.split("/")[1]
+    renamed = json.loads(json.dumps(edit.raw).replace(name, MARKER))
+    edit.raw.clear()
+    edit.raw.update(renamed)
+
+
+def texts(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from texts(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from texts(item)
+    elif isinstance(value, str):
+        yield value
+
+
+def record_controls(graph, code, specs, proofs, say=lambda line: None):
+    """What the record keeps of an accepted graph: no command, and nothing that the checker did not compare."""
+    wanted, text = checker.chains(code, specs, proofs), json.dumps(graph)
+
+    def rows(record):
+        return {row["output"]["path"]: row for chain in record["chains"].values() for row in chain}
+
+    plain = accepted(json.loads(text), wanted)
+    view, directory = checker.Graph(json.loads(text)), Edit(text).directory
+    for output, row in rows(plain).items():
+        arguments = view.arguments(view.only_producer(row["output"]["id"], output))
+        if view.paths[row["output"]["id"]] != f"{directory}/{output}":
+            raise AssertionError(f"the record names another artifact as {output}")
+        if row["arguments"] != {"count": len(arguments), "sha256": hashlib.sha256(
+                b"".join(arg.encode("utf-8") + b"\0" for arg in arguments)).hexdigest()}:
+            raise AssertionError(f"the record does not have the count and the digest of the command of {output}")
+        for file in [row[name] for name in ("compiler", "checked_logic", "logic_hashes", "root") if row[name]] + [
+                *row["reads"], *row["sources"]]:
+            if view.paths[file["id"]] not in (file["path"], f"{directory}/{file['path']}"):
+                raise AssertionError(f"the record names another artifact as {file['path']} for {output}")
+    # A label starts with two slashes, or with the name of its repository.
+    if any((found.startswith("/") and not found.startswith("//")) or found.startswith("bazel-out")
+           or " " in found for found in texts(plain)):
+        raise AssertionError("the record keeps a path that is not relative, or other text")
+    for row in plain["tools"]:
+        if view.paths[row["id"]] != f"{directory}/{row['path']}":
+            raise AssertionError(f"the record names another artifact as {row['path']}")
+    say(f"the record of the unchanged graph has {len(rows(plain))} commands as a count and a digest, and each "
+        "file by a relative path and its id")
+
+    # An equivalent graph binds the same: a command in parameter files has the digest of the whole command.
+    for name, change in EQUIVALENT:
+        edit = Edit(text)
+        change(edit)
+        record = accepted(edit.raw, wanted)
+        if record | {"actions_in_graph": 0} != plain | {"actions_in_graph": 0}:
+            raise AssertionError(f"the record differs for an equivalent graph: {name}")
+        say(f"the same record: {name}")
+
+    outputs = sorted(rows(plain))
+    kinds = [[output for output in outputs if (rows(plain)[output]["step"] == "verdict") == final]
+             for final in (True, False)]
+    # Each case: what is altered, which commands it is in, and which digests it must and may change there.
+    cases = [(f"{output} has another number of threads", threads(output), [output], {"arguments"}, set())
+             for output in outputs]
+    cases += [(f"{output} runs with one more environment variable", environment(output), [], set(), set())
+              for output in outputs]
+    cases += [("the verdicts take a logic root under another name", root_names(kinds[0]), kinds[0],
+               {"arguments", "logic_roots"}, set()),
+              ("the other steps take a logic root under another name", root_names(kinds[1]), kinds[1],
+               {"arguments", "logic_roots"}, set()),
+              ("another target of its repository makes the compiler",
+               maker(outputs[0], "compiler", label=f"@@{checker.COMPILER_REPOSITORY}//{MARKER}:made"), [], set(),
+               set()),
+              ("another kind of action makes the compiler", maker(outputs[0], "compiler", mnemonic=MARKER), [],
+               set(), set()),
+              ("the build configuration has another name", configuration, outputs, {"arguments"}, {"logic_roots"})]
+    cases += [(f"another kind of action makes the hashes of the logic of {kind[0]}",
+               maker(kind[0], "--logic-hashes", mnemonic=MARKER), [], set(), set()) for kind in kinds]
+    for name, change, changed, must, may in cases:
+        edit = Edit(text)
+        change(edit)
+        if MARKER not in json.dumps(edit.raw):
+            raise AssertionError(f"nothing was altered: {name}")
+        record = accepted(edit.raw, wanted)
+        if MARKER in json.dumps(record):
+            raise AssertionError(f"the record keeps text that the checker did not compare: {name}")
+        if record | {"chains": None} != plain | {"chains": None} or list(record["chains"]) != list(plain["chains"]):
+            raise AssertionError(f"{name}: the record differs outside the commands")
+        for output, row in rows(record).items():
+            differs = {key for key in row if row[key] != rows(plain)[output][key]}
+            least, most = (must, must | may) if output in changed else (set(), set())
+            if not least <= differs <= most:
+                raise AssertionError(f"{name}: the record of {output} differs in {sorted(differs)}, "
+                                     f"not in {sorted(least)} to {sorted(most)}")
+        say(f"scrubbed: {name}: not in the record, which "
+            + (f"differs only in the digest of {' and of '.join(sorted(must | may))}" if must else "is the same"))
+    return len(cases)
 
 
 def run_controls(graph, code, specs, proofs, say=lambda line: None):
@@ -707,6 +838,7 @@ def run_controls(graph, code, specs, proofs, say=lambda line: None):
         say(f"accepted: {name}")
     accepted(json.loads(text), wanted)
     say(f"accepted: the unchanged graph, after {len(found)} refused controls")
+    record_controls(graph, code, specs, proofs, say)
     return len(found)
 
 
@@ -726,6 +858,51 @@ class ProofGraphTests(unittest.TestCase):
         self.assertEqual(count, 240)
         self.assertEqual(sum(line.startswith("refused: ") for line in lines), count)
         self.assertEqual(sum(line.startswith("accepted: ") for line in lines), len(EQUIVALENT) + 1)
+
+    def test_the_record_keeps_no_command_and_nothing_that_was_not_compared(self):
+        lines = []
+        self.assertEqual(record_controls(small_graph(), CODE, SPECS, PROOFS, lines.append), 27)
+        self.assertEqual(sum(line.startswith("scrubbed: ") for line in lines), 27)
+        record = accepted(small_graph(), checker.chains(CODE, SPECS, PROOFS))
+        self.assertEqual(record["format"], "fang-proof-chains-2")
+        for chain in record["chains"].values():
+            for row in chain:
+                self.assertEqual(sorted(row["arguments"]), ["count", "sha256"])
+                self.assertTrue(all(isinstance(count, int) for count in row["flags"].values()))
+
+    def test_text_of_another_form_is_not_kept(self):
+        kept = {"path": "external/rattle+/bazel/logic.hashes", "owner": "@@rattle+//bazel:logic", "target": "//:fang",
+                "flag": "--no-fallback=", "id": 7, "none": None, "rows": [{"sha256": "0" * 64}]}
+        self.assertEqual(checker.scrubbed(kept), kept)
+        for other in ("/home/runner/work/secret", "two words", "TOKEN=value", "a/../b", "x" * 201, 1.5, b"bytes",
+                      "line\nbreak", "", "////etc/passwd:x", "@@rattle+///etc:x", "//a:/b", "a//b"):
+            for value in (other, {"key": other}, [other], {"rows": [{"deep": other}]}):
+                with self.assertRaisesRegex(AssertionError, "would keep text that is not a name") as raised:
+                    checker.scrubbed(value)
+                if isinstance(other, str) and len(other) > 3:
+                    self.assertNotIn(other, str(raised.exception))
+        with self.assertRaisesRegex(AssertionError, "would keep text that is not a name"):
+            checker.scrubbed({"two words": 1})
+
+    def test_the_whole_record_names_the_checked_out_head_the_base_and_the_pins(self):
+        found = accepted(small_graph(), checker.chains(CODE, SPECS, PROOFS))
+        head, base, pins = "a" * 40, "b" * 40, ["rattle=" + "c" * 40, "bazel=9.3.1"]
+        whole = checker.whole_record(found, b"graph", head, base, pins, head)
+        self.assertEqual((whole["head"], whole["base"], whole["toolchain"]),
+                         (head, base, {"rattle": "c" * 40, "bazel": "9.3.1"}))
+        self.assertEqual(whole["graph_sha256"], hashlib.sha256(b"graph").hexdigest())
+        self.assertEqual(whole["chains"], found["chains"])
+        for arguments, reason in (
+                ((head, base, pins, "d" * 40), "is not the commit that is checked out"),
+                ((head[:7], base, pins, head[:7]), "the head of the record is not a full commit id"),
+                ((None, base, pins, head), "the head of the record is not a full commit id"),
+                ((head, "master", pins, head), "the base of the record is not a full commit id"),
+                ((head, None, pins, head), "the base of the record is not a full commit id"),
+                ((head, base, ["rattle"], head), "each pinned version is given once"),
+                ((head, base, ["rattle=1", "rattle=2"], head), "each pinned version is given once"),
+                ((head, base, ["rattle=two words"], head), "would keep text that is not a name")):
+            with self.assertRaisesRegex(AssertionError, reason):
+                checker.whole_record(found, b"graph", *arguments)
 
     def test_a_control_that_changes_nothing_is_reported(self):
         graph = small_graph()

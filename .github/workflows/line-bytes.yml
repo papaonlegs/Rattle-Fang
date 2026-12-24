@@ -55,6 +55,9 @@ jobs:
       - name: Check the graph checker against its own controls
         run: python3 -I -m unittest discover -s tests -p 'test_proof_graph.py'
       - name: Bind the theorem, typing and verdict chains in the action graph
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           test "$(cat .bazelversion)" = 9.3.1
@@ -72,14 +75,18 @@ jobs:
                    --spec specs/LineBytes.antt --spec specs/Edges.antt --spec specs/Lib.antt
                    --proof proofs/LineBytes.antt --proof proofs/Edges.antt --proof proofs/Lib.antt)
           python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/bytes-graph.json" "${sources[@]}" \
-            --record "$RUNNER_TEMP/bytes-proof-chains.json"
+            --record "$RUNNER_TEMP/bytes-proof-chains.json" --head "$HEAD_SHA" --base "$BASE_SHA" \
+            --toolchain "rattle=$RATTLE_COMMIT" --toolchain "bazel=$(cat .bazelversion)"
           # The same graph with one thing altered at a time: each must be refused
-          # for its own reason, and equivalent graphs accepted.
+          # for its own reason, and equivalent graphs accepted. Then what the
+          # record keeps: no command, and no value that the checker did not compare.
           python3 -I tests/test_proof_graph.py "$RUNNER_TEMP/bytes-graph.json" "${sources[@]}"
           # The whole graph has the command of every action below the two
-          # targets, so it is not kept. The record has the ten bound actions
-          # with their commands, the makers of the compiler and the logic, and
-          # the digest of the graph it was read from.
+          # targets, so it is not kept. The record has no command: for each of
+          # the ten bound actions the count and digest of its command, the
+          # count of each flag and the files that the checker compared, by
+          # relative path and artifact id; the makers of the compiler and the
+          # logic; the digest of the graph; this head, its base and the pins.
           rm "$RUNNER_TEMP/bytes-graph.json"
           test -s "$RUNNER_TEMP/bytes-proof-chains.json"
       - name: Keep the record of the bound chains
