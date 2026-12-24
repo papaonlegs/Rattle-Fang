@@ -99,8 +99,8 @@ def measure(report, binaries, output, sample=run.sample):
                              repetition, SESSIONS, *cpus, report["ticks"], report["backlog"], echo_case=case)
                 if row["Status"] != "passed":
                     raise ValueError(row.get("Error", "failed sample"))
-                entry["metrics"] = observations(row, case, cpus)
-                entry["client_near_budget"] = row["Metrics"]["Phases"][0]["ClientNearBudget"]
+                metrics = observations(row, case, cpus)
+                entry.update(metrics=metrics, client_near_budget=row["Metrics"]["Phases"][0]["ClientNearBudget"])
             except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
                 entry["error"] = str(error)
                 failed = True

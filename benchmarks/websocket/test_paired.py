@@ -52,6 +52,24 @@ class PairedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             paired.observations(row, "binary-65536", POLICY["shared"])
 
+    def test_missing_client_flag_keeps_failed_metrics_out_of_comparison(self):
+        def sample(binary, *args, **kwargs):
+            row = fixture()
+            if binary == "head":
+                del row["Metrics"]["Phases"][0]["ClientNearBudget"]
+            return row
+
+        report = dict(cpu_model="test", base="b", head="h", ticks=100, placement=POLICY, backlog=4096, pairs=[])
+        visit = ("shared", "binary-65536", 1, ("head", "base"))
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), patch.object(
+                paired, "schedule", return_value=[visit]):
+            binaries = dict(base="base", head="head", client="client")
+            self.assertEqual(paired.measure(report, binaries, Path(tmp), sample), 1)
+        pair, = report["pairs"]
+        self.assertNotIn("metrics", pair["head"])
+        self.assertIn("ClientNearBudget", pair["head"]["error"])
+        self.assertIsNone(pair["change"])
+
     def test_failed_arm_invalidates_pair_in_either_order(self):
         def sample(binary, *args, **kwargs):
             return fixture() if binary == "base" else {"Status": "failed", "Error": "timeout"}
