@@ -138,6 +138,8 @@ The [transition](../specs/FieldLines.antt) relates the decision to the split, bo
 
 Hosted verification is pending. The [caller tests](../src/protocol.rt) exercise HTTP/1.0 and HTTP/1.1, routing, duplicate names, padding and recovery of the field state after a refusal in isolation. The actual head scanner stops on refusal. The proof obligation for dispatching the right lines under the right policy in `Head::push` remains open.
 
+[check_field_lines_proofs.py](../tests/check_field_lines_proofs.py) plants named mistakes in a copy of the committed reader and sends each through the proof-enabled build, where the theorem of the library and the theorem of the library with its tests must both refuse it: at the contract of the changed function, and at the named lemma `prepend_line` when the code and the transition are wrong alike. The build must accept an equivalent reader and the unchanged one. The [field-line workflow](../.github/workflows/field-lines.yml) runs it after checking that the verdicts of the protocol tests and of the exchange program were made without fallback and without axioms.
+
 ## Root crate: tested behavior and remaining guarantees
 
 The root [Bazel targets](../BUILD.bazel), [loopback test](../tests/exchange.rt) and [consumer targets](../tests/consumer/BUILD.bazel) execute the supported subset under the pinned compiler; see the exact exchange and consumer jobs above and the independent transport checks below.
