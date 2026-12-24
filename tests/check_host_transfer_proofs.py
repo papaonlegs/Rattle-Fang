@@ -192,6 +192,15 @@ def require_lemma(run, lemma, theorems, proofs):
     return ", ".join(sorted(rejecting))
 
 
+def function_body(source, name):
+    """The text of one function, so that an anchor can't match in another."""
+    parts = re.split(rf"(?m)^((?:pub(?:\((?:crate|super)\))? )?fn {name}\b.*\n)", source)
+    if len(parts) != 3:
+        raise AssertionError(f"expected one function {name}")
+    body, rest = parts[2].split("\n}\n", 1)
+    return parts[0] + parts[1], body + "\n", "}\n" + rest
+
+
 def main():
     snapshot = subprocess.check_output(
         ["git", "archive", "HEAD", "--", *INPUTS], cwd=ROOT, timeout=60,
