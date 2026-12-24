@@ -196,6 +196,114 @@ class PublicApiTests(unittest.TestCase):
                 self.assertEqual([(c["key"], c["classification"]) for c in changes],
                                  [(key, "potentially_breaking")])
 
+    def test_private_explicit_rattle_proof_helpers_do_not_hide_public_api(self):
+        root = "mod helper; pub fn ordinary() -> u8 { 1 }"
+        helper = """#![dialect(Rattle)]
+        use std::vec::Vec;
+        ghost { from Rattle.core.specs.Sequences.Slice use HasAt };
+        ghost { from Prim.Native.Nat use min };
+        #[derive(Drop)]
+        pub(crate) struct State {
+            bytes: usize,
+            ghost charged: { bytes ≡ 0 },
+            ghost bounded: { (bytes ≤ 4096) × (min bytes 4096 ≡ bytes) },
+        }
+        impl State {
+            #[partial]
+            #[unconfined]
+            pub(crate) fn push(&mut self, data: &[u8])
+                ensures sticky { self.new.bytes ≡ self.old.bytes }
+            {}
+        }
+        #[derive(Drop)]
+        pub(crate) enum ResultKind { Yes, No }
+        """
+        base = self.manifest("pub fn ordinary() -> u8 { 1 }")
+        candidate = self.manifest(root, {"src/helper.rt": helper})
+        self.assertEqual(candidate, base)
+        changed = self.manifest(root.replace("-> u8", "-> u16"), {"src/helper.rt": helper})
+        self.assertEqual([x["key"] for x in api.difference(candidate, changed)], ["fang::ordinary|fn"])
+        self.assertEqual(candidate, self.manifest(root, {"src/helper.rt": helper.replace("bytes ≡ 0", "bytes ≡ 1")}))
+
+        # Proof imports/fields are not a way to suppress a public or reachable
+        # declaration. Their API-level semantics remain unsupported.
+        with self.assertRaisesRegex(api.InventoryError, "proof-only helper.*reachable"):
+            self.manifest(root + "pub use crate::helper::Public;", {
+                "src/helper.rt": helper + "pub struct Public;"
+            })
+        with self.assertRaisesRegex(api.InventoryError, "proof-only helper.*reachable"):
+            self.manifest(root + "pub fn reachable() -> helper::Public { panic!() }", {
+                "src/helper.rt": helper + "pub struct Public;"
+            })
+        with self.assertRaises(api.InventoryError):
+            self.manifest(root.replace("mod helper", "pub mod helper"), {"src/helper.rt": helper})
+        # The reachable declaration worklist must also reject indirect reach
+        # through public fields, intermediate private aliases, or impl methods.
+        public_helper = {"src/helper.rt": helper + "pub struct Public;"}
+        for exposure in (
+                "pub struct Wrapper { pub value: helper::Public }",
+                "pub type PublicAlias = helper::Public;",
+                "type Bridge = helper::Public; pub fn wrapped() -> Bridge { panic!() }",
+        ):
+            with self.subTest(exposure=exposure), self.assertRaisesRegex(api.InventoryError, "proof-only helper.*reachable"):
+                self.manifest(root + exposure, public_helper)
+        with self.assertRaisesRegex(api.InventoryError, "proof-only helper.*reachable"):
+            self.manifest(root + "pub struct Owner;", {
+                "src/helper.rt": helper + "impl crate::Owner { pub fn from_helper(&self) {} }"
+            })
+        with self.assertRaisesRegex(api.InventoryError, "proof-only helper.*reachable"):
+            self.manifest(root + "pub struct Owner; pub trait Trait { fn checked(&self); }", {
+                "src/helper.rt": helper + "impl crate::Trait for crate::Owner { fn checked(&self) {} }"
+            })
+
+    def test_ghost_helper_subset_fails_closed_outside_exact_grammar(self):
+        root = "mod helper; pub fn ordinary() {}"
+        import_line = "ghost { from Prim.Native.Nat use min };"
+        valid = "#![dialect(Rattle)]\n" + import_line + "\nfn internal() {}"
+        self.assertEqual(self.manifest(root, {"src/helper.rt": valid}),
+                         self.manifest("pub fn ordinary() {}"))
+        for extra in ("#![dialect(Rattle)]", "#![dialect(Rust)]"):
+            before = valid.replace("#![dialect(Rattle)]", "#![dialect(Rattle)]\n" + extra)
+            after = valid + "\n" + extra + "\nfn later() {}"
+            for bad in (before, after):
+                with self.subTest(dialect=extra, source=bad), self.assertRaisesRegex(api.InventoryError, "duplicate or conflicting dialect"):
+                    self.manifest(root, {"src/helper.rt": bad})
+        for bad in (
+                valid.replace("Rattle", "Rust"),
+                valid.replace(import_line, "ghost value: { Nat };"),
+                valid.replace(import_line, "pub " + import_line),
+                valid.replace(import_line, "ghost { from Prim.Native.Nat use min }"),
+                valid.replace(import_line, "ghost { from Prim.Native.Nat use min; pub fn hidden() {} };"),
+                valid.replace(import_line, "ghost { from Prim.Native.Nat use * };"),
+                valid.replace(import_line, "ghost { from Prim.Native.Nat use min as m };"),
+                valid.replace(import_line, "ghost {};"),
+                valid + "struct Bad { ghost invariant: {} }",
+                valid + "struct Bad { pub ghost invariant: { true } }",
+                valid + "struct Bad { #![dialect(Rust)] ghost invariant: { true } }",
+                valid + "struct Bad; impl Bad { #![dialect(Rust)] fn f() {} }",
+                valid + "struct Bad(#![dialect(Rust)] u8);",
+                valid + "enum Bad { #![dialect(Rust)] V }",
+                valid + "enum Bad { V(#![dialect(Rust)] u8) }",
+                valid + "enum Bad { V { #![dialect(Rust)] field: u8 } }",
+                valid + "trait Bad { #![dialect(Rust)] fn f(); }",
+                valid + "trait Bad { #[partial] fn f(); }",
+                valid + "struct Bad { ghost invariant: { true } u8 }",
+                valid + "struct Bad { ghost invariant: { true }, ghost invariant: { false } }",
+                valid + "struct Bad(ghost invariant: { true });",
+                valid + "enum Bad { Named { ghost invariant: { true } } }",
+                valid + "#[unknown] fn internal2() {}",
+                valid + "#[derive(Drop)] fn bad() {}",
+                valid + "#[partial] const BAD: usize = 0;",
+                valid + "struct S; impl S { #[derive(Drop)] fn bad() {} }",
+                "#![dialect(Rattle)] #[derive(Drop)] struct NoImport;",
+                "#![dialect(Rattle)] #[partial] fn NoImport() {}",
+                "#![dialect(Rattle)] struct NoImport { ghost fact: { true } }",
+        ):
+            with self.subTest(source=bad), self.assertRaises(api.InventoryError):
+                self.manifest(root, {"src/helper.rt": bad})
+        with self.assertRaises(api.InventoryError):
+            self.manifest("#![dialect(Rattle)] " + import_line + " pub fn ordinary() {}")
+
     def test_contract_boundary_on_trait_method_and_noncontract_nested_type(self):
         source = "pub trait T { fn read(&self) -> u8 ensures code { result ≡ 1 }; }"
         row = self.manifest(source)["entries"]["fang::T::read|method"]

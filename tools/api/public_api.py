@@ -379,7 +379,7 @@ def label_indices(values, variant=False):
     return result
 
 
-def attrs(t, i):
+def attrs(t, i, proof_helper=False, module_dialects=None, reject_inner=False):
     result = []
     while t.get(i) == "#":
         i += 1
@@ -395,6 +395,10 @@ def attrs(t, i):
         if inner:
             if value not in (["dialect", "(", "Rust", ")"], ["dialect", "(", "Rattle", ")"]):
                 fail("unsupported crate/module inner attribute: " + normal(value))
+            if module_dialects is not None:
+                module_dialects.append(value[2])
+            elif proof_helper or reject_inner:
+                fail("inner dialect attribute in proof-helper associated item or field")
             continue
         if value == ["cfg", "(", "test", ")"] or value == ["test"]:
             result.append("test-only")
@@ -402,10 +406,16 @@ def attrs(t, i):
             if len(value) < 4 or value[1] != "(" or value[-1] != ")":
                 fail("unsupported derive attribute")
             derives = split_top(value[2:-1])
-            if any(len(part) != 1 or part[0] not in KNOWN_DERIVES for part in derives):
-                fail("unsupported derive macro")
+            # Drop is a Rattle derive outside the ordinary API subset.
+            # Only the exact private ghost-import helper envelope admits it.
+            if not (proof_helper and value == ["derive", "(", "Drop", ")"]):
+                if any(len(part) != 1 or part[0] not in KNOWN_DERIVES for part in derives):
+                    fail("unsupported derive macro")
             result.append(normal(value))
         elif value in (["total"], ["never_panics"]):
+            result.append(normal(value))
+        elif proof_helper and value in (["partial"], ["unconfined"]):
+            # Recognize the spelling, not a proof or a waiver of lint review.
             result.append(normal(value))
         else:
             fail("unsupported declaration attribute: " + normal(value))
@@ -514,6 +524,7 @@ class Module:
     imports: dict = field(default_factory=dict)  # alias -> (path, visibility)
     items: dict = field(default_factory=dict)
     children: dict = field(default_factory=dict)
+    proof_helper: bool = False
 
 
 def function_boundary(t, name_index, *, header_only=False, labels=None):
@@ -599,12 +610,25 @@ def validate_function(t, name_index, boundary):
         fail("incomplete function signature")
 
 
-def field_members(values, tuple_fields=False, enum_fields=False):
+def field_members(values, tuple_fields=False, enum_fields=False, proof_helper=False, reject_inner=False):
     fields, private = [], False
+    ghosts = set()
     for index, part in enumerate(split_top(values)):
         t = Tokens(part)
-        decorations, i = attrs(t, 0)
+        decorations, i = attrs(t, 0, reject_inner=proof_helper or reject_inner)
         vis, i = visibility(t, i)
+        if t.get(i) == "ghost":
+            if (not proof_helper or tuple_fields or enum_fields or decorations or vis != "private"
+                    or t.get(i + 2) != ":" or t.get(i + 3) != "{"):
+                fail("unsupported ghost field")
+            name = ident(t.get(i + 1))
+            body, after = t.group(i + 3)
+            if not body or after != len(part) or name in ghosts:
+                fail("malformed or duplicate ghost field")
+            ghosts.add(name)
+            # Pinned compiler parses this as GhostField, not a stored field.
+            # The enclosing helper is rejected if it becomes API-reachable.
+            continue
         if "test-only" in decorations:
             fail("conditional member changes need explicit inventory support")
         if enum_fields and vis != "private":
@@ -624,11 +648,11 @@ def field_members(values, tuple_fields=False, enum_fields=False):
     return fields, private
 
 
-def variants(values):
+def variants(values, reject_inner=False):
     result = []
     for index, part in enumerate(split_top(values)):
         t = Tokens(part)
-        decorations, i = attrs(t, 0)
+        decorations, i = attrs(t, 0, reject_inner=reject_inner)
         if "test-only" in decorations:
             fail("conditional enum variant unsupported")
         name = ident(t.get(i))
@@ -637,7 +661,7 @@ def variants(values):
         if t.get(i) in ("(", "{"):
             shape = "tuple" if t.get(i) == "(" else "named"
             inner, i = t.group(i)
-            field_members(inner, shape == "tuple", True)
+            field_members(inner, shape == "tuple", True, reject_inner=reject_inner)
         if i < len(part):
             if t.get(i) != "=" or i + 1 == len(part):
                 fail("malformed enum variant")
@@ -645,15 +669,18 @@ def variants(values):
     return result
 
 
-def associated(values, trait=False, trait_impl=False):
+def associated(values, trait=False, trait_impl=False, proof_helper=False, reject_inner=False):
     t = Tokens(values)
     items, i = [], 0
     while i < len(values):
-        decorations, i = attrs(t, i)
+        decorations, i = attrs(t, i, proof_helper, reject_inner=reject_inner)
         vis, i = visibility(t, i)
         kind, kw, start = header_kind(t, i)
         if kind not in ("fn", "const", "type"):
             fail("unsupported associated declaration: " + str(kind))
+        if (normal(["derive", "(", "Drop", ")"]) in decorations
+                or kind != "fn" and any(attr in decorations for attr in ("partial", "unconfined"))):
+            fail("unsupported proof-helper associated attribute")
         name = ident(t.get(kw + 1))
         boundary, end, body = item_end(t, kw + 1 if kind == "fn" else kw + 2, kind)
         if kind == "fn":
@@ -708,6 +735,37 @@ def impl_parts(header):
     return named(header[for_index + 1:where]), named(header[start:for_index])
 
 
+def ghost_import_end(t, kw):
+    """Recognize only ghost { from Rattle.or.Prim.Path use A, B };.
+
+    The proof term language is not evaluated and other ghost declarations
+    remain unsupported. The caller restricts this envelope to an explicitly
+    Rattle-dialect, nonpublic module and rejects API reachability later.
+    """
+    if t.get(kw + 1) != "{":
+        fail("unsupported ghost declaration")
+    values, after = t.group(kw + 1)
+    if t.get(after) != ";" or len(values) < 6 or values[:1] != ["from"]:
+        fail("malformed proof-only ghost import")
+    if values.count("use") != 1:
+        fail("unsupported ghost import")
+    separator = values.index("use")
+    path, imports = values[1:separator], values[separator + 1:]
+    if (len(path) < 3 or len(path) % 2 == 0 or path[0] not in ("Rattle", "Prim")
+            or any(token != "." for token in path[1::2])
+            or not all(IDENT.fullmatch(token) for token in path[::2])):
+        fail("unsupported ghost import path")
+    if (not imports or len(imports) % 2 == 0
+            or any(token != "," for token in imports[1::2])
+            or not all(IDENT.fullmatch(token) and token not in
+                       ("from", "use", "as", "pub", "ghost", "fn", "mod", "impl",
+                        "struct", "enum", "trait", "const", "static", "type")
+                       for token in imports[::2])
+            or len(set(imports[::2])) != len(imports[::2])):
+        fail("unsupported ghost import names")
+    return after + 1
+
+
 class Inventory:
     def __init__(self, reader):
         self.reader = reader
@@ -739,13 +797,29 @@ class Inventory:
         module = Module(path, vis)
         self.modules[path] = module
         t = Tokens(values)
+        explicit_rattle = values[:8] == ["#", "!", "[", "dialect", "(", "Rattle", ")", "]"]
+        module_dialects = []
         i = 0
         while i < len(values):
-            decorations, i = attrs(t, i)
+            decorations, i = attrs(t, i, module.proof_helper, module_dialects=module_dialects)
+            if module.proof_helper and module_dialects != ["Rattle"]:
+                fail("duplicate or conflicting dialect in proof-only helper")
             vis, i = visibility(t, i)
             kind, kw, start = header_kind(t, i)
+            if kind == "ghost":
+                if (not path or module.visibility == "public" or not explicit_rattle
+                        or decorations or vis != "private" or kw != start):
+                    fail("unsupported ghost declaration outside a private explicit Rattle helper")
+                if module_dialects != ["Rattle"]:
+                    fail("duplicate or conflicting dialect in proof-only helper")
+                i = ghost_import_end(t, kw)
+                module.proof_helper = True
+                continue
             if kind not in ("use", "mod", "fn", "struct", "enum", "trait", "impl", "type", "const", "static"):
                 fail("unsupported root/module declaration: " + str(kind) + " in " + "::".join(path))
+            if ((normal(["derive", "(", "Drop", ")"]) in decorations and kind not in ("struct", "enum"))
+                    or (kind != "fn" and any(attr in decorations for attr in ("partial", "unconfined")))):
+                fail("unsupported proof-helper declaration attribute")
             test = "test-only" in decorations
             boundary, end, body = item_end(t, kw + 1, kind)
             if kind == "mod":
@@ -774,7 +848,8 @@ class Inventory:
                 if not test:
                     header = t.span(start, boundary)
                     target, trait = impl_parts(header)
-                    members = associated(values[boundary + 1:end - 1], trait_impl=trait is not None)
+                    members = associated(values[boundary + 1:end - 1], trait_impl=trait is not None,
+                                         proof_helper=module.proof_helper)
                     self.impls.append(Impl(path, header, decorations, target, trait, members))
             else:
                 name_index = kw + 1
@@ -796,13 +871,14 @@ class Inventory:
                     members, details = [], {}
                     if kind == "struct":
                         if body:
-                            members, private = field_members(values[boundary + 1:end - 1])
+                            members, private = field_members(values[boundary + 1:end - 1],
+                                                             proof_helper=module.proof_helper)
                             details = {"shape": "named", "has_private_fields": private}
                         else:
                             generic_end = angle_end(values, name_index + 1)
                             if t.get(generic_end) == "(":
                                 inner, after = t.group(generic_end)
-                                members, private = field_members(inner, True)
+                                members, private = field_members(inner, True, reject_inner=module.proof_helper)
                                 details = {"shape": "tuple", "has_private_fields": private}
                                 header = t.span(start, generic_end) + t.span(after, boundary)
                             else:
@@ -810,11 +886,12 @@ class Inventory:
                     elif kind == "enum":
                         if not body:
                             fail("enum has no variants body")
-                        members = variants(values[boundary + 1:end - 1])
+                        members = variants(values[boundary + 1:end - 1], reject_inner=module.proof_helper)
                     elif kind == "trait":
                         if not body:
                             fail("trait has no declaration body")
-                        members = associated(values[boundary + 1:end - 1], trait=True)
+                        members = associated(values[boundary + 1:end - 1], trait=True,
+                                             reject_inner=module.proof_helper)
                     elif kind == "fn" and not body:
                         fail("free function missing body")
                     elif kind in ("type", "const", "static") and body:
@@ -963,6 +1040,12 @@ class Inventory:
             return "experimental_pre_1_core"
 
         def add(key, kind, path, tokens, decorations, module, origin, details=None, reexport=None, inherited=(), member_name=None):
+            # Ghost aliases/invariants are not modeled as runtime fields or
+            # lexical Rust imports. Fail closed if the helper or a descendant
+            # reaches the public source declaration inventory, even indirectly.
+            if any(self.modules[module[:depth]].proof_helper for depth in range(len(module) + 1)) or (
+                    kind == "module" and self.modules[origin].proof_helper):
+                fail("proof-only helper declaration became API-reachable: " + "::".join(origin))
             details = details or {}
             bindings, references = self.bindings(module, tokens, inherited, member_name, kind == "variant")
             for reference in references:

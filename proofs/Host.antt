@@ -2,7 +2,7 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Text.Char use is_ascii_alphanumeric
 from Rattle.fang.specs use all_digits, decimal, port
 from Rattle.fang.specs.Host use labels, name
-from native.Bool use eqb
+from native.Bool use eqb, leb
 from native.List use length
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -46,3 +46,95 @@ pub label_bound : (n : ℕ) (complete : Bool) (word : List ℕ)
 label_bound n complete [] bounded single valid = grind
 label_bound n complete (b ∷ rest) bounded single valid =
     grind (label_bound (n + 1) true rest, label_bound (n + 1) false rest)
+
+-- The exact grammar of a name. The next lemmas say what a label is in words of
+-- its own bytes, that every text is some labels with dots between them in one
+-- way, and that a name is accepted exactly when each of them is a label.
+
+-- Every byte is a letter, a digit or a hyphen.
+abbrev pub label_bytes : List ℕ → Bool
+label_bytes [] = true
+label_bytes (b ∷ rest) =
+    cond (is_ascii_alphanumeric b) (label_bytes rest) (cond (eqb b 45) (label_bytes rest) false)
+
+-- Whether the last byte is a letter or digit. `complete` answers for no bytes.
+abbrev pub ends_complete : Bool → List ℕ → Bool
+ends_complete complete [] = complete
+ends_complete complete (b ∷ rest) = ends_complete (is_ascii_alphanumeric b) rest
+
+-- Whether the first byte, if there is one, is a letter or digit.
+abbrev pub starts_complete : List ℕ → Bool
+starts_complete [] = true
+starts_complete (b ∷ rest) = is_ascii_alphanumeric b
+
+-- A label: 1 to 63 letters, digits and hyphens, with no hyphen at either end.
+abbrev pub label : List ℕ → Bool
+label word =
+    ends_complete false word && (label_bytes word && (starts_complete word && leb (length word) 63))
+
+pub exact_label_from : (n : ℕ) (complete : Bool) (word : List ℕ) → n ≤ 63 → undotted word ≡ true
+    → labels n complete word
+        ≡ (ends_complete complete word && (label_bytes word
+            && (cond (eqb n 0) (starts_complete word) true && leb (n + length word) 63)))
+exact_label_from n complete [] bounded single = grind
+exact_label_from n complete (b ∷ rest) bounded single =
+    grind (exact_label_from (n + 1) true rest, exact_label_from (n + 1) false rest)
+
+pub exact_label : (word : List ℕ) → undotted word ≡ true → labels 0 false word ≡ label word
+exact_label word single = grind (exact_label_from 0 false word)
+
+-- A first word and the words after it, with a dot before each of those.
+abbrev pub dotted : List ℕ → List (List ℕ) → List ℕ
+dotted word [] = word
+dotted word (next ∷ others) = word ++ (46 ∷ dotted next others)
+
+abbrev pub all_undotted : List (List ℕ) → Bool
+all_undotted [] = true
+all_undotted (word ∷ others) = cond (undotted word) (all_undotted others) false
+
+abbrev pub all_labels : List (List ℕ) → Bool
+all_labels [] = true
+all_labels (word ∷ others) = label word && all_labels others
+
+pub exact_labels : (word : List ℕ) (others : List (List ℕ))
+    → undotted word ≡ true → all_undotted others ≡ true
+    → labels 0 false (dotted word others) ≡ (label word && all_labels others)
+exact_labels word [] single rest = grind (exact_label word)
+exact_labels word (next ∷ others) single rest =
+    grind (split_at_dot 0 false word (dotted next others), exact_label word, exact_labels next others)
+
+-- The bytes before the first dot, and the words after each dot.
+abbrev pub first_word : List ℕ → List ℕ
+first_word [] = []
+first_word (b ∷ rest) = cond (eqb b 46) [] (b ∷ first_word rest)
+
+abbrev pub later_words : List ℕ → List (List ℕ)
+later_words [] = []
+later_words (b ∷ rest) = cond (eqb b 46) (first_word rest ∷ later_words rest) (later_words rest)
+
+pub first_word_is_undotted : (text : List ℕ) → undotted (first_word text) ≡ true
+first_word_is_undotted [] = grind
+first_word_is_undotted (b ∷ rest) = grind (first_word_is_undotted rest)
+
+pub later_words_are_undotted : (text : List ℕ) → all_undotted (later_words text) ≡ true
+later_words_are_undotted [] = grind
+later_words_are_undotted (b ∷ rest) = grind (later_words_are_undotted rest, first_word_is_undotted rest)
+
+dotted_after_a_byte : (b : ℕ) (word : List ℕ) (others : List (List ℕ))
+    → dotted (b ∷ word) others ≡ b ∷ dotted word others
+dotted_after_a_byte b word [] = grind
+dotted_after_a_byte b word (next ∷ later) = grind
+
+pub text_is_its_words : (text : List ℕ) → dotted (first_word text) (later_words text) ≡ text
+text_is_its_words [] = grind
+text_is_its_words (b ∷ rest) =
+    grind (text_is_its_words rest, dotted_after_a_byte b (first_word rest) (later_words rest))
+
+-- A name is accepted exactly when it has at most 253 bytes and each of its
+-- words is a label. So nothing but letters, digits, hyphens and dots is in an
+-- accepted name, and every text of that shape is accepted.
+pub exact_name : (text : List ℕ)
+    → name text ≡ (leb (length text) 253 && (label (first_word text) && all_labels (later_words text)))
+exact_name text =
+    grind (exact_labels (first_word text) (later_words text), text_is_its_words text,
+        first_word_is_undotted text, later_words_are_undotted text)
