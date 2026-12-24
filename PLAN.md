@@ -203,7 +203,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 #### WebSocket input
 
-**FANG-035 [#347](https://github.com/hvckfy/Rattle-Fang/issues/347) — Implemented, hosted verification pending.** The [input path](src/websocket.rt) connects the bounded header cursor, payload mask and scalar checks to message assembly. [Split and boundary tests](src/websocket/input_tests.rt) cover reassembly and control traffic. [Negative controls](tests/consumer/check-websocket-proofs.py) require failures at named production clauses. The [guarantee matrix](docs/GUARANTEES.md) separates the input contracts from the independent protocol checks and transport assumptions.
+**FANG-035 [#347](https://github.com/hvckfy/Rattle-Fang/issues/347) — Implemented, hosted verification pending.** The [input path](src/websocket.rt) connects the bounded header cursor, payload mask and scalar checks to message assembly. [Split and boundary tests](src/websocket/input_tests.rt) cover reassembly and control traffic. [Negative controls](tests/consumer/check-websocket-proofs.py) require failures at named production clauses. A [paired echo diagnostic](benchmarks/websocket/README.md#paired-fang-echo) compares both Fang revisions on binary and fragmented text. The [guarantee matrix](docs/GUARANTEES.md) separates the input contracts from the independent protocol checks and transport assumptions.
 
 #### Protobuf wire bounds
 

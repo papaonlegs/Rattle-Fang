@@ -76,7 +76,8 @@ def stop(process, name):
         raise RuntimeError(f"{name} exited with {code}")
 
 
-def sample(binary, client, output, framework, budget, repetition, clients, server_cpus, client_cpus, ticks, backlog):
+def sample(binary, client, output, framework, budget, repetition, clients, server_cpus, client_cpus, ticks, backlog,
+           *, echo_case=None):
     output.mkdir()
     ready = output / "shutdown.ready"
     report_file = output / "report.json"
@@ -99,12 +100,13 @@ def sample(binary, client, output, framework, budget, repetition, clients, serve
         if observed != backlog:
             raise RuntimeError(f"listener Send-Q {observed}, expected {backlog}")
         env["GOMAXPROCS"] = str(len(client_cpus))
+        extra = [] if echo_case is None else ["-echo-case", echo_case]
         with (output / "client.stdout.log").open("wb") as out, (output / "client.stderr.log").open("wb") as log:
             load = subprocess.Popen(["taskset", "-c", affinity_string(client_cpus), str(client),
                                      "-port", str(port), "-pid", str(server.pid), "-clients", str(clients),
                                      "-ticks", str(ticks), "-server-cpus", str(len(server_cpus)),
                                      "-client-cpus", str(len(client_cpus)), "-output", str(report_file),
-                                     "-ready", str(ready)], stdout=out, stderr=log, stdin=subprocess.PIPE, env=env)
+                                     "-ready", str(ready), *extra], stdout=out, stderr=log, stdin=subprocess.PIPE, env=env)
         deadline = time.monotonic() + SAMPLE_TIMEOUT
         while not ready.exists() and load.poll() is None:
             if time.monotonic() >= deadline:

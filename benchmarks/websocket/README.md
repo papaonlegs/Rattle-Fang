@@ -40,3 +40,20 @@ At 1,024 sessions, median of three samples per arm; RSS is process memory, not s
 | Split 2+2 | Axum | 10.387 | 10.570 | 172,557 | 9.282 | 179,634 | 187,336 | 25,649 |
 
 Fang had the lowest observed idle and text RSS at 1,024 in both placements. Shared Fang led frame throughput at these session counts, while Axum had lower frame P99 at 64–256 sessions. On split 2+2 Axum led frame throughput and Fang/Axum generated-load clients approached their assigned CPU capacity. Split measurements are not server-only capacity. No universal throughput or reliability claim follows. Full P50/P95/P99, CPU, RSS, lifecycle evidence and raw latencies are retained in the artifact. These longer phases supersede the shorter exploratory run, not the independent Fang-only conformance results.
+
+## Paired Fang echo
+
+On pull requests the [comparison workflow](../../.github/workflows/websocket-comparison.yml) also runs a separate [paired driver](paired.py). This checks whether changing the input loop affects echo cost, including the mask and per-byte append. The two arms use the event's exact base and head Fang modules, the same proof-enabled O3 fixture from the head, and one head-built Go client. The job records the event SHAs, fixture tree, three executable digests, toolchain, CPU model and sibling topology. The ordinary three-framework matrix above and the HTTP comparison run separately.
+
+Each condition gets six pairs, with the base first on odd passes and the head first on even passes. The driver rotates the starting condition. Both processes start fresh for each arm in a private loopback namespace on the same runner. They share four logical CPUs or use two disjoint pairs. GOMAXPROCS matches the client allocation. The driver checks listener Send-Q, process affinity and shutdown. Health, Origin, limit checks, upgrades and four warm-up echoes per session precede the timed phase.
+
+| Message | Bytes per echo | Client frames | Sessions | Timed echoes per session |
+| --- | ---: | --- | ---: | ---: |
+| Binary | 64 | One | 64 | 1,024 |
+| Fragmented text | 64 | Two of 32 bytes | 64 | 1,024 |
+| Binary | 65,536 | One | 64 | 64 |
+| Fragmented text | 65,536 | Two of 32,768 bytes | 64 | 64 |
+
+The [client](client/echo.go) has one outstanding message per connection. It tags both ends with session and sequence numbers and masks each frame independently. The first text frame ends halfway through a four-byte scalar. The continuation completes it. Two frames can arrive in one TCP read. Timing starts after tagging and includes masking, writes, receiving the complete reply and checking its opcode and every payload byte. Batch throughput includes tagging and worker coordination. CPU uses process ticks over the measured phase. Short or implausible windows and zero tick deltas provide no CPU comparison. Peak RSS covers the process lifetime through the phase, including warm-up.
+
+The artifact `fang-websocket-paired-<attempt>` holds the build logs, each process report and latency array, sample status, pair order and changes in `paired.json`, and `summary.md`. The summary reports medians and ranges of six within-pair percentage changes. Each latency percentile is the nearest rank in one process. A failed arm invalidates its pair and fails the job. Incomplete metrics have no summary estimate. No timing threshold applies. Client pressure, split placement, network and scheduling costs are part of these end-to-end measurements. They cannot isolate the CPU cost of a single operation.

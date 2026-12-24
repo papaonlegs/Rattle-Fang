@@ -77,9 +77,19 @@ func writeAll(w io.Writer, data []byte) error {
 }
 
 func (s *ws) send(op byte, data []byte) error {
+	return s.sendFrame(true, op, data)
+}
+
+func (s *ws) sendFrame(final bool, op byte, data []byte) error {
+	if !final && op >= 8 {
+		return errors.New("fragmented control frame")
+	}
 	if len(data) > maxMessage+1 || (op >= 8 && len(data) > 125) { return errors.New("invalid fixture length") }
 	frame := make([]byte, 0, len(data)+14)
-	frame = append(frame, 0x80|op)
+	if final {
+		op |= 0x80
+	}
+	frame = append(frame, op)
 	switch {
 	case len(data) <= 125:
 		frame = append(frame, 0x80|byte(len(data)))
@@ -122,6 +132,10 @@ func (s *ws) receive() (byte, []byte, error) {
 func (s *ws) exchange(op, expected byte, payload []byte) error {
 	if err := s.conn.SetDeadline(time.Now().Add(ioTimeout)); err != nil { return err }
 	if err := s.send(op, payload); err != nil { return err }
+	return s.expect(expected, payload)
+}
+
+func (s *ws) expect(expected byte, payload []byte) error {
 	got, data, err := s.receive()
 	if err != nil { return err }
 	if got != expected || !bytes.Equal(data, payload) { return errors.New("incorrect echo or pong") }
@@ -311,7 +325,7 @@ func abrupt(err error) bool {
 		errors.Is(err,syscall.ECONNRESET) || errors.Is(err,syscall.EPIPE)
 }
 
-func run(port, pid, clients, ticks, serverCPUs, clientCPUs int, ready string) (rep report, err error) {
+func run(port, pid, clients, ticks, serverCPUs, clientCPUs int, ready string, echo echoCase) (rep report, err error) {
 	rep = report{Status: "failed", Sessions: clients}
 	if err = httpProbe(port); err != nil { return rep,err }
 	// Warm and challenge the public route limits before the measured sessions.
@@ -345,6 +359,16 @@ func run(port, pid, clients, ticks, serverCPUs, clientCPUs int, ready string) (r
 	if rep.ReadyClient,err = process(os.Getpid()); err != nil { return rep,err }
 	sockets := make([]*ws,clients)
 	defer func() { for _, s := range sockets { if s!=nil { s.conn.Close() } } }()
+	if echo.name != "" {
+		measured, err := echo.measure(port, pid, ticks, serverCPUs, clientCPUs, sockets)
+		if measured.Name != "" {
+			rep.Phases = append(rep.Phases, measured)
+		}
+		if err != nil {
+			return rep, err
+		}
+		return shutdown(rep, ready, sockets)
+	}
 	measure := func(name string,expected int,fn func() outcome) error {
 		p, err := timed(pid,ticks,serverCPUs,clientCPUs,expected,name,fn)
 		rep.Phases = append(rep.Phases,p)
@@ -420,6 +444,11 @@ func run(port, pid, clients, ticks, serverCPUs, clientCPUs int, ready string) (r
 		slow.conn.Close()
 		if err!=nil { return rep,fmt.Errorf("HTTP failed under bounded slow-reader pressure: %w",err) }
 	}
+	return shutdown(rep, ready, sockets)
+}
+
+func shutdown(rep report, ready string, sockets []*ws) (report, error) {
+	clients := len(sockets)
 	if err:=os.WriteFile(ready,[]byte("ready\n"),0600);err!=nil { return rep,err }
 	var signal [1]byte
 	if _,err:=io.ReadFull(os.Stdin,signal[:]);err!=nil { return rep,err }
@@ -457,10 +486,16 @@ func main() {
 	clientCPUs:=flag.Int("client-cpus",0,"client CPU budget")
 	out:=flag.String("output","","JSON report output")
 	ready:=flag.String("ready","","shutdown checkpoint path")
+	echoName := flag.String("echo-case", "", "paired Fang workload (binary or fragmented-text, suffixed -64 or -65536)")
 	flag.Parse()
 	if *port<=0 || *pid<=0 || *ticks<=0 || *serverCPUs<=0 || *clientCPUs<=0 || *out=="" || *ready=="" ||
 		(*clients!=64 && *clients!=256 && *clients!=1024) { fmt.Fprintln(os.Stderr,"invalid fixture arguments");os.Exit(2) }
-	rep,err:=run(*port,*pid,*clients,*ticks,*serverCPUs,*clientCPUs,*ready)
+	echo, err := parseEchoCase(*echoName, *clients)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	rep,err:=run(*port,*pid,*clients,*ticks,*serverCPUs,*clientCPUs,*ready,echo)
 	if err!=nil { rep.Status="failed";rep.Error=err.Error() }
 	data,encodeErr:=json.Marshal(rep)
 	if encodeErr!=nil { fmt.Fprintln(os.Stderr,encodeErr); os.Exit(1) }

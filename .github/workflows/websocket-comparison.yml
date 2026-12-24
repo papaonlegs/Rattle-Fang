@@ -123,3 +123,91 @@ jobs:
           path: ${{ runner.temp }}/websocket-comparison
           if-no-files-found: warn
           retention-days: 30
+
+  paired-echo:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
+      GOAMD64: v1
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare exact event sources
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          git worktree add --detach "$RUNNER_TEMP/echo-base" "$BASE_SHA"
+          test "$(git -C "$RUNNER_TEMP/echo-base" rev-parse HEAD)" = "$BASE_SHA"
+          mkdir -p "$RUNNER_TEMP/echo-bin" "$RUNNER_TEMP/echo-results"
+          git rev-parse HEAD:benchmarks/websocket/fang > "$RUNNER_TEMP/echo-results/fixture-tree.txt"
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version-file: benchmarks/websocket/client/go.mod
+          cache: false
+      - name: Check the paired driver and common echo client
+        working-directory: benchmarks/websocket
+        run: |
+          python3 -I test_paired.py
+          cd client
+          go test ./...
+          go build -trimpath -o "$RUNNER_TEMP/echo-bin/client" .
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore the standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Build the same O3 fixture against both Fang modules
+        working-directory: benchmarks/websocket/fang
+        run: |
+          test "$(cat .bazelversion)" = "$(cat ../../../.bazelversion)"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          for arm in base head; do
+            source="$GITHUB_WORKSPACE"
+            if [[ "$arm" == base ]]; then source="$RUNNER_TEMP/echo-base"; fi
+            bazel --batch --output_base="$RUNNER_TEMP/echo-build-$arm" build \
+              --disk_cache="$HOME/.cache/rattle-proofs" --sandbox_default_allow_network=false \
+              --override_module="rattle=$RATTLE_WORKSPACE" --override_module="fang=$source" \
+              //:websocket_server 2>&1 | tee "$RUNNER_TEMP/echo-results/$arm-build.log"
+            cp bazel-bin/websocket_server "$RUNNER_TEMP/echo-bin/$arm"
+          done
+      - name: Compare binary and fragmented text echoes
+        working-directory: benchmarks/websocket
+        run: |
+          ulimit -n 16384
+          sudo ip netns add echo-pair
+          trap 'sudo ip netns del echo-pair' EXIT
+          sudo ip -n echo-pair link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - 16384 \
+            nsenter --net=/run/netns/echo-pair --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" timeout 60m python3 -I paired.py \
+            --bin-dir "$RUNNER_TEMP/echo-bin" --output "$RUNNER_TEMP/echo-results"
+      - name: Publish paired changes and ranges
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/echo-results/summary.md" ]]; then
+            cat "$RUNNER_TEMP/echo-results/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Keep raw paired echo observations
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-websocket-paired-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/echo-results
+          if-no-files-found: error
+          retention-days: 30
