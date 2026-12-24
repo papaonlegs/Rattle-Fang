@@ -71,16 +71,22 @@ jobs:
           sources=(--code src/protocol/line_bytes.rt --code src/protocol/edges.rt
                    --spec specs/LineBytes.antt --spec specs/Edges.antt --spec specs/Lib.antt
                    --proof proofs/LineBytes.antt --proof proofs/Edges.antt --proof proofs/Lib.antt)
-          python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/bytes-graph.json" "${sources[@]}"
+          python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/bytes-graph.json" "${sources[@]}" \
+            --record "$RUNNER_TEMP/bytes-proof-chains.json"
           # The same graph with one thing altered at a time: each must be refused
           # for its own reason, and equivalent graphs accepted.
           python3 -I tests/test_proof_graph.py "$RUNNER_TEMP/bytes-graph.json" "${sources[@]}"
-          gzip -9 --keep "$RUNNER_TEMP/bytes-graph.json"
-      - name: Keep the checked action graph
+          # The whole graph has the command of every action below the two
+          # targets, so it is not kept. The record has the ten bound actions
+          # with their commands, the makers of the compiler and the logic, and
+          # the digest of the graph it was read from.
+          rm "$RUNNER_TEMP/bytes-graph.json"
+          test -s "$RUNNER_TEMP/bytes-proof-chains.json"
+      - name: Keep the record of the bound chains
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-line-bytes-action-graph
-          path: ${{ runner.temp }}/bytes-graph.json.gz
+          name: fang-line-bytes-proof-chains
+          path: ${{ runner.temp }}/bytes-proof-chains.json
           if-no-files-found: error
       - name: Build both verdicts of that graph and run their tests
         run: |
