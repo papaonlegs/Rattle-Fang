@@ -1,0 +1,107 @@
+name: Fang request-head lines
+
+on:
+  pull_request:
+    paths:
+      - 'src/protocol/head_lines.rt'
+      - 'src/protocol.rt'
+      - 'src/lib.rt'
+      - 'proofs/**'
+      - 'specs/**'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+      - 'BUILD.bazel'
+      - 'tests/BUILD.bazel'
+      - 'tests/check_head_lines_proofs.py'
+      - '.github/workflows/head-lines.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  negative-proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check production theorem and typing chain
+        run: |
+          set -euo pipefail
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:fang
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=text \
+            'mnemonic("RattleTheorem", outputs(".*/fang[.]tests[.]theorem", deps(//:fang)))' > "$RUNNER_TEMP/lines-theorem.txt"
+          test "$(grep -Ec '^[[:space:]]*Target: ' "$RUNNER_TEMP/lines-theorem.txt")" = 1
+          grep -E '^[[:space:]]*Target: //:fang[.]tests$' "$RUNNER_TEMP/lines-theorem.txt"
+          # The pinned rule builds a separate theorem with tests. The
+          # production shared library's typing action reads fang.theorem,
+          # not fang.tests.theorem. Check both actual theorem producers.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=text \
+            'mnemonic("RattleTheorem", outputs(".*/fang[.]theorem", deps(//:fang)))' > "$RUNNER_TEMP/lines-production-theorem.txt"
+          test "$(grep -Ec '^[[:space:]]*Target: ' "$RUNNER_TEMP/lines-production-theorem.txt")" = 1
+          grep -E '^[[:space:]]*Target: //:fang$' "$RUNNER_TEMP/lines-production-theorem.txt"
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=text \
+            'mnemonic("RattleTyping", outputs(".*/fang[.]typing", inputs(".*/fang[.]theorem", deps(//:fang))))' > "$RUNNER_TEMP/lines-typing.txt"
+          test "$(grep -Ec '^[[:space:]]*Target: ' "$RUNNER_TEMP/lines-typing.txt")" = 1
+          grep -E '^[[:space:]]*Target: //:fang$' "$RUNNER_TEMP/lines-typing.txt"
+      - name: Check the no-fallback verdicts of the root harness and the production exchange
+        run: |
+          set -euo pipefail
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --test_output=all //:protocol_test //tests:exchange_loopback_test
+          # At this compiler pin, native verdicts with no declared axioms
+          # do not emit an axiom ledger. Inspect the actual actions and every
+          # command argument, instead of treating a missing file as evidence.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'mnemonic("RattleVerdict", outputs(".*/protocol_test_harness[.]verdict", inputs(".*/fang[.]tests[.]linked-theorem", deps(//:protocol_test))))' > "$RUNNER_TEMP/lines-verdict.json"
+          python3 -I tests/check_head_lines_proofs.py --verdict-action "$RUNNER_TEMP/lines-verdict.json"
+          if test -e bazel-bin/protocol_test_harness.verdict.axioms; then
+            test -f bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -s bazel-bin/protocol_test_harness.verdict.axioms
+          fi
+          # The exchange program serves real connections with the production
+          # library: its verdict reads the typing of //:fang, which the step
+          # above ties to fang.theorem.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'mnemonic("RattleVerdict", outputs(".*/exchange_loopback[.]verdict", inputs(".*/fang[.]typing", deps(//tests:exchange_loopback_test))))' > "$RUNNER_TEMP/lines-production-verdict.json"
+          python3 -I tests/check_head_lines_proofs.py --production-verdict-action "$RUNNER_TEMP/lines-production-verdict.json"
+          if test -e bazel-bin/tests/exchange_loopback.verdict.axioms; then
+            test -f bazel-bin/tests/exchange_loopback.verdict.axioms
+            test ! -s bazel-bin/tests/exchange_loopback.verdict.axioms
+          fi
+      - name: Reject planted production semantic defects
+        run: python3 -I tests/check_head_lines_proofs.py
