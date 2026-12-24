@@ -5,10 +5,13 @@ from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Sequences.Search use AllBefore, AllFrom
 from Rattle.fang.crate.given use
     content_length-decode-given, protocol-edges-split_once-given, protocol-edges-trim_end-given,
-    protocol-edges-trim_start-given, protocol-line_bytes-field_value-given,
-    protocol-line_bytes-method_token-given, protocol-line_bytes-target-given
+    protocol-edges-trim_start-given, protocol-host-name-given, protocol-line_bytes-field_value-given,
+    protocol-line_bytes-method_token-given, protocol-line_bytes-target-given,
+    protocol-transfer-ends_in_chunked-given
 from Rattle.fang.specs.Edges use NoDelimiter, ows
+from Rattle.fang.specs.Host use labels, name
 from Rattle.fang.specs.LineBytes use field_value, scan, target, token_bytes
+from Rattle.fang.specs.Transfer use list, scan as coding_scan
 from Rattle.fang.specs use capped_decimal
 from Rattle.fang.types use MAX_STREAM_LIMIT
 from native.List use length
@@ -59,4 +62,16 @@ abbrev pub protocol-line_bytes-target {𝓁} : protocol-line_bytes-target-given 
 protocol-line_bytes-target = record {
   loop-byte = λ now.
       (now.digits ≤ 2) × (scan now.digits now.byte-iterator ≡ target now.raw.now);
+}
+
+abbrev pub protocol-host-name {𝓁} : protocol-host-name-given {𝓁, _}
+protocol-host-name = record {
+  loop-byte = λ now.
+      (now.count ≤ 63) × (labels now.count now.complete now.byte-iterator ≡ name now.bytes.now);
+}
+
+abbrev pub protocol-transfer-ends_in_chunked {𝓁} : protocol-transfer-ends_in_chunked-given {𝓁, _}
+protocol-transfer-ends_in_chunked = record {
+  loop-byte = λ now.
+      coding_scan now.position now.byte-iterator ≡ list now.text.now;
 }

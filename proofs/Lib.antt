@@ -5,6 +5,8 @@ pub mod Edges
 pub mod Framing
 pub mod LineBytes
 pub mod HeadLines
+pub mod Host
+pub mod Transfer
 
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
@@ -21,10 +23,12 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_t
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-host-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-line_bytes-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-head_lines-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 
+pub ruleset protocol-transfer-default_tactic = (auto, get_elem?-eq-none)
 pub ruleset protocol-edges-default_tactic = (auto, get_elem?-eq-none)
 
 pub buffered_partition {ℓ} : {A : Type ℓ} (start count : ℕ) (buf : List A)

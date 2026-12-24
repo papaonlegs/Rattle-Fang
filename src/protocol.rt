@@ -2,15 +2,20 @@ mod chunk_data;
 mod edges;
 mod framing;
 mod head_lines;
+mod host;
 mod line_bytes;
 mod multipart;
+mod transfer;
 
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
 use self::edges::{ows, split_once};
-use self::framing::{Coding, Field, Fields, Name, Verdict};
+#[cfg(test)]
+use self::framing::Coding;
+use self::framing::{Field, Fields, Name, Verdict};
 use self::head_lines::{Lines, Step};
 use self::line_bytes::{field_value, token};
+use self::transfer::transfer_coding;
 use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonObject, JsonRecordError, JsonText, JsonTree,
     RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
@@ -23,6 +28,7 @@ use std::time::{Duration, Instant};
 
 pub(super) use self::edges::trim_ows;
 pub(super) use self::head_lines::LINE_LIMIT;
+pub(super) use self::host::valid_host;
 pub(super) use self::line_bytes::{method_token, routed_method, target};
 const PAIR_LIMIT: usize = 32;
 const COOKIE_LIMIT: usize = 64;
@@ -958,36 +964,6 @@ impl<'a> WireCursor<'a> {
     }
 }
 
-fn transfer_coding(value: &[u8]) -> Option<Coding> {
-    let mut c = WireCursor { bytes: trim_ows(value), pos: 0 };
-    let mut single = true;
-    loop {
-        let start = c.pos;
-        if !c.name() { return None; }
-        let chunked = c.bytes[start..c.pos].eq_ignore_ascii_case(b"chunked");
-        c.space();
-        if chunked {
-            if c.pos != c.bytes.len() { return None; }
-            return Some(if single { Coding::Chunked } else { Coding::Unsupported });
-        }
-        while c.take(b';') {
-            c.space();
-            if !c.name() { return None; }
-            c.space();
-            if !c.take(b'=') { return None; }
-            c.space();
-            if !c.value() { return None; }
-            c.space();
-        }
-        // A request without final chunked framing has no supported message
-        // boundary and is malformed, even when its coding syntax is valid.
-        if c.pos == c.bytes.len() { return None; }
-        if !c.take(b',') { return None; }
-        c.space();
-        single = false;
-    }
-}
-
 const CHUNK_LINE_LIMIT: usize = 1024;
 const CHUNK_OVERHEAD_LIMIT: usize = 65536;
 /// Bodies that are allowed to be large may use one framing byte for this many body bytes.
@@ -1067,55 +1043,6 @@ impl Chunks {
         }
         Ok(false)
     }
-}
-
-pub(super) fn valid_host(value: &[u8]) -> bool {
-    let value = trim_ows(value);
-    if value.is_empty() { return false; }
-
-    let mut separator = value.len();
-    for (i, &b) in value.iter().enumerate() {
-        if b == b':' {
-            if separator != value.len() { return false; }
-            separator = i;
-        }
-    }
-
-    let name = &value[..separator];
-    if name.is_empty() || name.len() > 253 { return false; }
-    if separator < value.len() {
-        let port = &value[separator + 1..];
-        if port.is_empty() { return false; }
-
-        let mut first_nonzero = 0;
-        while first_nonzero < port.len() && port[first_nonzero] == b'0' {
-            first_nonzero += 1;
-        }
-        let significant = &port[first_nonzero..];
-        if significant.len() > 5 { return false; }
-        if significant.len() == 5 {
-            let maximum = b"65535";
-            for i in 0..5 {
-                if significant[i] < maximum[i] { break; }
-                if significant[i] > maximum[i] { return false; }
-            }
-        }
-        if !port.iter().all(|b| b.is_ascii_digit()) { return false; }
-    }
-
-    let mut label_start = 0;
-    for i in 0..=name.len() {
-        if i != name.len() && name[i] != b'.' { continue; }
-        let label = &name[label_start..i];
-        if label.is_empty() || label.len() > 63
-            || !label[0].is_ascii_alphanumeric()
-            || !label[label.len() - 1].is_ascii_alphanumeric()
-            || !label.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
-            return false;
-        }
-        label_start = i + 1;
-    }
-    true
 }
 
 impl Fields {
@@ -2198,6 +2125,103 @@ fn field_value_bytes() {
         Progress::Complete(Version::V11, _)));
     assert!(matches!(parse(b"GET / HTTP/1.0\r\nContent-Length:0 0\r\n\r\n"), Progress::Reject(_)));
     assert!(matches!(parse(b"GET / HTTP/1.0\r\nContent-Length:0\t0\r\n\r\n"), Progress::Reject(_)));
+}
+
+#[test]
+fn host_label_edges_and_decimal_ports_keep_their_own_grammar() {
+    for byte in 0..=u8::MAX {
+        let edge = byte.is_ascii_alphanumeric();
+        assert_eq!(valid_host(&[b'a', b'.', byte, b'b']), edge);
+        assert_eq!(valid_host(&[b'a', byte, b'.', b'b']), edge);
+        assert_eq!(valid_host(&[b'a', byte, b'b']), edge || byte == b'-' || byte == b'.');
+        assert_eq!(valid_host(&[b'a', b':', b'0', byte, b'0']), byte.is_ascii_digit());
+    }
+    let mut padded = b"\t a--b.x:".to_vec();
+    padded.extend_from_slice(&vec![b'0'; 8000]);
+    let suffixes: &[(&[u8], bool)] = &[
+        (b"\t", true), (b"65535 \t", true), (b"65536", false), (b"655350", false),
+        (b"0:1", false), (b"0 0", false), (b"-1", false), (b"1099511627776", false),
+    ];
+    for &(suffix, valid) in suffixes {
+        let mut host = padded.clone();
+        host.extend_from_slice(suffix);
+        assert_eq!(valid_host(&host), valid);
+        let mut head = b"GET / HTTP/1.1\r\nHost:".to_vec();
+        head.extend_from_slice(&host);
+        head.extend_from_slice(b"\r\n\r\n");
+        let decision = parse_head(&head, true, false).0;
+        if valid {
+            assert!(matches!(decision, Progress::Complete(Version::V11, _)));
+        } else {
+            assert!(matches!(decision, Progress::Reject(false)));
+        }
+    }
+}
+
+#[test]
+fn only_a_single_bare_chunked_coding_reaches_dispatch() {
+    for mask in 0u8..128 {
+        let mut word = b"chunked".to_vec();
+        for i in 0..7 {
+            if mask & (1 << i) != 0 { word[i] = word[i].to_ascii_uppercase(); }
+        }
+        let mut value = b" \t".to_vec();
+        value.extend_from_slice(&word);
+        value.extend_from_slice(b"\t ");
+        assert!(matches!(transfer_coding(&value), Some(Coding::Chunked)));
+        let mut head = b"POST / HTTP/1.1\r\nHost:a\r\nTransfer-Encoding:".to_vec();
+        head.extend_from_slice(&value);
+        head.extend_from_slice(b"\r\n\r\n");
+        let (decision, parsed) = parse_head(&head, true, false);
+        assert!(matches!(decision, Progress::Complete(Version::V11, _)));
+        assert!(parsed.chunked());
+
+        let mut list = b"gzip \t; mode = \"a,\\\";b\"; level=1 , ".to_vec();
+        list.extend_from_slice(&value);
+        assert!(matches!(transfer_coding(&list), Some(Coding::Unsupported)));
+        value.extend_from_slice(b", chunked");
+        assert!(transfer_coding(&value).is_none());
+    }
+    let unsupported: &[&[u8]] = &[b"xchunked,chunked", b"chunkedx,chunked", b"chunk, chunked",
+        b"x;chunked=chunked,chunked", b"x;k=\"\",y,chunked", b"x;k=\"\\\\\",chunked"];
+    for &value in unsupported {
+        assert!(matches!(transfer_coding(value), Some(Coding::Unsupported)));
+    }
+    let malformed: &[&[u8]] = &[b"", b"gzip", b",chunked", b"gzip,,chunked", b"gzip,chunked,",
+        b"chunked;a=b", b"CHUNKED ;a=b,chunked", b"x;=v,chunked", b"x;k,chunked",
+        b"x;k=,chunked", b"x;k=v v,chunked", b"x;k=\"v\"v,chunked", b"x;k=\"a,chunked",
+        b"x;k=\"a\\", b"gzip, chunkedx", b"gzip, xchunked", b"gzip, chunk ed"];
+    for &value in malformed {
+        assert!(transfer_coding(value).is_none());
+    }
+}
+
+#[test]
+fn quoted_coding_bytes_pass_the_field_filter_before_the_list_parser() {
+    for escaped in [false, true] {
+        for byte in 0..=u8::MAX {
+            let mut value = b"x;k=\"".to_vec();
+            if escaped { value.push(b'\\'); }
+            value.push(byte);
+            value.extend_from_slice(b"\",chunked");
+            let text = byte == 9 || (byte >= 32 && byte != 127);
+            let valid = text && (escaped || (byte != b'"' && byte != b'\\'));
+            if valid {
+                assert!(matches!(transfer_coding(&value), Some(Coding::Unsupported)));
+            } else {
+                assert!(transfer_coding(&value).is_none());
+            }
+            let mut head = b"POST / HTTP/1.1\r\nHost:a\r\nTransfer-Encoding:".to_vec();
+            head.extend_from_slice(&value);
+            head.extend_from_slice(b"\r\n\r\n");
+            let decision = parse_head(&head, true, false).0;
+            if valid && byte < 127 {
+                assert!(matches!(decision, Progress::Unsupported(false)));
+            } else {
+                assert!(matches!(decision, Progress::Reject(false)));
+            }
+        }
+    }
 }
 
 #[test]

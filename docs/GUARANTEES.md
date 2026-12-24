@@ -57,7 +57,7 @@ The state type holds one length or one coding list, so no value of it holds both
 | `proceeding_head_is_supported` | A head that proceeds without an upgrade has no Upgrade field, and its coding list, if any, is `chunked` alone. |
 | `unsupported_head_has_another_coding` | The unsupported verdict is given only for one accepted coding list that names another coding before the final `chunked`. |
 
-"A valid value", "decoded" and "accepted" refer to what the caller passes to `admit`: the results of `valid_host`, `framing::content_length` and `transfer_coding`. The grammar of the first and the last is tested, not proved.
+"A valid value", "decoded" and "accepted" refer to what the caller passes to `admit`: the results of `valid_host`, `framing::content_length` and `transfer_coding`. The [Host and transfer-coding contracts](#host-and-transfer-coding-values) specify the first and last of those results.
 
 The theorems concern the specification functions, which the contracts tie to the production helpers. They do not cover the callers: that `Fields::accept` and `Head::push`, which are in the Rust dialect, apply the helpers once to each field line, in order and under one policy, and act on the result is tested, not proved. Field-line syntax, whitespace trimming, line endings, head limits and body reading are outside these contracts. The protocol test `every_head_of_up_to_three_fields_follows_the_framing_rules` therefore sends every sequence of up to three field lines, drawn from 13 valid and invalid lines, through `Head::push` byte by byte, as routed and unrouted heads, with and without upgrades, as HTTP/1.0 and HTTP/1.1, and with GET, POST and HEAD. It compares each result with the rules stated as counts over the whole head. Three further tests cover letter case and near-miss field names, the line at which each refusal is answered, and the order, spelling and trimming of the admitted fields. These are finite tests. Verification requires the proof-enabled Fang build and protocol tests on the exact head; the historical jobs above predate these contracts.
 
@@ -106,9 +106,25 @@ The [byte predicates](../src/protocol/line_bytes.rt) and [slice operations](../s
 
 [LineBytes.antt](../specs/LineBytes.antt) specifies the byte alphabets and a scanner that counts missing hex digits. The [target lemmas](../proofs/LineBytes.antt) relate it in both directions to a slash followed by literals and whole escapes. [Edges.antt](../specs/Edges.antt) uses the library’s leading and trailing slice relations. The [reconstruction lemmas](../proofs/Edges.antt) put the original bytes back together after trimming or splitting. The `exact_request_line` lemma reconstructs the entire accepted line from the returned method, target and version flag. The two cuts are at the first spaces and the suffix must match a complete version word, so extra spaces and fourth words fail.
 
-The [caller](../src/protocol.rt) copies the method and target, maps the version flag to the enum and appends each admitted field once. These caller decisions and copies have finite test coverage, including all 256 bytes in a method and field name, all 65,536 candidate escape pairs in both a path and a query, malformed words, a `CONNECT` field, a missing colon and duplicate mixed-case field names with different padding. The Host and transfer-coding grammars, allocator and transport remain outside these contracts.
+The [caller](../src/protocol.rt) copies the method and target, maps the version flag to the enum and appends each admitted field once. These caller decisions and copies have finite test coverage, including all 256 bytes in a method and field name, all 65,536 candidate escape pairs in both a path and a query, malformed words, a `CONNECT` field, a missing colon and duplicate mixed-case field names with different padding. The allocator and transport remain outside these contracts.
 
 Verification requires a proof-enabled build and protocol and exchange tests at the proposed revision. No earlier run establishes these contracts.
+
+### Host and transfer-coding values
+
+[Host validation](../src/protocol/host.rt) and [transfer-coding selection](../src/protocol/transfer.rt) take the field value before trimming. The [edge contracts](../specs/Edges.antt) specify the exact text left after removing space and horizontal tab at both ends.
+
+| Helper | Contract |
+| --- | --- |
+| `valid_host` | Check the trimmed name, then the entire suffix after the first colon if present. A second colon fails the decimal check. |
+| `name` | At most 253 bytes, split at dots. Each label has 1 to 63 ASCII letters, digits or hyphens. The first and last bytes must be letters or digits. |
+| `port` | One or more decimal digits with natural value at most 65,535, including zero and leading zeroes. The [capped decoder](../src/content_length.rt) saturates above that range and checks every digit. |
+| `transfer_coding` | Return `Chunked` precisely for the whole trimmed token `chunked` in any ASCII letter case. For other values, return `Unsupported` when the list scanner accepts and `None` otherwise. |
+| `ends_in_chunked` | Consume one byte per step until a transition fails or the input ends. The [list grammar](../specs/Transfer.antt) requires nonempty coding names and parameter keys, an equals sign, and a token or closed quoted value for each parameter. Only a complete final bare `chunked` can end the list. |
+
+The [Host specification](../specs/Host.antt) counts bytes in a label and records whether the current byte can end it. The [Host lemmas](../proofs/Host.antt) separate the two sides of any dot, bound an undotted label, check the endpoints and relate the [port predicate](../specs/Lib.antt) to unbounded decimal arithmetic. The [coding lemmas](../proofs/Transfer.antt) separate the supported token from other scanner outcomes and cover separators after `chunked`, trailing whitespace and an escaped quote. Inside a quoted value the scanner permits high bytes. The HTTP/1 field-value check rejects them before the scanner runs.
+
+The [protocol tests](../src/protocol.rt) exercise all 256 bytes at label edges, inside a label and in a port, long zero prefixes, all 128 letter cases of `chunked`, quotes, escapes and malformed separators. They check the caller’s decisions separately. The shared `WireCursor` for chunk extensions and multipart data, the stricter CORS port rule, the separate HTTP/2 authority path and the transport remain outside these contracts. Verification requires the exact proposed revision, proof-enabled root build, protocol and loopback tests, consumer and paired benchmark.
 
 ## Root crate: tested behavior and remaining guarantees
 

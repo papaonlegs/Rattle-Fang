@@ -1,0 +1,48 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Text.Char use is_ascii_alphanumeric
+from Rattle.fang.specs use all_digits, decimal, port
+from Rattle.fang.specs.Host use labels, name
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌↔◌
+from std.Path use ◌≡◌
+
+pub exact_port : (text : List ℕ) → (port text ≡ true)
+    ↔ ((0 < length text) × (all_digits text ≡ true) × (decimal 0 text ≤ 65535))
+exact_port [] = grind
+exact_port (b ∷ rest) = grind
+
+pub name_bounds : (text : List ℕ) → name text ≡ true → (0 < length text) × (length text ≤ 253)
+name_bounds [] accepted = grind
+name_bounds (b ∷ rest) accepted = grind
+
+-- At every dot the two sides must each be complete. In particular a
+-- trailing dot and two consecutive dots cannot stand for empty labels.
+pub split_at_dot : (n : ℕ) (complete : Bool) (left right : List ℕ)
+    → labels n complete (left ++ (46 ∷ right)) ≡ (labels n complete left && labels 0 false right)
+split_at_dot n complete [] right = grind
+split_at_dot n complete (b ∷ rest) right =
+    grind (split_at_dot 0 false rest right, split_at_dot (n + 1) true rest right,
+        split_at_dot (n + 1) false rest right)
+
+pub first_byte : (b : ℕ) (rest : List ℕ)
+    → labels 0 false (b ∷ rest) ≡ true → is_ascii_alphanumeric b ≡ true
+first_byte b rest valid = grind
+
+pub last_byte : (n : ℕ) (complete : Bool) (left : List ℕ) (b : ℕ)
+    → labels n complete (left ++ (b ∷ [])) ≡ true → is_ascii_alphanumeric b ≡ true
+last_byte n complete [] b valid = grind
+last_byte n complete (x ∷ rest) b valid =
+    grind (last_byte 0 false rest b, last_byte (n + 1) true rest b, last_byte (n + 1) false rest b)
+
+abbrev pub undotted : List ℕ → Bool
+undotted [] = true
+undotted (b ∷ rest) = cond (eqb b 46) false (undotted rest)
+
+pub label_bound : (n : ℕ) (complete : Bool) (word : List ℕ)
+    → n ≤ 63 → undotted word ≡ true → labels n complete word ≡ true → n + length word ≤ 63
+label_bound n complete [] bounded single valid = grind
+label_bound n complete (b ∷ rest) bounded single valid =
+    grind (label_bound (n + 1) true rest, label_bound (n + 1) false rest)

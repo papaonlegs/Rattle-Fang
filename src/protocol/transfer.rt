@@ -1,0 +1,125 @@
+#![dialect(Rattle)]
+
+//! Request transfer codings. Only a single bare chunked coding can
+//! proceed. A well-formed list with earlier codings is unsupported.
+
+use super::edges::{ows, trim_ows};
+use super::framing::Coding;
+use super::line_bytes::token;
+
+#[derive(Clone, Copy)]
+enum Position {
+    BeforeCoding,
+    CodingName(u8),
+    AfterCoding,
+    AfterChunked,
+    BeforeKey,
+    Key,
+    AfterKey,
+    BeforeValue,
+    TokenValue,
+    Quoted,
+    Escaped,
+}
+
+/// Length of the matching prefix of "chunked". Eight means the entire
+/// word differs, even if a later suffix spells "chunked".
+#[total]
+fn advance(matched: u8, byte: u8) -> u8
+    ensures { result ≡ specs.transfer.advance matched byte }
+{
+    let word = b"chunked";
+    if matched >= 7 { return 8; }
+    if byte.to_ascii_lowercase() != word[matched as usize] { return 8; }
+    matched + 1
+}
+
+/// The next separator belongs to the list or to this coding's parameters.
+#[total]
+fn separator(byte: u8) -> Option<Position>
+    ensures { result ≡ specs.transfer.separator byte }
+{
+    if ows(byte) { return Some(Position::AfterCoding); }
+    if byte == b',' { return Some(Position::BeforeCoding); }
+    if byte == b';' { return Some(Position::BeforeKey); }
+    None
+}
+
+#[total]
+fn quoted(byte: u8, escaped: bool) -> Option<Position>
+    ensures { result ≡ specs.transfer.quoted byte escaped }
+{
+    if byte != b'\t' && (byte < b' ' || byte == 127) { return None; }
+    if escaped { return Some(Position::Quoted); }
+    if byte == b'"' { return Some(Position::AfterCoding); }
+    if byte == b'\\' { return Some(Position::Escaped); }
+    Some(Position::Quoted)
+}
+
+#[total]
+fn step(position: Position, byte: u8) -> Option<Position>
+    ensures { result ≡ specs.transfer.step position byte }
+{
+    match position {
+        Position::BeforeCoding => {
+            if ows(byte) { return Some(position); }
+            if token(byte) { return Some(Position::CodingName(advance(0, byte))); }
+        }
+        Position::CodingName(matched) => {
+            if token(byte) { return Some(Position::CodingName(advance(matched, byte))); }
+            if matched != 7 { return separator(byte); }
+            if ows(byte) { return Some(Position::AfterChunked); }
+        }
+        Position::AfterCoding => return separator(byte),
+        Position::AfterChunked => {
+            if ows(byte) { return Some(position); }
+        }
+        Position::BeforeKey => {
+            if ows(byte) { return Some(position); }
+            if token(byte) { return Some(Position::Key); }
+        }
+        Position::Key => {
+            if token(byte) { return Some(position); }
+            if ows(byte) { return Some(Position::AfterKey); }
+            if byte == b'=' { return Some(Position::BeforeValue); }
+        }
+        Position::AfterKey => {
+            if ows(byte) { return Some(position); }
+            if byte == b'=' { return Some(Position::BeforeValue); }
+        }
+        Position::BeforeValue => {
+            if ows(byte) { return Some(position); }
+            if byte == b'"' { return Some(Position::Quoted); }
+            if token(byte) { return Some(Position::TokenValue); }
+        }
+        Position::TokenValue => {
+            if token(byte) { return Some(position); }
+            return separator(byte);
+        }
+        Position::Quoted => return quoted(byte, false),
+        Position::Escaped => return quoted(byte, true),
+    }
+    None
+}
+
+#[total]
+fn ends_in_chunked(text: &[u8]) -> bool
+    ensures { result ≡ specs.transfer.list text.now }
+{
+    let mut position = Position::BeforeCoding;
+    for &byte in text {
+        let Some(next) = step(position, byte) else { return false; };
+        position = next;
+    }
+    matches!(position, Position::CodingName(7) | Position::AfterChunked)
+}
+
+#[total]
+pub(super) fn transfer_coding(value: &[u8]) -> Option<Coding>
+    ensures { specs.transfer.Checked value.now result }
+{
+    let text = trim_ows(value);
+    if text.eq_ignore_ascii_case(b"chunked") { return Some(Coding::Chunked); }
+    if ends_in_chunked(text) { return Some(Coding::Unsupported); }
+    None
+}

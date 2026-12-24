@@ -1,0 +1,32 @@
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.core.specs.Text.Char use is_ascii_alphanumeric
+from Rattle.fang.specs.Edges use Cut, NoDelimiter, Trimmed
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- Count the bytes since the last dot. Only a letter or digit may end a label.
+abbrev pub labels : ℕ → Bool → List ℕ → Bool
+labels count complete [] = complete
+labels count complete (b ∷ rest) =
+    cond (eqb b 46)
+        (cond complete (labels 0 false rest) false)
+        (cond (ltb count 63)
+            (cond (is_ascii_alphanumeric b) (labels (count + 1) true rest)
+                (cond (eqb b 45 && not (eqb count 0)) (labels (count + 1) false rest) false))
+            false)
+
+abbrev pub name : List ℕ → Bool
+name text = leb (length text) 253 && labels 0 false text
+
+-- Each verdict refers to the entire trimmed text. A second colon falls
+-- inside the required decimal suffix.
+abbrev pub Checked : (List ℕ → Bool) → List ℕ → Bool → Type 0
+Checked port value result =
+    (text : List ℕ) × Trimmed value text
+    × ((NoDelimiter text 58 (length text) × (result ≡ name text))
+        ⊎ ((domain : List ℕ) × (number : List ℕ) × Cut text 58 domain number
+            × (result ≡ (name domain && port number))))

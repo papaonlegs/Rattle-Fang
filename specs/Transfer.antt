@@ -1,0 +1,84 @@
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.core.specs.Text.Char use to_ascii_lowercase
+from Rattle.fang.specs.Edges use Trimmed, ows
+from Rattle.fang.specs.Framing use Named
+from Rattle.fang.specs.LineBytes use token
+from Rattle.fang.types use protocol-framing-Coding as Coding, protocol-transfer-Position as Position
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- A mismatch stays a mismatch until the next coding. A longer word
+-- beginning with the seven letters does not count as chunked.
+abbrev pub advance : ℕ → ℕ → ℕ
+advance n b =
+    elim (get_elem? (bytes "chunked") n) [
+        none ↦ 8
+      | some c ↦ cond (eqb (to_ascii_lowercase b) c) (n + 1) 8
+    ]
+
+abbrev pub separator : ℕ → Option Position
+separator b =
+    cond (ows b) (Some Position.AfterCoding)
+        (cond (eqb b 44) (Some Position.BeforeCoding)
+            (cond (eqb b 59) (Some Position.BeforeKey) None))
+
+abbrev pub quoted : ℕ → Bool → Option Position
+quoted b escaped =
+    cond (eqb b 9 || (not (ltb b 32) && not (eqb b 127)))
+        (cond escaped (Some Position.Quoted)
+            (cond (eqb b 34) (Some Position.AfterCoding)
+                (cond (eqb b 92) (Some Position.Escaped) (Some Position.Quoted))))
+        None
+
+abbrev pub after_chunked : ℕ → Option Position
+after_chunked b = cond (ows b) (Some Position.AfterChunked) None
+
+abbrev pub after_key : ℕ → Option Position
+after_key b = cond (ows b) (Some Position.AfterKey) (cond (eqb b 61) (Some Position.BeforeValue) None)
+
+abbrev pub step : Position → ℕ → Option Position
+step Position.BeforeCoding b =
+    cond (ows b) (Some Position.BeforeCoding)
+        (cond (token b) (Some (Position.CodingName (advance 0 b))) None)
+step (Position.CodingName n) b =
+    cond (token b) (Some (Position.CodingName (advance n b)))
+        (cond (eqb n 7) (after_chunked b) (separator b))
+step Position.AfterCoding b = separator b
+step Position.AfterChunked b = after_chunked b
+step Position.BeforeKey b =
+    cond (ows b) (Some Position.BeforeKey) (cond (token b) (Some Position.Key) None)
+step Position.Key b = cond (token b) (Some Position.Key) (after_key b)
+step Position.AfterKey b = after_key b
+step Position.BeforeValue b =
+    cond (ows b) (Some Position.BeforeValue)
+        (cond (eqb b 34) (Some Position.Quoted) (cond (token b) (Some Position.TokenValue) None))
+step Position.TokenValue b = cond (token b) (Some Position.TokenValue) (separator b)
+step Position.Quoted b = quoted b false
+step Position.Escaped b = quoted b true
+
+abbrev pub finish : Position → Bool
+finish (Position.CodingName n) = eqb n 7
+finish Position.AfterChunked = true
+finish _ = false
+
+abbrev pub scan : Position → List ℕ → Bool
+scan state [] = finish state
+scan state (b ∷ rest) = elim (step state b) [ None ↦ false | Some next ↦ scan next rest ]
+
+abbrev pub list : List ℕ → Bool
+list text = scan Position.BeforeCoding text
+
+-- The supported case compares the entire trimmed value. All other
+-- values must pass the complete list grammar to count as unsupported.
+abbrev pub Checked : List ℕ → Option Coding → Type 0
+Checked raw result =
+    (text : List ℕ) × Trimmed raw text × (single : Bool)
+    × (single ≡ true ↔ Named text "chunked")
+    × (result ≡ cond single (Some Coding.Chunked) (cond (list text) (Some Coding.Unsupported) None))

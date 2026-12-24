@@ -2,17 +2,21 @@ pub mod Edges
 pub mod Framing
 pub mod LineBytes
 pub mod HeadLines
+pub mod Host
+pub mod Transfer
 
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌
 from Rattle.fang.types use MAX_STREAM_LIMIT
 from RattleGenerated.Prelude use None, Option, Some
-from native.Bool use ltb
+from native.Bool use leb, ltb
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 pub use Rattle.fang.specs.Edges as edges
 pub use Rattle.fang.specs.Framing as framing
 pub use Rattle.fang.specs.LineBytes as line_bytes
 pub use Rattle.fang.specs.HeadLines as head_lines
+pub use Rattle.fang.specs.Host as host
+pub use Rattle.fang.specs.Transfer as transfer
 
 abbrev pub all_digits : List ℕ → Bool
 all_digits [] = true
@@ -31,3 +35,8 @@ capped_decimal cap size text = cond (all_digits text) (Some (min (decimal size t
 abbrev pub declared_length : List ℕ → Option ℕ
 declared_length [] = None
 declared_length (byte ∷ rest) = capped_decimal (MAX_STREAM_LIMIT + 1) 0 (byte ∷ rest)
+
+-- Ports use the full natural value, including any leading zeroes.
+abbrev pub port : List ℕ → Bool
+port [] = false
+port (b ∷ rest) = cond (all_digits (b ∷ rest)) (leb (decimal 0 (b ∷ rest)) 65535) false

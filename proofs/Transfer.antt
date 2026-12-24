@@ -1,0 +1,37 @@
+from Prim.Native.Nat use ℕ
+from Rattle.fang.specs.Edges use Trimmed, ows
+from Rattle.fang.specs.Framing use Named
+from Rattle.fang.specs.Transfer use Checked, list, scan
+from Rattle.fang.types use protocol-framing-Coding as Coding, protocol-transfer-Position as Position
+from RattleGenerated.Prelude use Some
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- The list recognizer cannot turn a coding chain into supported framing.
+pub supported : (raw : List ℕ) → Checked raw (Some Coding.Chunked)
+    → (text : List ℕ) × Trimmed raw text × Named text "chunked"
+supported raw checked = (checked.0, checked.1, checked.3.0 (grind only checked.4))
+
+pub unsupported : (raw : List ℕ) → Checked raw (Some Coding.Unsupported)
+    → (text : List ℕ) × Trimmed raw text × (list text ≡ true) × ¬ (Named text "chunked")
+unsupported raw checked = (checked.0, checked.1, grind (checked.3, checked.4))
+
+abbrev pub only_ows : List ℕ → Bool
+only_ows [] = true
+only_ows (b ∷ rest) = cond (ows b) (only_ows rest) false
+
+pub chunked_is_final : (rest : List ℕ)
+    → scan Position.AfterChunked rest ≡ only_ows rest
+chunked_is_final [] = grind
+chunked_is_final (b ∷ rest) = grind (chunked_is_final rest)
+
+pub no_separator_after_chunked : (rest : List ℕ)
+    → (scan (Position.CodingName 7) (44 ∷ rest) ≡ false)
+    × (scan (Position.CodingName 7) (59 ∷ rest) ≡ false)
+no_separator_after_chunked rest = grind
+
+-- A double quote after a backslash does not close the value.
+pub escaped_quote : (rest : List ℕ)
+    → scan Position.Quoted (92 ∷ 34 ∷ rest) ≡ scan Position.Quoted rest
+escaped_quote rest = grind

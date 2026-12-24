@@ -1,0 +1,50 @@
+#![dialect(Rattle)]
+
+//! Fang's ASCII host names and optional decimal ports. The HTTP/2 caller
+//! handles bracketed IPv6 addresses separately.
+
+use super::edges::{split_once, trim_ows};
+
+#[total]
+fn name(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.host.name bytes.now }
+{
+    if bytes.len() > 253 { return false; }
+    let mut count = 0u8;
+    let mut complete = false;
+    for &byte in bytes {
+        if byte == b'.' {
+            if !complete { return false; }
+            count = 0;
+            complete = false;
+        } else {
+            if count == 63 { return false; }
+            complete = byte.is_ascii_alphanumeric();
+            if !complete && (byte != b'-' || count == 0) { return false; }
+            count += 1;
+        }
+    }
+    complete
+}
+
+/// The decimal decoder saturates above the largest possible port. It
+/// accepts an empty sequence as zero, so check for a digit separately.
+#[total]
+fn port(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.port bytes.now }
+{
+    if bytes.is_empty() { return false; }
+    let Some(value) = crate::content_length::decode(bytes) else { return false; };
+    value <= 65535
+}
+
+#[total]
+pub(crate) fn valid_host(value: &[u8]) -> bool
+    ensures { specs.host.Checked specs.port value.now result }
+{
+    let text = trim_ows(value);
+    if let Some((domain, number)) = split_once(text, b':') {
+        return name(domain) && port(number);
+    }
+    name(text)
+}
