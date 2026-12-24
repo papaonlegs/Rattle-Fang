@@ -83,7 +83,7 @@ jobs:
       - name: Keep the record of the bound chains
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-field-fields-proof-chains
+          name: fang-field-lines-proof-chains
           path: ${{ runner.temp }}/fields-proof-chains.json
           if-no-files-found: error
       - name: Build both verdicts of that graph and run their tests
