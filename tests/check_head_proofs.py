@@ -187,6 +187,17 @@ def require_lemma(run, lemma, proofs):
     return ", ".join(sorted(rejecting))
 
 
+def function_body(source, function):
+    """The text of one function or method, so that an anchor can't match in another."""
+    name = function.rsplit("-", 1)[-1]
+    indent = "    " if function.startswith("impl-") else ""
+    parts = re.split(rf"(?m)^({indent}(?:pub\((?:crate|super)\) )?fn {name}\b.*\n)", source)
+    if len(parts) != 3:
+        raise AssertionError(f"expected one function {name}")
+    body, rest = parts[2].split(f"\n{indent}}}\n", 1)
+    return parts[0] + parts[1], body + "\n", f"{indent}}}\n" + rest
+
+
 def main():
     snapshot = subprocess.check_output(
         ["git", "archive", "HEAD", "--", *INPUTS], cwd=ROOT, timeout=60,
