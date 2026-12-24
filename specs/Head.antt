@@ -1,0 +1,108 @@
+-- One HTTP/1 request head, byte by byte: which line goes to which reader, under which policy, and what
+-- the reader of the head answers.
+from Prim.Native.Nat use ℕ
+from Rattle.fang.specs.FieldLines use Headers, Step
+from Rattle.fang.specs.Framing use finish
+from Rattle.fang.specs.Framing use start as no_fields
+from Rattle.fang.specs.HeadLines use apply, buffered, lines, verdict
+from Rattle.fang.specs.HeadLines use start as no_bytes
+from Rattle.fang.specs.LineBytes use Invalid, Words, same
+from Rattle.fang.types use protocol-framing-Fields as Fields, protocol-framing-Verdict as Verdict,
+    protocol-Head as Reader, protocol-Start as Start, protocol-head-Outcome as Outcome,
+    protocol-head_lines-Lines as Lines, protocol-head_lines-Step as Line
+from RattleGenerated.Prelude use None, Option, Some
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub is_get : List ℕ → Bool
+is_get method = same method [ b'G', b'E', b'T' ]
+
+abbrev pub is_head : List ℕ → Bool
+is_head method = same method [ b'H', b'E', b'A', b'D' ]
+
+abbrev pub head_only : Option Start → Bool
+head_only None = false
+head_only (Some start) = is_head start.method
+
+abbrev pub start : Bool → Reader
+start routed = record { lines = no_bytes; line = []; start = None; headers = []; fields = no_fields;
+    routed = routed; allow_upgrade = false }
+
+abbrev pub with_upgrade : Reader → Reader
+with_upgrade r = record r { allow_upgrade = true }
+
+-- After a decision the scanner has no byte left, so it refuses every later one.
+abbrev pub stopped : Lines → Lines
+stopped s = lines 0 s.line s.fields s.started s.blank s.carriage
+
+abbrev pub closed : Reader → Reader
+closed r = record r { lines = stopped r.lines }
+
+-- The request line in the buffer. An unrouted head takes GET only.
+abbrev pub Begin : Reader → Reader → Outcome → Type 0
+Begin r after out =
+    (Invalid r.line × (after ≡ closed r) × (out ≡ Outcome.Reject (head_only r.start)))
+    ⊎ ((method : List ℕ) × (target : List ℕ) × (http11 : Bool) × Words r.line method target http11
+        × cond (r.routed || is_get method)
+            ((after ≡ record r { start = Some (record { method = method; target = target; http11 = http11 }) })
+                × (out ≡ Outcome.More))
+            ((after ≡ closed r) × (out ≡ Outcome.Reject (is_head method))))
+
+-- A field line in the buffer, under the version of this head's own request line and the head's policy.
+abbrev pub FieldAfter : (List ℕ → Option ℕ) → (List ℕ → Bool) → Option Start → Reader → Reader → Outcome → Type 0
+FieldAfter _ _ None r after out = (after ≡ closed r) × (out ≡ Outcome.Reject false)
+FieldAfter decode port (Some s) r after out =
+    (next : Fields) × (stored : Headers) × (accepted : Bool)
+    × Step decode port r.line r.routed s.http11 r.allow_upgrade r.fields next r.headers stored accepted
+    × cond accepted
+        ((after ≡ record r { fields = next; headers = stored }) × (out ≡ Outcome.More))
+        ((after ≡ closed r) × (out ≡ Outcome.Reject (is_head s.method)))
+
+abbrev pub Field : (List ℕ → Option ℕ) → (List ℕ → Bool) → Reader → Reader → Outcome → Type 0
+Field decode port r after out = FieldAfter decode port r.start r after out
+
+abbrev pub answer : Bool → Verdict → Outcome
+answer head Verdict.Reject = Outcome.Reject head
+answer head Verdict.Unsupported = Outcome.Unsupported head
+answer _ Verdict.Upgrade = Outcome.Complete true
+answer _ Verdict.Proceed = Outcome.Complete false
+
+-- The empty line.
+abbrev pub ended : Option Start → Fields → Outcome
+ended None fields = Outcome.Reject false
+ended (Some s) fields = answer (is_head s.method) (finish s.http11 (is_get s.method) fields)
+
+abbrev pub End : Reader → Reader → Outcome → Type 0
+End r after out = (after ≡ closed r) × (out ≡ ended r.start r.fields)
+
+-- The scanner's own step comes first, so every reader sees the finished line and the advanced state.
+abbrev pub stepped : Line → Reader → ℕ → Reader
+stepped step r byte = record r { lines = apply step r.lines; line = buffered step r.lines r.line byte }
+
+abbrev pub Act : (List ℕ → Option ℕ) → (List ℕ → Bool) → Line → Reader → Reader → Outcome → Type 0
+Act _ _ Line.Keep r after out = (after ≡ r) × (out ≡ Outcome.More)
+Act _ _ Line.Hold r after out = (after ≡ r) × (out ≡ Outcome.More)
+Act _ _ Line.RequestLine r after out = Begin r after out
+Act decode port Line.Field r after out = Field decode port r after out
+Act _ _ Line.End r after out = End r after out
+Act _ _ Line.Reject r after out = (after ≡ closed r) × (out ≡ Outcome.Reject (head_only r.start))
+
+abbrev pub Push : (List ℕ → Option ℕ) → (List ℕ → Bool) → Reader → ℕ → Reader → Outcome → Type 0
+Push decode port r byte after out = Act decode port (verdict r.lines byte) (stepped (verdict r.lines byte) r byte) after out
+
+-- What follows a byte: `going` after a request for more, `done` after a completed head.
+abbrev pub Onward : Outcome → Type 0 → (Bool → Type 0) → Type 0
+Onward Outcome.More going _ = going
+Onward (Outcome.Complete upgrade) _ done = done upgrade
+Onward _ _ _ = true ≡ false
+
+-- One call for each byte, until a call completes the head and leaves the bytes `after`.
+abbrev pub Completes : (List ℕ → Option ℕ) → (List ℕ → Bool)
+    → Reader → List ℕ → List ℕ → Reader → Bool → Type 0
+Completes _ _ _ [] _ _ _ = true ≡ false
+Completes decode port r (byte ∷ wire) after last upgrade =
+    (next : Reader) × (out : Outcome) × Push decode port r byte next out
+    × Onward out (Completes decode port next wire after last upgrade)
+        (λ decided. (decided ≡ upgrade) × (wire ≡ after) × (next ≡ last))

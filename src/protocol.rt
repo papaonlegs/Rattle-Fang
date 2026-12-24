@@ -2,6 +2,7 @@ mod chunk_data;
 mod edges;
 mod field_lines;
 mod framing;
+mod head;
 mod head_lines;
 mod host;
 mod line_bytes;
@@ -12,9 +13,10 @@ pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
 use self::edges::ows;
 #[cfg(test)]
-use self::framing::Coding;
-use self::framing::{Fields, Verdict};
-use self::head_lines::{Lines, Step};
+use self::framing::{Coding, Verdict};
+use self::framing::Fields;
+use self::head::Outcome;
+use self::head_lines::Lines;
 use self::line_bytes::token;
 #[cfg(test)]
 use self::transfer::transfer_coding;
@@ -22,6 +24,7 @@ use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonOb
     RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
 use crate::{BodyReader, MAX_STREAM_LIMIT};
+use std::mem;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -132,10 +135,17 @@ impl Request {
         false
     }
 
+    #[cfg(test)]
     fn from_line(method: &[u8], target: &[u8]) -> Self {
         let path_end = target.iter().position(|b| *b == b'?').unwrap_or(target.len());
         Self { signal: Signal::default(), peer: None, client: None, method: method.to_vec(), target: target.to_vec(), path_end, captures: Vec::new(),
             headers: Vec::new(), body: Vec::new(), upgrade: false, http2: None }
+    }
+
+    fn from_head(start: Start, headers: Vec<(Vec<u8>, Vec<u8>)>, upgrade: bool) -> Self {
+        let path_end = start.target.iter().position(|b| *b == b'?').unwrap_or(start.target.len());
+        Self { signal: Signal::default(), peer: None, client: None, method: start.method, target: start.target, path_end,
+            captures: Vec::new(), headers, body: Vec::new(), upgrade, http2: None }
     }
 
     /// Internal transport bridge: HTTP/2 validates all field semantics and
@@ -920,6 +930,7 @@ pub(super) enum Version {
     V11,
 }
 
+#[cfg(test)]
 fn request_line(line: &[u8]) -> Option<(Version, Request)> {
     let (method, raw, http11) = line_bytes::words(line)?;
     let version = if http11 { Version::V11 } else { Version::V10 };
@@ -1057,12 +1068,21 @@ pub(super) enum Progress {
     Busy(bool),
 }
 
+/// What a valid request line says.
+struct Start {
+    method: Vec<u8>,
+    target: Vec<u8>,
+    http11: bool,
+}
+
+/// One HTTP/1 request head. Its checked reader is in `protocol::head`.
 pub(super) struct Head {
     lines: Lines,
     line: Vec<u8>,
-    request: Option<(Version, Request)>,
-    routed: bool,
+    start: Option<Start>,
+    headers: Vec<(Vec<u8>, Vec<u8>)>,
     fields: Fields,
+    routed: bool,
     allow_upgrade: bool,
 }
 
@@ -1084,52 +1104,18 @@ impl Head {
         true
     }
 
-    pub(super) fn new(routed: bool) -> Self {
-        Self { lines: Lines::new(), line: Vec::new(), request: None, routed, fields: Fields::new(), allow_upgrade: false }
-    }
-
-    pub(super) fn enable_upgrade(&mut self) { self.allow_upgrade = true; }
-
-    fn reject(&mut self) -> Progress {
-        self.lines.stop();
-        let is_head = self.request.as_ref()
-            .map(|(_, request)| request.method() == b"HEAD")
-            .unwrap_or(false);
-        Progress::Reject(is_head)
-    }
-
     /// Only `More` asks for another byte. After a decision, further pushes reject.
     pub(super) fn push(&mut self, b: u8) -> Progress {
-        match self.lines.step(&mut self.line, b) {
-            Step::Keep | Step::Hold => {}
-            Step::RequestLine => {
-                let Some(request) = request_line(&self.line) else { return self.reject() };
-                if !self.routed && request.1.method() != b"GET" {
-                    self.lines.stop();
-                    return Progress::Reject(request.1.method() == b"HEAD");
-                }
-                self.request = Some(request);
+        match self.advance(b) {
+            Outcome::More => Progress::More,
+            Outcome::Reject(is_head) => Progress::Reject(is_head),
+            Outcome::Unsupported(is_head) => Progress::Unsupported(is_head),
+            Outcome::Complete(upgrade) => {
+                let Some(start) = self.start.take() else { return Progress::Reject(false) };
+                let version = if start.http11 { Version::V11 } else { Version::V10 };
+                Progress::Complete(version, Request::from_head(start, mem::take(&mut self.headers), upgrade))
             }
-            Step::Field => {
-                let Some((version, request)) = self.request.as_mut() else { return self.reject() };
-                if !self.fields.accept(&self.line, &mut request.headers, self.routed, matches!(*version, Version::V11), self.allow_upgrade) {
-                    return self.reject();
-                }
-            }
-            Step::End => {
-                self.lines.stop();
-                let Some((version, mut request)) = self.request.take() else { return self.reject() };
-                match self.fields.finish(matches!(version, Version::V11), request.method() == b"GET") {
-                    Verdict::Reject => return Progress::Reject(request.method() == b"HEAD"),
-                    Verdict::Unsupported => return Progress::Unsupported(request.method() == b"HEAD"),
-                    Verdict::Upgrade => request.upgrade = true,
-                    Verdict::Proceed => {}
-                }
-                return Progress::Complete(version, request);
-            }
-            Step::Reject => return self.reject(),
         }
-        Progress::More
     }
 }
 
@@ -2095,6 +2081,35 @@ fn head_accepts_bounded_length_declarations() {
         Progress::TooLarge(false)));
     assert!(matches!(parse(b"GET / HTTP/1.0\r\nContent-Length:184467440737095516160\r\n\r\n"),
         Progress::TooLarge(false)));
+}
+
+/// The checked reader decides a head. Its caller moves the request line, the fields and the upgrade into the
+/// request and answers with the reader's version and flags.
+#[test]
+fn completed_head_keeps_its_line_fields_and_upgrade() {
+    let upgrade = b"GET /a/b?c=1&d HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nx-One: 1\r\n\r\n";
+    let Progress::Complete(Version::V11, request) = parse_head(upgrade, true, true).0 else { panic!("the upgrade is allowed") };
+    assert!(request.upgrade);
+    assert_eq!(request.method(), b"GET");
+    assert_eq!(request.path(), b"/a/b");
+    assert_eq!(request.target.as_slice(), b"/a/b?c=1&d".as_slice());
+    assert_eq!(request.headers, vec![
+        (b"Host".to_vec(), b"a".to_vec()),
+        (b"Upgrade".to_vec(), b"websocket".to_vec()),
+        (b"x-One".to_vec(), b"1".to_vec()),
+    ]);
+    let plain = b"DELETE /x&y HTTP/1.0\r\nA: b\r\n\r\n";
+    let Progress::Complete(Version::V10, request) = parse_head(plain, true, true).0 else { panic!("the head is valid") };
+    assert!(!request.upgrade);
+    assert_eq!(request.method(), b"DELETE");
+    assert_eq!(request.path(), b"/x&y");
+    assert_eq!(request.headers, vec![(b"A".to_vec(), b"b".to_vec())]);
+    // An unrouted head takes GET only. The flag of each refusal names HEAD.
+    assert!(matches!(parse_head(plain, false, true).0, Progress::Reject(false)));
+    assert!(matches!(parse_head(b"HEAD / HTTP/1.0\r\n", false, false).0, Progress::Reject(true)));
+    assert!(matches!(parse_head(b"HEAD / HTTP/1.1\r\n\r\n", true, false).0, Progress::Reject(true)));
+    let coded = b"HEAD / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
+    assert!(matches!(parse_head(coded, true, false).0, Progress::Unsupported(true)));
 }
 
 #[test]

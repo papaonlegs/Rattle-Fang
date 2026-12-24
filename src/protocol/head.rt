@@ -1,0 +1,133 @@
+#![dialect(Rattle)]
+
+//! Read an HTTP/1 request head: hand each line that the scanner completes to its own reader, once and
+//! in order, under one policy, and act on what they decide.
+
+use super::framing::{Fields, Verdict};
+use super::head_lines::{Lines, Step};
+use super::line_bytes::words;
+use super::{Head, Start};
+
+/// What one byte decides for the whole head.
+#[derive(Clone, Copy)]
+pub(super) enum Outcome {
+    More,
+    /// The head is complete. The flag says whether it is an upgrade.
+    Complete(bool),
+    /// The flag of a refusal says whether the method is `HEAD`.
+    Reject(bool),
+    Unsupported(bool),
+}
+
+#[total]
+fn is_get(method: &[u8]) -> bool
+    ensures { result ≡ specs.head.is_get method.now }
+{
+    method == b"GET".as_slice()
+}
+
+#[total]
+fn is_head(method: &[u8]) -> bool
+    ensures { result ≡ specs.head.is_head method.now }
+{
+    method == b"HEAD".as_slice()
+}
+
+impl Head {
+    #[total]
+    pub(crate) fn new(routed: bool) -> Head
+        ensures { result ≡ specs.head.start routed }
+    {
+        Head { lines: Lines::new(), line: Vec::new(), start: None, headers: Vec::new(), fields: Fields::new(),
+            routed, allow_upgrade: false }
+    }
+
+    #[total]
+    pub(crate) fn enable_upgrade(&mut self)
+        ensures { self.new ≡ specs.head.with_upgrade self.old }
+    {
+        self.allow_upgrade = true;
+    }
+
+    /// Whether the request line named `HEAD`. False before it is read.
+    #[total]
+    fn head_only(&self) -> bool
+        ensures { result ≡ specs.head.head_only self.now.start }
+    {
+        match &self.start {
+            Some(start) => is_head(&start.method),
+            None => false,
+        }
+    }
+
+    /// Take the request line in the buffer.
+    #[total]
+    fn begin(&mut self) -> Outcome
+        ensures { specs.head.Begin self.old self.new result }
+    {
+        let Some((method, target, http11)) = words(&self.line) else {
+            self.lines.stop();
+            return Outcome::Reject(self.head_only());
+        };
+        if !self.routed && !is_get(method) {
+            let head = is_head(method);
+            self.lines.stop();
+            return Outcome::Reject(head);
+        }
+        self.start = Some(Start { method: method.to_vec(), target: target.to_vec(), http11 });
+        Outcome::More
+    }
+
+    /// Take the field line in the buffer.
+    #[total]
+    fn field(&mut self) -> Outcome
+        ensures { specs.head.Field specs.declared_length specs.port self.old self.new result }
+    {
+        let http11 = match &self.start {
+            Some(start) => start.http11,
+            None => {
+                self.lines.stop();
+                return Outcome::Reject(false);
+            }
+        };
+        if self.fields.accept(&self.line, &mut self.headers, self.routed, http11, self.allow_upgrade) {
+            return Outcome::More;
+        }
+        self.lines.stop();
+        Outcome::Reject(self.head_only())
+    }
+
+    /// Decide at the empty line.
+    #[total]
+    fn finish(&mut self) -> Outcome
+        ensures { specs.head.End self.old self.new result }
+    {
+        self.lines.stop();
+        let Some(start) = &self.start else { return Outcome::Reject(false); };
+        let head = is_head(&start.method);
+        match self.fields.finish(start.http11, is_get(&start.method)) {
+            Verdict::Reject => Outcome::Reject(head),
+            Verdict::Unsupported => Outcome::Unsupported(head),
+            Verdict::Upgrade => Outcome::Complete(true),
+            Verdict::Proceed => Outcome::Complete(false),
+        }
+    }
+
+    /// Take one byte. Only `More` asks for another. After a decision, further bytes are refused.
+    #[total]
+    pub(super) fn advance(&mut self, byte: u8) -> Outcome
+        ensures { specs.head.Push specs.declared_length specs.port self.old byte self.new result }
+    {
+        match self.lines.step(&mut self.line, byte) {
+            Step::Keep => Outcome::More,
+            Step::Hold => Outcome::More,
+            Step::RequestLine => self.begin(),
+            Step::Field => self.field(),
+            Step::End => self.finish(),
+            Step::Reject => {
+                self.lines.stop();
+                Outcome::Reject(self.head_only())
+            }
+        }
+    }
+}

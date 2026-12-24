@@ -2,8 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Edges
+pub mod Determined
 pub mod FieldLines
 pub mod Framing
+pub mod Head
 pub mod LineBytes
 pub mod HeadLines
 pub mod Host
@@ -34,6 +36,7 @@ pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
 byte_copy = all_equal {R = Equal} same
 
 pub ruleset protocol-field_lines-default_tactic = (auto, byte_copy)
+pub ruleset protocol-head-default_tactic = (auto, byte_copy)
 pub ruleset protocol-transfer-default_tactic = (auto, get_elem?-eq-none)
 pub ruleset protocol-edges-default_tactic = (auto, get_elem?-eq-none)
 

@@ -34,7 +34,7 @@ The split-input protocol test retains one decoder across CR and LF and finishes 
 
 ### Request-head framing selection
 
-[`Fields::accept`](../src/protocol/field_lines.rt) checks the bytes of one field line, asks [`framing::classify`](../src/protocol/framing.rt) which rule the name selects, and passes what the value says to `Fields::admit`. `Head::push` asks `Fields::finish` at the empty line. Each helper of `protocol::framing` has an exact contract, for every input and without a precondition:
+[`Fields::accept`](../src/protocol/field_lines.rt) checks the bytes of one field line, asks [`framing::classify`](../src/protocol/framing.rt) which rule the name selects, and passes what the value says to `Fields::admit`. [`Head::advance`](../src/protocol/head.rt) asks `Fields::finish` at the empty line. Each helper of `protocol::framing` has an exact contract, for every input and without a precondition:
 
 | Helper | Contract |
 | --- | --- |
@@ -59,11 +59,11 @@ The state type holds one length or one coding list, so no value of it holds both
 
 "A valid value", "decoded" and "accepted" refer to what the caller passes to `admit`: the results of `valid_host`, `framing::content_length` and `transfer_coding`. The [Host and transfer-coding contracts](#host-and-transfer-coding-values) specify the first and last of those results.
 
-The [field-line contract](#field-lines-and-stored-headers) connects each call to `Fields::accept` to this framing fold. `Head::push` still has to pass each line once, with the right version and policy, and honor the final decision. The protocol test `every_head_of_up_to_three_fields_follows_the_framing_rules` sends every sequence of up to three field lines, drawn from 13 valid and invalid lines, through `Head::push` byte by byte, as routed and unrouted heads, with and without upgrades, as HTTP/1.0 and HTTP/1.1, and with GET, POST and HEAD. It compares each result with the rules stated as counts over the whole head. Three further tests cover letter case and near-miss field names, the line at which each refusal is answered, and the order, spelling and trimming of the admitted fields. These are finite tests. Verification requires the proof-enabled Fang build and protocol tests on the exact head; the historical jobs above predate these contracts.
+The [field-line contract](#field-lines-and-stored-headers) connects each call to `Fields::accept` to this framing fold. The [head contract](#whole-request-heads) covers passing each line once, under the right version and policy, and the final decision. The protocol test `every_head_of_up_to_three_fields_follows_the_framing_rules` sends every sequence of up to three field lines, drawn from 13 valid and invalid lines, through `Head::push` byte by byte, as routed and unrouted heads, with and without upgrades, as HTTP/1.0 and HTTP/1.1, and with GET, POST and HEAD. It compares each result with the rules stated as counts over the whole head. Three further tests cover letter case and near-miss field names, the line at which each refusal is answered, and the order, spelling and trimming of the admitted fields. These are finite tests. Verification requires the proof-enabled Fang build and protocol tests on the exact head; the historical jobs above predate these contracts.
 
 ### Request-head line discipline
 
-`Head::push` passes each byte of a request head to [`head_lines::Lines::step`](../src/protocol/head_lines.rt). This scanner fills the line buffer. At the end of a request or field line, `Head::push` gives the buffer to `request_line` or `Fields::accept`. The following contracts apply to every input without a precondition.
+[`Head::advance`](../src/protocol/head.rt) passes each byte of a request head to [`head_lines::Lines::step`](../src/protocol/head_lines.rt). This scanner fills the line buffer. At the end of a request or field line, the reader gives the buffer to `words` or `Fields::accept`. The following contracts apply to every input without a precondition.
 
 | Helper | Contract |
 | --- | --- |
@@ -82,7 +82,7 @@ The [field-line contract](#field-lines-and-stored-headers) connects each call to
 
 `head_is_its_lines`, `head_is_within_its_limits` and `rendered_lines_have_their_size` establish the shape and size of a taken head. `well_formed_head_is_taken` proves the converse. The limits appear in the theorems as numbers, so a change to `HEAD_LIMIT`, `LINE_LIMIT` or `HEADER_LIMIT` fails the proof until the statements change with it.
 
-The contracts tie the specification functions to the scanner. The theorems do not cover `Head::push` or its callers. [`read_head` and `testing::first_request`](../src/lib.rt) stop feeding bytes at the first decision other than `More`. At that decision `Head::push` calls `stop` so that a further push rejects. The [protocol tests](../src/protocol.rt) exercise the caller with finite inputs.
+The contracts tie the specification functions to the scanner. [Whole request heads](#whole-request-heads) connects them to the reader. [`read_head` and `testing::first_request`](../src/lib.rt) stop feeding bytes at the first decision other than `More`. At that decision the reader calls `stop` so that a further push rejects. The [protocol tests](../src/protocol.rt) exercise these callers with finite inputs.
 
 - `every_short_run_of_line_bytes_follows_the_line_rules` tries every sequence of up to nine tokens (`x:`, CR or LF) at the start of a head, after the bytes `GET / HTTP/1.0`, and after those bytes followed by CR LF. It compares the decision, its position and the completed request's fields with rules stated over whole lines. Cases include two completed fields.
 - `head_limits_count_every_byte` checks both sides of each limit and the position of the first rejection, including a request line or field that exceeds the byte budget before a line ending arrives.
@@ -106,7 +106,7 @@ The [byte predicates](../src/protocol/line_bytes.rt) and [slice operations](../s
 
 [LineBytes.antt](../specs/LineBytes.antt) specifies the byte alphabets and a scanner that counts missing hex digits. The [target lemmas](../proofs/LineBytes.antt) relate it in both directions to a slash followed by literals and whole escapes. [Edges.antt](../specs/Edges.antt) uses the library’s leading and trailing slice relations. The [reconstruction lemmas](../proofs/Edges.antt) put the original bytes back together after trimming or splitting. The `exact_request_line` lemma reconstructs the entire accepted line from the returned method, target and version flag. The two cuts are at the first spaces and the suffix must match a complete version word, so extra spaces and fourth words fail.
 
-The [caller](../src/protocol.rt) copies the method and target, maps the version flag to the enum and hands each field line to `Fields::accept`. These caller decisions and copies have finite test coverage, including all 256 bytes in a method and field name, all 65,536 candidate escape pairs in both a path and a query, malformed words, a `CONNECT` field, a missing colon and duplicate mixed-case field names with different padding. The allocator and transport remain outside these contracts.
+The [head reader](../src/protocol/head.rt) copies the method and target and hands each field line to `Fields::accept`, as [its contract](#whole-request-heads) states. [`Head::push`](../src/protocol.rt) maps the version flag to the enum and moves the copies into the request. The tests cover these steps on finite inputs, including all 256 bytes in a method and field name, all 65,536 candidate escape pairs in both a path and a query, malformed words, a `CONNECT` field, a missing colon and duplicate mixed-case field names with different padding. The allocator and transport remain outside these contracts.
 
 Verification requires a proof-enabled build and protocol and exchange tests at the proposed revision. No earlier run establishes these contracts.
 
@@ -132,7 +132,26 @@ The [protocol tests](../src/protocol.rt) exercise all 256 bytes at label edges, 
 
 The [transition](../specs/FieldLines.antt) relates the decision to the split, both byte checks and the result of `Fields::admit`. A refusal preserves both the framing state and the entire header list. A success appends one name and value. The [sequence theorem](../proofs/FieldLines.antt) relates a finite chain of successful transitions under one policy to the framing fold and the corresponding list of stored pairs. The previous headers remain a prefix. The theorem assumes that each call receives the preceding call’s output.
 
-Hosted verification is pending. The [caller tests](../src/protocol.rt) exercise HTTP/1.0 and HTTP/1.1, routing, duplicate names, padding and recovery of the field state after a refusal in isolation. The actual head scanner stops on refusal. The proof obligation for dispatching the right lines under the right policy in `Head::push` remains open.
+Hosted verification is pending. The [caller tests](../src/protocol.rt) exercise HTTP/1.0 and HTTP/1.1, routing, duplicate names, padding and recovery of the field state after a refusal in isolation. The actual head scanner stops on refusal. The [next section](#whole-request-heads) covers which lines reach this transition, and under which policy.
+
+## Whole request heads
+
+[`Head`](../src/protocol.rt) holds the scanner, the line buffer, the request line, the framing state and the headers of one HTTP/1 request head. [`Head::advance`](../specs/Head.antt) has an exact contract for every state and byte, without a precondition:
+
+- The scanner’s step comes first. A finished request line goes to `words`, a finished field line to `Fields::accept`, and the empty line to `Fields::finish`. No other step reads a line.
+- An unrouted head takes only `GET`. A field line is read under the version of the stored request line, and under the reader’s own routing and upgrade policy.
+- A refusal, an unsupported coding list or a completed head leaves the scanner no byte, so each later byte is refused. The flag of a refusal says whether the stored or refused request line names `HEAD`.
+
+[proofs/Head.antt](../proofs/Head.antt) follows these calls from the first byte. For every finite byte sequence, if the calls complete a head at some byte, `completed_head_is_its_lines` proves:
+
+- The bytes up to there are one whole head of the [line scanner](#request-head-line-discipline), so its line, size and field limits hold.
+- The first line is a valid request line that the policy permits, and the reader stores its method, target and version.
+- Every other line is admitted exactly once and in wire order. The stored headers are those lines’ names and trimmed values, and the framing state is their fold, so the [framing theorems](#request-head-framing-selection) apply.
+- The answer is the framing decision for that method, version and state, including whether the head is an upgrade.
+
+The theorem speaks about heads that complete. The contract covers each refusal one byte at a time, but no theorem yet says that every valid head within the limits completes. [`Head::push`](../src/protocol.rt) moves the result into a `Request`; that step, `read_head` and the transport are tested, not proved. A vector push may allocate and abort on heap exhaustion.
+
+Hosted verification is pending.
 
 ## Root crate: tested behavior and remaining guarantees
 

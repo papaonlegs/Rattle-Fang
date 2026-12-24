@@ -1,0 +1,112 @@
+-- One answer for each input: a cut, a trimmed value and the rule of a name are determined by the bytes.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Sequences.Search use AllBefore, AllFrom
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.fang.specs.Edges use Cut, Leading, NoDelimiter, Trailing, Trimmed, ows
+from Rattle.fang.specs.Framing use Classifies
+from Rattle.fang.types use protocol-framing-Name as Name
+from native.Bool use eqb, ltb
+from native.List use drop, drop_of_length-le, length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+true_not_false : true ≡ false → ⊥
+true_not_false wrong = grind only wrong
+
+pub no_delimiter_before : (bytes : List ℕ) (delimiter end i : ℕ)
+    → NoDelimiter bytes delimiter end
+    → HasAt bytes i delimiter
+    → end ≤ i
+no_delimiter_before bytes delimiter end i none found = compare (ltb i end) refl
+  where
+    compare : (less : Bool) → ltb i end ≡ less → end ≤ i
+    compare true less = absurd (grind only (none i delimiter (grind only less) found))
+    compare false more = grind only more
+
+pub cut_is_unique : (bytes : List ℕ) (delimiter : ℕ) (front back other rest : List ℕ)
+    → Cut bytes delimiter front back
+    → Cut bytes delimiter other rest
+    → (front ≡ other) × (back ≡ rest)
+cut_is_unique bytes delimiter front back other rest (i, _, before, here, first, second) (j, _, earlier, there, third, fourth) =
+    (first ∙ ap (λ n. take n bytes) same ∙ sym third, second ∙ ap (λ n. drop (n + 1) bytes) same ∙ sym fourth)
+  where
+    same : i ≡ j
+    same = omega only (no_delimiter_before bytes delimiter i j before there,
+        no_delimiter_before bytes delimiter j i earlier here)
+
+pub cut_has_its_delimiter {ℓ} : {A : Type ℓ} (bytes : List ℕ) (delimiter : ℕ) (front back : List ℕ)
+    → Cut bytes delimiter front back
+    → NoDelimiter bytes delimiter (length bytes)
+    → A
+cut_has_its_delimiter bytes delimiter front back (i, inside, _, here, _, _) none =
+    absurd (omega only (inside, no_delimiter_before bytes delimiter (length bytes) i none here))
+
+-- Whether a position holds a byte: the byte, or the end of the list.
+holds_or_ends : (bytes : List ℕ) (i : ℕ) → ((x : ℕ) × HasAt bytes i x) ⊎ (length bytes ≤ i)
+holds_or_ends [] i = inr (grind only)
+holds_or_ends (x ∷ bytes) zero = inl (x, refl)
+holds_or_ends (x ∷ bytes) (suc i) = further (holds_or_ends bytes i)
+  where
+    further : ((y : ℕ) × HasAt bytes i y) ⊎ (length bytes ≤ i)
+        → ((y : ℕ) × HasAt (x ∷ bytes) (suc i) y) ⊎ (length (x ∷ bytes) ≤ suc i)
+    further (inl (y, found)) = inl (y, found)
+    further (inr past) = inr (grind only past)
+
+-- Two ends of one run of padding differ only past the last byte.
+padding_ends_once : (bytes : List ℕ) (i j : ℕ)
+    → ((x : ℕ) → HasAt bytes i x → ows x ≡ false)
+    → AllBefore bytes j (λ x. ows x ≡ true)
+    → i < j
+    → length bytes ≤ i
+padding_ends_once bytes i j stops runs less = decide (holds_or_ends bytes i)
+  where
+    decide : ((x : ℕ) × HasAt bytes i x) ⊎ (length bytes ≤ i) → length bytes ≤ i
+    decide (inr past) = past
+    decide (inl (x, found)) = absurd (true_not_false (sym (runs i x less found) ∙ stops x found))
+
+pub leading_is_unique : (bytes rest other : List ℕ) → Leading bytes rest → Leading bytes other → rest ≡ other
+leading_is_unique bytes rest other (i, before, stops, first) (j, earlier, halts, second) =
+    first ∙ compare (ltb i j) (ltb j i) refl refl ∙ sym second
+  where
+    past : (m n : ℕ) → m < n → length bytes ≤ m → drop m bytes ≡ drop n bytes
+    past m n less out = drop_of_length-le bytes out ∙ sym (drop_of_length-le bytes (omega only (less, out)))
+    compare : (less more : Bool) → ltb i j ≡ less → ltb j i ≡ more → drop i bytes ≡ drop j bytes
+    compare true _ less _ = past i j (grind only less) (padding_ends_once bytes i j stops earlier (grind only less))
+    compare false true _ more = sym (past j i (grind only more) (padding_ends_once bytes j i halts before (grind only more)))
+    compare false false less more = ap (λ n. drop n bytes) (grind only (less, more))
+
+-- Of two ends of the kept part, the later one would keep a padding byte.
+no_later_end : (bytes : List ℕ) (i j : ℕ)
+    → AllFrom bytes i (λ x. ows x ≡ true)
+    → ((x : ℕ) → 0 < j → HasAt bytes (j - 1) x → ows x ≡ false)
+    → j ≤ length bytes
+    → j ≤ i
+no_later_end bytes i j padded stops inside = compare (ltb i j) refl
+  where
+    compare : (less : Bool) → ltb i j ≡ less → j ≤ i
+    compare false more = grind only more
+    compare true less = decide (holds_or_ends bytes (j - 1))
+      where
+        decide : ((x : ℕ) × HasAt bytes (j - 1) x) ⊎ (length bytes ≤ j - 1) → j ≤ i
+        decide (inr past) = absurd (grind only (less, past, inside))
+        decide (inl (x, found)) =
+            absurd (true_not_false (sym (padded (j - 1) x (grind only less) found) ∙ stops x (grind only less) found))
+
+pub trailing_is_unique : (bytes rest other : List ℕ) → Trailing bytes rest → Trailing bytes other → rest ≡ other
+trailing_is_unique bytes rest other (i, inside, padded, stops, first) (j, within, spaced, halts, second) =
+    first ∙ ap (λ n. take n bytes) same ∙ sym second
+  where
+    same : i ≡ j
+    same = omega only (no_later_end bytes i j padded halts within, no_later_end bytes j i spaced stops inside)
+
+pub trimmed_is_unique : (bytes kept other : List ℕ) → Trimmed bytes kept → Trimmed bytes other → kept ≡ other
+trimmed_is_unique bytes kept other (middle, lead, trail) (centre, front, back) =
+    trailing_is_unique centre kept other (subst (λ m. Trailing m kept) same trail) back
+  where
+    same : middle ≡ centre
+    same = leading_is_unique bytes middle centre lead front
+
+pub rule_is_unique : (name : List ℕ) (one two : Name) → Classifies name one → Classifies name two → one ≡ two
+rule_is_unique name one two first second = grind (first, second)
