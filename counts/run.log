@@ -1,0 +1,43 @@
+Fri Dec 25 12:24:34 UTC 2026
+Architecture:                            x86_64
+CPU op-mode(s):                          32-bit, 64-bit
+Address sizes:                           40 bits physical, 48 bits virtual
+Byte Order:                              Little Endian
+CPU(s):                                  4
+On-line CPU(s) list:                     0-3
+Vendor ID:                               GenuineIntel
+Model name:                              DO-Regular
+CPU family:                              6
+Model:                                   79
+Thread(s) per core:                      1
+Core(s) per socket:                      4
+Socket(s):                               1
+Stepping:                                1
+BogoMIPS:                                3990.62
+Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx rdtscp lm constant_tsc rep_good nopl xtopology cpuid tsc_known_freq pni pclmulqdq vmx ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault pti ssbd ibrs ibpb tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap xsaveopt arat vnmi md_clear
+Virtualization:                          VT-x
+Hypervisor vendor:                       KVM
+Virtualization type:                     full
+L1d cache:                               128 KiB (4 instances)
+6.8.0-155-generic
+h2_server_counting: OK
+0 0 split counting warm 100 {'expected': 128, 'completed': 128, 'requested_ops_s': 400, 'completed_ops_s': 392.6584, 'client_cores': 0.4032, 'server_cores': 0.1378, 'server_us': 350.9807, 'client_us': 1026.8741, 'late_1ms': 61, 'missed': 12, 'launches': 128, 'overrun_ns': 753231, 'client_saturated': 0, 'limited': 1}
+1 1 shared counting open-4 48 {'expected': 4096, 'completed': 4096, 'requested_ops_s': 192, 'completed_ops_s': 191.7618, 'client_cores': 0.0757, 'server_cores': 0.0556, 'server_us': 289.7711, 'client_us': 394.8898, 'sent_ops_s': 192.0045, 'answered_ops_s': 192.0064, 'closest_sends_ns': 17956890, 'late_1ms': 56, 'missed': 0, 'launches': 4096, 'overrun_ns': 0, 'client_saturated': 0, 'limited': 0}
+2 1 split counting open-4 48 {'expected': 4096, 'completed': 4096, 'requested_ops_s': 192, 'completed_ops_s': 191.7557, 'client_cores': 0.0854, 'server_cores': 0.0645, 'server_us': 336.2308, 'client_us': 445.2923, 'sent_ops_s': 192.0001, 'answered_ops_s': 192.0017, 'closest_sends_ns': 17993161, 'late_1ms': 64, 'missed': 0, 'launches': 4096, 'overrun_ns': 0, 'client_saturated': 0, 'limited': 0}
+3 1 shared counting open-16 48 {'expected': 16384, 'completed': 16384, 'requested_ops_s': 768, 'completed_ops_s': 767.0511, 'client_cores': 0.1675, 'server_cores': 0.1545, 'server_us': 201.3616, 'client_us': 218.3724, 'sent_ops_s': 768.0022, 'answered_ops_s': 768.01, 'closest_sends_ns': 17966092, 'late_1ms': 113, 'missed': 0, 'launches': 16384, 'overrun_ns': 0, 'client_saturated': 0, 'limited': 0}
+4 1 split counting open-16 48 {'expected': 16384, 'completed': 16384, 'requested_ops_s': 768, 'completed_ops_s': 767.0481, 'client_cores': 0.1671, 'server_cores': 0.162, 'server_us': 211.1795, 'client_us': 217.8537, 'sent_ops_s': 767.9997, 'answered_ops_s': 767.9938, 'closest_sends_ns': 17925940, 'late_1ms': 128, 'missed': 0, 'launches': 16384, 'overrun_ns': 0, 'client_saturated': 0, 'limited': 0}
+5 2 split counting open-16 48 {'expected': 16384, 'completed': 16384, 'requested_ops_s': 768, 'completed_ops_s': 767.0515, 'client_cores': 0.1663, 'server_cores': 0.1551, 'server_us': 202.1823, 'client_us': 216.7617, 'sent_ops_s': 768.0003, 'answered_ops_s': 768.0031, 'closest_sends_ns': 17934407, 'late_1ms': 157, 'missed': 0, 'launches': 16384, 'overrun_ns': 0, 'client_saturated': 0, 'limited': 0}
+6 2 shared counting open-16 48 {'expected': 16384, 'completed': 16384, 'requested_ops_s': 768, 'completed_ops_s': 767.0527, 'client_cores': 0.1516, 'server_cores': 0.1368, 'server_us': 178.3435, 'client_us': 197.6396, 'sent_ops_s': 767.9998, 'answered_ops_s': 768.0007, 'closest_sends_ns': 17960615, 'late_1ms': 64, 'missed': 0, 'launches': 16384, 'overrun_ns': 0, 'client_saturated': 0, 'limited': 0}
+7 2 split counting open-4 48 {'expected': 4096, 'completed': 4096, 'requested_ops_s': 192, 'completed_ops_s': 191.7628, 'client_cores': 0.0708, 'server_cores': 0.0527, 'server_us': 274.5892, 'client_us': 369.4513, 'sent_ops_s': 191.9999, 'answered_ops_s': 191.9997, 'closest_sends_ns': 17999036, 'late_1ms': 20, 'missed': 0, 'launches': 4096, 'overrun_ns': 0, 'client_saturated': 0, 'limited': 0}
+8 2 shared counting open-4 48 {'expected': 4096, 'completed': 4096, 'requested_ops_s': 192, 'completed_ops_s': 191.763, 'client_cores': 0.0708, 'server_cores': 0.0514, 'server_us': 267.81, 'client_us': 368.969, 'sent_ops_s': 191.9998, 'answered_ops_s': 192.0003, 'closest_sends_ns': 18010828, 'late_1ms': 43, 'missed': 0, 'launches': 4096, 'overrun_ns': 0, 'client_saturated': 0, 'limited': 0}
+| Connections | Placement | Repetition | socket_receive | epoll_ctl_mod | h2_owner_read | h2_owner_write | h2_owner_submit | h2_owner_tick | h2_owner_arm | h2_owner_error | h2_completion | h2_worker_run | h2_connection | h2_connection_fail | h2_close_setup | h2_close_evict | h2_close_discard | h2_close_event | h2_close_poll | h2_close_rearm |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 4 | shared | 1 | 16420 | 16396 | 8204 | 8204 | 16343 | 16343 | 20439 | 0 | 4096 | 4096 | 4 | 0 | 4 | 0 | 4 | 4 | 0 | 0 |
+| 4 | split | 1 | 16420 | 16399 | 8204 | 8204 | 16282 | 16282 | 20378 | 0 | 4096 | 4096 | 4 | 0 | 4 | 0 | 4 | 4 | 0 | 0 |
+| 16 | shared | 1 | 65680 | 65503 | 32816 | 32816 | 66522 | 66522 | 82906 | 0 | 16384 | 16384 | 16 | 0 | 16 | 0 | 16 | 16 | 0 | 0 |
+| 16 | split | 1 | 65681 | 65414 | 32816 | 32816 | 66514 | 66514 | 82898 | 0 | 16384 | 16384 | 16 | 0 | 16 | 0 | 17 | 16 | 1 | 0 |
+| 16 | split | 2 | 65680 | 65417 | 32816 | 32816 | 66512 | 66512 | 82896 | 0 | 16384 | 16384 | 16 | 0 | 16 | 0 | 16 | 16 | 0 | 0 |
+| 16 | shared | 2 | 65680 | 65540 | 32816 | 32816 | 66586 | 66586 | 82970 | 0 | 16384 | 16384 | 16 | 0 | 16 | 0 | 16 | 16 | 0 | 0 |
+| 4 | split | 2 | 16420 | 16400 | 8204 | 8204 | 16358 | 16358 | 20454 | 0 | 4096 | 4096 | 4 | 0 | 4 | 0 | 4 | 4 | 0 | 0 |
+| 4 | shared | 2 | 16420 | 16397 | 8204 | 8204 | 16346 | 16346 | 20442 | 0 | 4096 | 4096 | 4 | 0 | 4 | 0 | 4 | 4 | 0 | 0 |
+Fri Dec 25 12:27:28 UTC 2026

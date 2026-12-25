@@ -1,0 +1,4 @@
+image=instrumented copy of the server, isolated from the ordinary build
+server commit=6357faf8902bce48b04bf36f14e67ffe845eeb47
+harness commit=ed0c3cb34466ae679534437a8947f07edbea07a0
+transform=fang prof prepare core with added closing scopes

@@ -1,0 +1,7 @@
+harness commit=ed0c3cb34466ae679534437a8947f07edbea07a0
+server commit=6357faf8902bce48b04bf36f14e67ffe845eeb47
+server tree=ad90378fabd6fcca3ba0fdcc455163447a968399
+rattle workspace=preinstalled on the box, its guide matches pin 3237c1496bb7566637d2bacf51c67d8c984d4e56, compiler commit not shown
+bazel=9.3.1
+verdict arguments sha256=5288016518d6c7441885fcad7b8b07e39fcd9513cc8bfa4fb960c1c1b5938541
+build host=burst box, not hosted
