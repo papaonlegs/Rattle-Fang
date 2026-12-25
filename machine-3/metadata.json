@@ -1,0 +1,1444 @@
+{
+  "binaries": {
+    "copy-1": "839b8bdb0ac62e89e660cdc64519bdfb24b307be6f38b66c946883fa705a022c",
+    "copy-2": "839b8bdb0ac62e89e660cdc64519bdfb24b307be6f38b66c946883fa705a022c",
+    "copy-3": "839b8bdb0ac62e89e660cdc64519bdfb24b307be6f38b66c946883fa705a022c",
+    "copy-4": "839b8bdb0ac62e89e660cdc64519bdfb24b307be6f38b66c946883fa705a022c"
+  },
+  "original": "839b8bdb0ac62e89e660cdc64519bdfb24b307be6f38b66c946883fa705a022c",
+  "servers_given": 4,
+  "client": {
+    "h2_pair.py": "1b50c08284e6bc8e2898ecf49690608e00aab1b5e803c98f91517ddfcb99ad07",
+    "controlled.py": "af44f09ffce49a7abf891fd73f2897261f23d238c4667e18ef617135be1567bb",
+    "run.py": "b954630153cf6864f0cf1dabb0cab62582775f9905a00dc554db2e3f93255c46",
+    "h2_paced.py": "8bd2eb6b43e758ce66b3c31e2302b12cdbdea4dc0ce420df5e6b13c3917463ec",
+    "h2_server.rt": "8f1ce271e0c92be69d09ad9cd2f387883e571a9b3439973039460cd24d71dc44",
+    "BUILD.bazel": "c67559edb7d2032e842901574bec7a0df140e776003685865baa8b0562c640b6"
+  },
+  "run": {
+    "GITHUB_RUN_ID": "unavailable",
+    "GITHUB_RUN_ATTEMPT": "unavailable",
+    "GITHUB_SHA": "unavailable",
+    "RUNNER_NAME": "unavailable",
+    "RUNNER_ENVIRONMENT": "unavailable",
+    "ImageOS": "unavailable",
+    "ImageVersion": "unavailable"
+  },
+  "processor": {
+    "model": "DO-Regular",
+    "logical_cpus": 4,
+    "cores": 4,
+    "sockets": 1
+  },
+  "machine": {
+    "vendor_id": "GenuineIntel",
+    "cpu family": "6",
+    "model": "79",
+    "model name": "DO-Regular",
+    "stepping": "1",
+    "microcode": "0x1"
+  },
+  "boot": "61929cc7-15cf-4158-863c-492293a7e348",
+  "group": "f4107e986067adc80845910bbeac454ededf55efe9a84a799293d0189d081b46",
+  "cpu_limits": [
+    {
+      "cpu.max": "max 100000",
+      "cpuset.cpus.effective": "unavailable",
+      "cgroup.type": "domain",
+      "cgroup.controllers": "cpu memory pids"
+    },
+    {
+      "cpu.max": "max 100000",
+      "cpuset.cpus.effective": "unavailable",
+      "cgroup.type": "domain",
+      "cgroup.controllers": "cpu memory pids"
+    },
+    {
+      "cpu.max": "max 100000",
+      "cpuset.cpus.effective": "0-3",
+      "cgroup.type": "domain",
+      "cgroup.controllers": "cpuset cpu io memory pids"
+    },
+    {
+      "cpu.max": "unavailable",
+      "cpuset.cpus.effective": "0-3",
+      "cgroup.type": "unavailable",
+      "cgroup.controllers": "cpuset cpu io memory hugetlb pids rdma misc"
+    }
+  ],
+  "affinity": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]",
+  "interpreter": "665275d9e92ca17f6d04903b20c235ff1071d121c0a920ce1e08b6f234c7091a",
+  "ticks": 100,
+  "limits": {
+    "core/somaxconn": 4096,
+    "ipv4/tcp_max_syn_backlog": 512
+  },
+  "topology": {
+    "0": {
+      "physical_package_id": "0",
+      "core_id": "0",
+      "thread_siblings_list": "0"
+    },
+    "1": {
+      "physical_package_id": "0",
+      "core_id": "1",
+      "thread_siblings_list": "1"
+    },
+    "2": {
+      "physical_package_id": "0",
+      "core_id": "2",
+      "thread_siblings_list": "2"
+    },
+    "3": {
+      "physical_package_id": "0",
+      "core_id": "3",
+      "thread_siblings_list": "3"
+    }
+  },
+  "kernel": [
+    "6.8.0-155-generic",
+    "#155-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 12:32:28 UTC 2026"
+  ],
+  "declared": {},
+  "server": {
+    "connections": 64,
+    "workers": 4,
+    "drain_seconds": 2,
+    "waiting_tasks": 32,
+    "wire_timeout_seconds": 5,
+    "idle_timeout_seconds": 30,
+    "listen_backlog": 4096,
+    "concurrent_streams": 16,
+    "stream_burst": 32,
+    "streams_per_second": 64,
+    "lifetime_streams": 1024
+  },
+  "plan": [
+    [
+      0,
+      "shared",
+      "copy-1",
+      {
+        "name": "warm",
+        "waves": 32,
+        "hz": 100,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": false,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": false
+      }
+    ],
+    [
+      0,
+      "split",
+      "copy-1",
+      {
+        "name": "warm",
+        "waves": 32,
+        "hz": 100,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": false,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": false
+      }
+    ],
+    [
+      1,
+      "shared",
+      "copy-1",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "shared",
+      "copy-2",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "shared",
+      "copy-4",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "shared",
+      "copy-3",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "split",
+      "copy-1",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "split",
+      "copy-2",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "split",
+      "copy-4",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "split",
+      "copy-3",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "shared",
+      "copy-1",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "shared",
+      "copy-2",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "shared",
+      "copy-4",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "shared",
+      "copy-3",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "split",
+      "copy-1",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "split",
+      "copy-2",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "split",
+      "copy-4",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      1,
+      "split",
+      "copy-3",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "split",
+      "copy-2",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "split",
+      "copy-3",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "split",
+      "copy-1",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "split",
+      "copy-4",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "shared",
+      "copy-2",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "shared",
+      "copy-3",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "shared",
+      "copy-1",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "shared",
+      "copy-4",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "split",
+      "copy-2",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "split",
+      "copy-3",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "split",
+      "copy-1",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "split",
+      "copy-4",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "shared",
+      "copy-2",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "shared",
+      "copy-3",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "shared",
+      "copy-1",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      2,
+      "shared",
+      "copy-4",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "shared",
+      "copy-3",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "shared",
+      "copy-4",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "shared",
+      "copy-2",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "shared",
+      "copy-1",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "split",
+      "copy-3",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "split",
+      "copy-4",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "split",
+      "copy-2",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "split",
+      "copy-1",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "shared",
+      "copy-3",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "shared",
+      "copy-4",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "shared",
+      "copy-2",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "shared",
+      "copy-1",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "split",
+      "copy-3",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "split",
+      "copy-4",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "split",
+      "copy-2",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      3,
+      "split",
+      "copy-1",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "split",
+      "copy-4",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "split",
+      "copy-1",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "split",
+      "copy-3",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "split",
+      "copy-2",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "shared",
+      "copy-4",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "shared",
+      "copy-1",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "shared",
+      "copy-3",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "shared",
+      "copy-2",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "split",
+      "copy-4",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "split",
+      "copy-1",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "split",
+      "copy-3",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "split",
+      "copy-2",
+      {
+        "name": "open-4",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 4,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "shared",
+      "copy-4",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "shared",
+      "copy-1",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "shared",
+      "copy-3",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ],
+    [
+      4,
+      "shared",
+      "copy-2",
+      {
+        "name": "open-16",
+        "waves": 1024,
+        "hz": 48,
+        "batch": 1,
+        "idle": 0,
+        "closing": 0,
+        "persistent": true,
+        "blocked": false,
+        "late_bytes": 0,
+        "hold_ms": 0,
+        "early_release": false,
+        "lanes": 16,
+        "staggered": true
+      }
+    ]
+  ]
+}

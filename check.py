@@ -1,8 +1,10 @@
 """Check one run of `h2_paced.py --persistent` from its raw records alone, without the code that measured.
 
 python3 -I check.py DIRECTORY   (metadata.json, samples.jsonl.xz and summary.md of the run)
+
+A run that also recorded what the host took, `machine-3`, has more columns, and `end.json`.
 """
-import collections, json, lzma, statistics, sys
+import collections, hashlib, json, lzma, statistics, sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
@@ -10,6 +12,11 @@ meta = json.loads((root / "metadata.json").read_text())
 rows = [json.loads(line) for line in lzma.open(root / "samples.jsonl.xz", "rt")]
 text = (root / "summary.md").read_text()
 assert len(rows) == len(meta["plan"]) == 66 and len(set(meta["binaries"].values())) == 1 and len(meta["binaries"]) == 4
+more = "| Stolen ticks |" in text
+if more:  # The run ended by itself, with these samples, and in the place where it began.
+    end = json.loads((root / "end.json").read_text())
+    assert end["samples_sha256"] == hashlib.sha256(lzma.open(root / "samples.jsonl.xz").read()).hexdigest()
+    assert end["binaries"] == meta["binaries"] and all(end[name] == meta[name] for name in ("boot", "group", "cpu_limits", "affinity"))
 
 
 def rank(values, percent):  # nearest rank, with ten observations beyond it
@@ -35,9 +42,9 @@ for number, (row, plan) in enumerate(zip(rows, meta["plan"])):
     assert row["occupied"] == [lanes] and len(streams) == 1024 * lanes and {(lane, number) for lane, _, number, *_ in streams} == {(lane, 2 * wave + 1) for lane in range(lanes) for wave in range(1024)}
     assert len(row["connections"]) == lanes
     sent = collections.defaultdict(list)
-    for lane, _, number, due, start, end in streams:
-        assert due == number // 2 * period + lane * period // lanes and due <= start < end
-        sent[lane].append((number, start, end))
+    for lane, _, number, due, start, stop in streams:
+        assert due == number // 2 * period + lane * period // lanes and due <= start < stop
+        sent[lane].append((number, start, stop))
     late, answer, whole = [s - d for *_, d, s, _ in streams], [e - s for *_, s, e in streams], [e - d for *_, d, _, e in streams]
     # Never two streams open on a connection, and never faster than the server allows.
     closest = 10 ** 18
@@ -50,8 +57,18 @@ for number, (row, plan) in enumerate(zip(rows, meta["plan"])):
     speed = [sum(1023e9 / (lane[-1][at] - lane[0][at]) for lane in sent.values()) for at in (1, 2)]
     cpu = {name: (row["after"][name] - row["before"][name]) / (row["after"]["wall_ns"] - row["before"]["wall_ns"]) for name in ("client_ns", "server_ns")}
     cells = [f"| {lanes} | {row['placement']} | {row['arm']} | {row['repetition']} | {48 * lanes} | {speed[0]:.2f} | {speed[1]:.2f} "]
+    if more:
+        before, after = row["process"]
+        assert before == after and before["image"] == meta["original"] and before["group"] == meta["group"]
+        cells[0] += f"| {len(streams) * 1e9 / (row['after']['wall_ns'] - row['before']['wall_ns']):.2f} "
     cells += [", ".join(ms(value) for value in (rank(found, 50), rank(found, 99), rank(found, 99.9), max(found))) for found in (late, answer, whole)]
     line = f"{cells[0]}| {cells[1]} | {sum(x > 10 ** 6 for x in late)}/{len(late)} | {sum(x >= period for x in late)}/{len(late)} | {cpu['client_ns']:.3f} | {cpu['server_ns']:.3f} | {cells[2]} | {cells[3]} |"
+    if more:
+        first, last = row["host"]
+        stolen = sum(last["steal"][cpu] - ticks for cpu, ticks in first["steal"].items())
+        groups = [b["nr_throttled"] - a["nr_throttled"] if "unavailable" not in (a, b) else "unavailable" for a, b in zip(first["throttled"], last["throttled"], strict=True)]
+        line += f" {stolen} | {' / '.join(map(str, groups))} |"
+        totals["stolen ticks"] += stolen
     assert line in text, line
     key = lanes, row["placement"]
     pools[key, row["arm"]].append((late, answer, whole, 1e-3 * (row["after"]["server_ns"] - row["before"]["server_ns"]) / len(streams), row["metrics"]["limited"]))
