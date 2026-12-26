@@ -1,0 +1,70 @@
+name: Fang optional session lifecycle policy
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-session/**'
+      - '.github/workflows/fang-session.yml'
+      - '.bazelversion'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-session/**'
+      - '.github/workflows/fang-session.yml'
+      - '.bazelversion'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  policy:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [positive, mutations]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      FANG_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      FANG_BASE: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checked-out source
+        run: test "$(git rev-parse HEAD)" = "$FANG_HEAD"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Exact production and test proofs, native and consumer ELF admission
+        working-directory: packages/fang-session
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          python3 -I ci/check_hosted.py "$PART" "$RUNNER_TEMP/fang-session-$PART"
+      - name: Retain sanitized actual proof, native and consumer evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-session-${{ matrix.part }}-${{ github.run_attempt }}-proof-evidence
+          path: ${{ runner.temp }}/fang-session-${{ matrix.part }}/
+          if-no-files-found: error
+          retention-days: 30

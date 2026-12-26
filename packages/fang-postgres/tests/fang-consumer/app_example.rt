@@ -1,10 +1,33 @@
 #![dialect(Rust)]
 
 use fang::{testing::exchange, App, ApplicationError, Response, Status};
-use fang_postgres::{Connection, Field, Parameter, Pool, TransactionStatus};
+use fang_postgres::{Connection, CountedSessionOperations, DmlPolicy, DmlResult, Error, Field, Parameter, Pool, QueryResult, SessionOperations, TransactionStatus};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
+
+// Application repository uses the same typed API for an owned session or
+// a leased one, without accepting or returning either ownership token.
+fn find_name<S: SessionOperations>(db: &mut S, name: &str) -> Result<QueryResult, Error> {
+    db.query("SELECT $1::text", &[Parameter::Text(name)])
+}
+
+// Independent package checks the additive capability with both owners.
+fn counted<S: CountedSessionOperations>(db: &mut S, timeout: Duration) -> Result<DmlResult, Error> {
+    db.query_command_with_timeout("CREATE TEMP TABLE consumer_counted(n int4 UNIQUE)", &[],
+        b"CREATE TABLE", TransactionStatus::Idle, timeout)?;
+    db.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, timeout)?;
+    let a = db.query_dml_with_timeout("INSERT INTO consumer_counted VALUES($1) ON CONFLICT DO NOTHING",
+        &[Parameter::I32(1)], DmlPolicy::InsertOne, TransactionStatus::InTransaction, timeout)?;
+    assert_eq!(a.affected_rows, 1);
+    let b = db.query_dml_with_timeout("INSERT INTO consumer_counted VALUES($1) ON CONFLICT DO NOTHING",
+        &[Parameter::I32(1)], DmlPolicy::InsertOne, TransactionStatus::InTransaction, timeout)?;
+    assert_eq!(b.affected_rows, 0);
+    let c = db.query_dml_with_timeout("DELETE FROM consumer_counted", &[],
+        DmlPolicy::Delete { minimum: 1, maximum: 1 }, TransactionStatus::InTransaction, timeout)?;
+    db.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, timeout)?;
+    Ok(c)
+}
 
 /// Hosted fixture only: the backend trusts local loopback connections.
 fn main() -> io::Result<()> {
@@ -21,9 +44,23 @@ fn main() -> io::Result<()> {
         .map_err(|_| io::Error::new(io::ErrorKind::Other, "command fixture rollback failed"))?;
     assert_eq!(end.command.as_slice(), b"ROLLBACK");
     assert_eq!(end.status, TransactionStatus::Idle);
+    let direct = find_name(&mut session, "hello")
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "typed repository failed"))?;
+    let counted_direct = counted(&mut session, timeout)
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "counted direct fixture failed"))?;
     session.close().map_err(|_| io::Error::new(io::ErrorKind::Other, "command fixture close failed"))?;
+    assert_eq!(counted_direct.affected_rows, 1);
+    assert_eq!(direct.rows, vec![vec![Field::Text(b"hello".to_vec())]]);
     let pool = Arc::new(Pool::loopback_trust(15432, "fang", "fang", 4, Duration::from_secs(2))
         .map_err(|_| io::Error::new(io::ErrorKind::Other, "pool configuration failed"))?);
+    {
+        let mut lease = pool.checkout(timeout)
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "counted lease checkout failed"))?;
+        let counted_lease = counted(&mut lease, timeout)
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "counted lease fixture failed"))?;
+        lease.release().map_err(|_| io::Error::new(io::ErrorKind::Other, "counted lease release failed"))?;
+        assert_eq!(counted_lease.affected_rows, 1);
+    }
     let mut app = App::new();
     app.get(b"/db/:name", move |request, _| {
         let captured = request.param(b"name").ok_or(ApplicationError::BadRequest)?;
@@ -31,7 +68,7 @@ fn main() -> io::Result<()> {
         let mut lease = pool.checkout(Duration::from_millis(500))
             .map_err(|_| ApplicationError::ServiceUnavailable)?;
         // The request capture is a Bind parameter, never part of SQL text.
-        let result = lease.query("SELECT $1::text", &[Parameter::Text(name)])
+        let result = find_name(&mut lease, name)
             .map_err(|_| ApplicationError::ServiceUnavailable)?;
         let body = match result.rows.get(0).and_then(|row| row.get(0)) {
             Some(Field::Text(value)) => value.clone(),

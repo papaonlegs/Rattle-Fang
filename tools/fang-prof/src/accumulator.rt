@@ -1,0 +1,76 @@
+#![dialect(Rattle)]
+
+use super::{Meter, Totals};
+
+// Only compare addresses. Both pointers come from live references; no dereference.
+#[total]
+pub(super) fn same_meter(owner: *const Meter, receiver: *const Meter) -> bool
+    ensures { result ≡ eqb owner.address receiver.address }
+{
+    owner.addr() == receiver.addr()
+}
+
+// Callers pass usize::MAX. An explicit cap keeps the contract target-independent.
+#[total]
+fn capped_sum(value: usize, delta: usize, cap: usize) -> usize
+    ensures { result ≡ min (value + delta) cap }
+{
+    if value >= cap { return cap; }
+    if delta > cap - value { return cap; }
+    value + delta
+}
+
+#[total]
+pub(super) fn admit(totals: &mut Totals, cap: usize) -> bool
+    ensures { result ≡ eqb (totals.old.calls % 16) 0 }
+    ensures { totals.new.calls ≡ min (totals.old.calls + 1) cap }
+    ensures {
+        totals.new.selected ≡ cond result (min (totals.old.selected + 1) cap) totals.old.selected
+    }
+    ensures {
+        (totals.new.measured ≡ totals.old.measured) × (totals.new.missing_clock ≡ totals.old.missing_clock)
+        × (totals.new.total_ns ≡ totals.old.total_ns) × (totals.new.max_ns ≡ totals.old.max_ns)
+        × (totals.new.observed_bytes ≡ totals.old.observed_bytes)
+    }
+{
+    let selected = totals.calls % 16 == 0;
+    totals.calls = capped_sum(totals.calls, 1, cap);
+    if selected { totals.selected = capped_sum(totals.selected, 1, cap); }
+    selected
+}
+
+#[total]
+pub(super) fn missing(totals: &mut Totals, cap: usize)
+    ensures { totals.new.missing_clock ≡ min (totals.old.missing_clock + 1) cap }
+    ensures {
+        (totals.new.calls ≡ totals.old.calls) × (totals.new.selected ≡ totals.old.selected)
+        × (totals.new.measured ≡ totals.old.measured) × (totals.new.total_ns ≡ totals.old.total_ns)
+        × (totals.new.max_ns ≡ totals.old.max_ns) × (totals.new.observed_bytes ≡ totals.old.observed_bytes)
+    }
+{
+    totals.missing_clock = capped_sum(totals.missing_clock, 1, cap);
+}
+
+#[total]
+pub(super) fn measured(totals: &mut Totals, nanos: usize, bytes: usize, cap: usize)
+    ensures {
+        (totals.new.calls ≡ totals.old.calls) × (totals.new.selected ≡ totals.old.selected)
+        × (totals.new.missing_clock ≡ totals.old.missing_clock)
+    }
+    ensures {
+        (totals.new.measured ≡ min (totals.old.measured + 1) cap)
+        × (totals.new.total_ns ≡ min (totals.old.total_ns + nanos) cap)
+        × (totals.new.max_ns ≡ max totals.old.max_ns nanos)
+        × (totals.new.observed_bytes ≡ min (totals.old.observed_bytes + bytes) cap)
+    }
+    ensures { totals.old.max_ns ≤ totals.new.max_ns }
+    ensures {
+        totals.old.max_ns ≤ totals.old.total_ns → totals.old.total_ns ≤ cap → nanos ≤ cap
+        → totals.new.max_ns ≤ totals.new.total_ns
+    }
+{
+    totals.measured = capped_sum(totals.measured, 1, cap);
+    totals.total_ns = capped_sum(totals.total_ns, nanos, cap);
+    if nanos > totals.max_ns { totals.max_ns = nanos; }
+    totals.observed_bytes = capped_sum(totals.observed_bytes, bytes, cap);
+}

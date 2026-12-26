@@ -2,6 +2,7 @@
 import copy
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
 
 SPEC = importlib.util.spec_from_file_location("revision_compare", Path(__file__).with_name("revision_compare.py"))
@@ -44,6 +45,49 @@ class ComparisonTests(unittest.TestCase):
         for key in rev.COMMON_PATHS:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 rev.require_common({key: "aa"}, {key: "bb"})
+
+    def test_generated_accumulator_is_exact_input_and_legacy_revision_is_supported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "ordinary"
+            isolated = Path(temporary) / "isolated"
+            canonical = "tools/fang-prof/src/accumulator.rt"
+            generated = "src/profile_meter/accumulator.rt"
+            meter = "src/profile_meter.rt"
+            source.mkdir()
+            (isolated / meter).parent.mkdir(parents=True)
+            (isolated / meter).write_bytes(b"old meter")
+            # Existing source manifests keep their exact previous path inventory.
+            self.assertEqual(rev.isolated_input_paths(source, isolated, []), [meter])
+            self.assertEqual(rev.input_digest(isolated, [meter]),
+                             rev.input_digest(isolated, rev.isolated_input_paths(source, isolated, [])))
+
+            (source / canonical).parent.mkdir(parents=True)
+            (source / canonical).write_bytes(b"exact accumulator")
+            (isolated / canonical).parent.mkdir(parents=True)
+            (isolated / canonical).write_bytes(b"exact accumulator")
+            paths = [canonical]
+            with self.assertRaises(ValueError):
+                rev.isolated_input_paths(source, isolated, paths)
+            (isolated / generated).parent.mkdir()
+            (isolated / generated).write_bytes(b"exact accumulator")
+            all_inputs = rev.isolated_input_paths(source, isolated, paths)
+            self.assertEqual(all_inputs, paths + [meter, generated])
+            before = rev.input_digest(isolated, all_inputs)
+            (isolated / generated).write_bytes(b"changed accumulator")
+            self.assertNotEqual(before, rev.input_digest(isolated, all_inputs))
+            with self.assertRaisesRegex(ValueError, "differs from canonical"):
+                rev.isolated_input_paths(source, isolated, paths)
+            (isolated / generated).unlink()
+            (isolated / generated).symlink_to(source / canonical)
+            with self.assertRaisesRegex(ValueError, "regular native accumulator"):
+                rev.isolated_input_paths(source, isolated, paths)
+            (isolated / generated).unlink()
+            (isolated / generated).write_bytes(b"exact accumulator")
+            (isolated / generated).with_name("extra.rt").write_bytes(b"unexpected")
+            with self.assertRaisesRegex(ValueError, "unexpected generated profiler module"):
+                rev.isolated_input_paths(source, isolated, paths)
+            with self.assertRaises(ValueError):
+                rev.isolated_input_paths(source, isolated, [])
 
     def test_rotation_and_group_validation(self):
         self.assertEqual(len(rev.validate_rows(self.rows, self.masks, self.revisions, self.meta)), 32)

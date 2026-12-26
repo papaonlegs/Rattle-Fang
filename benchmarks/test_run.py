@@ -4,11 +4,11 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 from run import (SERVER_TIMEOUT, adaptive_cases, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
                  diagnostic_cases, fang_only_arms, fang_only_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main, metadata,
-                 observe_client, observed, pinned, placements, queue_row, rate_capacities, rate_cases, rate_metrics, rated_connections,
+                 observe_client, observed, pinned, placements, queue_row, rate_capacities, rate_cases, rate_metrics, rated_connections, request_phase,
                  run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
                  memory_cases, process_memory, stack_mapping_residency, server_command, sse_cases, trace_overhead, unavailable,
                  verify_backlog, waiting_cases, waiting_async_cases)
@@ -662,7 +662,8 @@ def rate_raw(count=200, blocked=0, late=1000, connect=0, exchange=9000, cpu=0.5,
     """Timings in which every request has the same parts, at exactly the offered rate."""
     elapsed = count * 10**9 // rate
     return dict(latency_ns=[blocked + late + connect + exchange] * count, blocked_ns=[blocked] * count,
-                late_ns=[late] * count, dial_ns=[connect] * count, elapsed_ns=elapsed, cpu_ns=int(elapsed * cpu * client_cpus))
+                late_ns=[late] * count, dial_ns=[connect] * count, elapsed_ns=elapsed, cpu_ns=int(elapsed * cpu * client_cpus),
+                heartbeat_ns=100000, heartbeat_expirations=elapsed // 100000)
 
 
 class RateTests(unittest.TestCase):
@@ -682,6 +683,15 @@ class RateTests(unittest.TestCase):
             self.assertFalse(places["split"]["core_shared_by_sides"])
             self.assertEqual(sorted(places["shared"]["server"]), [0, 1, 2, 3])
             self.assertEqual(places["shared"]["server"], places["shared"]["client"])
+            self.assertTrue(places["shared"]["core_shared_by_sides"])
+
+    def test_single_gives_the_server_one_cpu_and_the_client_the_rest(self):
+        for cores, client, shared in (((0, 0, 1, 1), [1, 2, 3], True), ((0, 1, 0, 1), [2, 1, 3], True),
+                                      ((0, 1, 2, 3), [1, 2, 3], False)):
+            with self.subTest(cores=cores), tempfile.TemporaryDirectory() as temp:
+                single = placements(self.topology(temp, cores), Path(temp))["single"]
+                self.assertEqual((single["server"], single["client"]), ([0], client))
+                self.assertEqual(single["core_shared_by_sides"], shared)
 
     def test_split_reports_a_shared_core_and_rejects_odd_counts(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -693,8 +703,45 @@ class RateTests(unittest.TestCase):
     def test_pinned_processes_size_their_own_scheduler(self):
         env = {"GOMAXPROCS": "4", "A": "b"}
         self.assertEqual(pinned(["server"], env, None), (["server"], env))
-        self.assertEqual(pinned(["server"], env, [2, 3]),
-                         (["taskset", "-c", "2,3", "server"], {"GOMAXPROCS": "2", "A": "b"}))
+        for cpus, mask, count in (([2, 3], "2,3", "2"), ([0], "0", "1"), ([2, 1, 3], "2,1,3", "3")):
+            with self.subTest(cpus=cpus):
+                self.assertEqual(pinned(["server"], env, cpus),
+                                 (["taskset", "-c", mask, "server"], {"GOMAXPROCS": count, "A": "b"}))
+
+    def test_a_rated_sample_pins_each_side_and_counts_the_client_cpus(self):
+        capacities = {("single", clients): 1000 for clients in (64, 256, 1024)}
+        with tempfile.TemporaryDirectory() as temp:
+            places = placements(self.topology(temp, (0, 0, 1, 1)), Path(temp))
+            options = next(case[5] for case in rate_cases(("fang",), {"single": places["single"]}, capacities))
+            commands = []
+
+            def client(command, stdout, env, **_):
+                commands.append((command[:3], env["GOMAXPROCS"]))
+                count, workers, batch = (int(command[command.index(name) + 1]) for name in ("-requests", "-clients", "-batch"))
+                raw = dict(latency_ns=[1000] * count * workers, errors=[], elapsed_ns=1000000, connections=workers * -(-count // batch))
+                if "-rate" in command:
+                    # 2.1 CPUs are 70% of three, but more than two.
+                    raw = dict(rate_raw(count=count * workers, cpu=0.7, client_cpus=3, rate=options["rate"]), errors=[],
+                               connections=rated_connections(workers, count, batch))
+                json.dump(raw, stdout)
+                return Mock(returncode=0)
+
+            binaries = {name: Path(temp) / name for name in ("fang", "client")}
+            for path in binaries.values():
+                path.touch()
+            server = Mock(pid=1, returncode=0)
+            server.wait.return_value = server.poll.return_value = 0
+            with patch("run.subprocess.Popen", return_value=server) as popen, patch("run.subprocess.run", side_effect=client), \
+                    patch("run.await_port", return_value=1), patch("run.tcp_snapshot", return_value={}), \
+                    patch("run.context_switches", return_value=unavailable("test")), \
+                    patch("run.cpu_snapshot", return_value=None), patch("run.peak_rss", return_value=unavailable("test")):
+                row = sample("fang", "plaintext", 64, "keep-alive", 1, binaries, Path(temp), {"GOMAXPROCS": "4"}, options)
+        self.assertEqual(row["status"], "passed", row["reason"])
+        self.assertEqual((popen.call_args.args[0][:3], popen.call_args.kwargs["env"]["GOMAXPROCS"]), (["taskset", "-c", "0"], "1"))
+        self.assertEqual(commands, [(["taskset", "-c", "1,2,3"], "3")] * 3)
+        load = row["measurement"]["load"]
+        self.assertAlmostEqual(load["client_cpu_share"], 0.7, places=3)
+        self.assertEqual(load["client_limits"], [])
 
     def test_connection_count_follows_the_spread_reconnects(self):
         self.assertEqual(rated_connections(2, 6, 4), 4)
@@ -739,39 +786,89 @@ class RateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             rate_metrics(raw, 1000, 2)
 
+    def test_a_failed_heartbeat_rejects_the_sample_but_counts_every_request(self):
+        for change, code, status in (({}, 0, "passed"), ({"heartbeat_error": "broken timer"}, 1, "failed"),
+                                     # The generator must not hide the failure behind a clean exit.
+                                     ({"heartbeat_error": "broken timer"}, 0, "failed")):
+            raw = dict(rate_raw(count=8), errors=[], connections=rated_connections(2, 4, 4), **change)
+            with self.subTest(change=change, code=code), tempfile.TemporaryDirectory() as temp, \
+                    patch("run.tcp_snapshot"), patch("run.context_switches"), \
+                    patch("run.pinned", side_effect=lambda command, env, cpus: (command, env)):
+                client = Path(temp) / "client"
+                client.write_text(f"#!{sys.executable}\nprint({json.dumps(json.dumps(raw))})\nraise SystemExit({code})\n")
+                client.chmod(0o755)
+                result, _ = request_phase(str(client), 1, "plaintext", 2, 4, 4, Path(temp), "measurement", {}, cpus=[0, 1],
+                                          diagnostic={"trace": False, "stagger_ms": 0, "rate": 1000})
+            self.assertEqual((result["status"], result["successes"], result["errors"], result["unattempted"]), (status, 8, 0, 0))
+            self.assertEqual(result.get("heartbeat_error"), change.get("heartbeat_error"))
+            self.assertEqual("load" in result, status == "passed")
+
+    def test_a_sample_without_a_rate_has_no_heartbeat(self):
+        for change, status in (({}, "passed"), ({"heartbeat_ns": 100000}, "failed"), ({"heartbeat_expirations": 1}, "failed"),
+                               ({"heartbeat_error": "broken timer"}, "failed")):
+            raw = dict(latency_ns=[1000] * 8, elapsed_ns=8000, errors=[], connections=2, **change)
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temp:
+                client = Path(temp) / "client"
+                client.write_text(f"#!{sys.executable}\nprint({json.dumps(json.dumps(raw))})\n")
+                client.chmod(0o755)
+                result, _ = request_phase(str(client), 1, "plaintext", 2, 4, 4, Path(temp), "warmup", {})
+            self.assertEqual((result["status"], result["errors"], result["unattempted"]), (status, 0, 0))
+
+    def test_the_heartbeat_is_required_and_kept(self):
+        load = rate_metrics(rate_raw(), 1000, 2)
+        self.assertEqual((load["heartbeat_ns"], load["heartbeat_expirations"]), (100000, 2000))
+        rate_metrics(dict(rate_raw(), heartbeat_expirations=1000), 1000, 2)  # Half of the schedule.
+        for name, others in (("heartbeat_ns", (50000, 200000)), ("heartbeat_expirations", (1, 999))):
+            for value in (None, 0, -1, True, 1.5, *others):
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, "heartbeat"):
+                    rate_metrics(dict(rate_raw(), **{name: value}), 1000, 2)
+
     def test_the_slowest_server_sets_the_rate_of_every_server(self):
+        scales = {"shared": 3, "split": 2, "single": 1}
         rows = [dict(framework=arm, clients=clients, diagnostic={"placement": place},
-                     measurement={"requests_per_second": rps * clients})
-                for place in ("shared", "split") for clients in (64, 256, 1024)
+                     measurement={"requests_per_second": rps * clients * scale})
+                for place, scale in scales.items() for clients in (64, 256, 1024)
                 for arm, speeds in (("fang", (900, 1000, 5000)), ("gin", (700, 100, 800))) for rps in speeds]
         capacities = rate_capacities(rows)
-        self.assertEqual(capacities["split", 64], 700 * 64)
+        self.assertEqual({place: capacities[place, 64] for place in scales}, {"shared": 2100 * 64, "split": 1400 * 64, "single": 700 * 64})
         arms = ("fang", "gin", "axum", "keratine")
-        places = {name: {"server": [0, 1], "client": [2, 3]} for name in ("shared", "split")}
+        places = {"shared": {"server": [0, 1, 2, 3], "client": [0, 1, 2, 3]}, "split": {"server": [0, 1], "client": [2, 3]},
+                  "single": {"server": [0], "client": [1, 2, 3]}}
         cases = list(rate_cases(arms, places, capacities))
-        self.assertEqual(len(cases), 4 * 2 * 3 * 3 * 4)
+        self.assertEqual(len(cases), 4 * 3 * 3 * 3 * 4)
         positions = {}
         for start in range(0, len(cases), 4):
             block = cases[start:start + 4]
             self.assertEqual(len({(*case[1:5], json.dumps(case[5])) for case in block}), 1)
             for position, (arm, _, clients, _, _, options) in enumerate(block):
-                self.assertEqual(options["rate"], 700 * clients * options["offered_share"] // 100)
+                self.assertEqual(options["rate"], 700 * scales[options["placement"]] * clients * options["offered_share"] // 100)
+                self.assertEqual(options["cpus"], places[options["placement"]])
                 self.assertEqual(options["requests"] % clients, 0)
                 positions.setdefault((arm, clients, options["variant"]), []).append(position)
         self.assertTrue(all(sorted(seen) == [0, 1, 2, 3] for seen in positions.values()))
 
     def test_matrix_marks_client_limited_cells(self):
+        capacities = {"shared": 600, "split": 500, "single": 300}
+        limited = {("split", 80): "late-sends", ("single", 50): "client-cpu"}
+
         def fake_sample(framework, workload, clients, mode, repetition, binaries, output, env, options):
-            row = latency_row(framework, repetition, rps={"gin": 500.0}.get(framework, 1000.0), clients=clients)
+            row = latency_row(framework, repetition, clients=clients,
+                              rps=float(capacities[options["placement"]]) if framework == "gin" else 1000.0)
             row.update(workload=workload, mode=mode, diagnostic=options)
             if "rate" in options:
-                self.assertEqual(options["rate"], 500 * options["offered_share"] // 100)
-                late = 90000 if (options["placement"], options["offered_share"], repetition) == ("split", 80, 1) else 0
+                self.assertEqual(options["rate"], capacities[options["placement"]] * options["offered_share"] // 100)
+                limit = limited.get((options["placement"], options["offered_share"])) if repetition == 1 else None
+                client_cpus = len(options["cpus"]["client"])
+                # 70% of three CPUs is more than two CPUs, so a wrong CPU count changes the marks.
+                raw = rate_raw(late=90000 if limit == "late-sends" else 0, cpu=0.95 if limit == "client-cpu" else 0.7,
+                               client_cpus=client_cpus, rate=options["rate"])
                 row["measurement"]["latency_ms"]["p99.9"] = 2.0
-                row["measurement"]["load"] = rate_metrics(rate_raw(late=late, rate=options["rate"]), options["rate"], 2)
+                row["measurement"]["load"] = rate_metrics(raw, options["rate"], client_cpus)
             return row
 
-        places = {name: {"server": [0, 1], "client": [2, 3]} for name in ("shared", "split")}
+        with tempfile.TemporaryDirectory() as temp:
+            places = placements(self.topology(temp, (0, 0, 1, 1)), Path(temp))
+        self.assertEqual({name: len(place["client"]) for name, place in places.items()}, {"shared": 4, "split": 2, "single": 3})
         with tempfile.TemporaryDirectory() as temp, \
                 patch("run.metadata", return_value={"fang_commit": "test", "cpu_model": "test"}), \
                 patch("run.binary_identity", return_value={}), \
@@ -782,14 +879,16 @@ class RateTests(unittest.TestCase):
             self.assertEqual(main(), 0)
             result = json.loads((Path(temp) / "rate-results.json").read_text())
             text = (Path(temp) / "summary.md").read_text()
-        self.assertEqual((len(result["calibration"]["samples"]), len(result["samples"])), (72, 288))
-        self.assertEqual(len(result["comparisons"]), 72)
-        self.assertEqual({cell["requests_per_second"] for cell in result["calibration"]["capacities"]}, {500.0})
+        self.assertEqual((len(result["calibration"]["samples"]), len(result["samples"])), (108, 432))
+        self.assertEqual(len(result["comparisons"]), 108)
+        self.assertEqual({(cell["placement"], cell["requests_per_second"]) for cell in result["calibration"]["capacities"]},
+                         set(capacities.items()))
         for cell in result["comparisons"]:
-            expected = 1 if (cell["placement"], cell["offered_share"]) == ("split", 80) else 0
-            self.assertEqual((cell["client_limited"], cell["rate_missed"]), (expected, 0))
-        self.assertEqual(text.count("**1/4** `late-sends`"), 12)
-        self.assertEqual(text.count("| 0 | 0/4 |"), 60)
+            limit = limited.get((cell["placement"], cell["offered_share"]))
+            self.assertEqual((cell["client_limits"], cell["client_limited"], cell["rate_missed"]),
+                             ({limit: 1} if limit else {}, int(bool(limit)), 0))
+        self.assertEqual((text.count("**1/4** `late-sends`"), text.count("**1/4** `client-cpu`")), (12, 12))
+        self.assertEqual(text.count("| 0 | 0/4 |"), 84)
 
 
 class ListenerTests(unittest.TestCase):

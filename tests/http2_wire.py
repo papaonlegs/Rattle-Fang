@@ -306,6 +306,95 @@ def reset_flood(port):
         goaway(sock, 11)
 
 
+def to_the_end(sock):
+    """The frames until Fang ends the connection. A reset raises ConnectionResetError."""
+    data = bytearray()
+    while part := sock.recv(65536):
+        data += part
+    frames = []
+    while data:
+        length = int.from_bytes(data[:3], "big")
+        assert len(data) >= 9 + length, "cut frame"
+        frames.append((data[3], data[4], bytes(data[9:9 + length])))
+        del data[:9 + length]
+    return frames
+
+
+def codes(frames):
+    return [struct.unpack("!I", data[4:8])[0] for kind, _, data in frames if kind == GOAWAY]
+
+
+def end_without_reset(port):
+    """Bytes within the drain limits that arrive around Fang's close must not reset the connection, which could lose
+    its last frames."""
+    leave, ping = frame(GOAWAY, 0, 0, bytes(8)), frame(PING, 0, 0, b"12345678")
+    for pause in (None, 0, 0.00005, 0.0001, 0.0002, 0.001, 0.01):
+        for _ in range(40):
+            with connect(port) as sock:
+                sock.sendall(leave if pause is not None else leave + ping)
+                if pause is not None:
+                    time.sleep(pause)
+                    sock.sendall(ping)
+                assert codes(to_the_end(sock)) == [0]
+    for _ in range(40):
+        # Fang refuses this PING at its header, for its stream, and leaves the payload unread.
+        with connect(port) as sock:
+            send(sock, PING, 0, 3, b"12345678")
+            assert codes(to_the_end(sock)) == [1]
+        # Fang compares the first 24 bytes and leaves the others unread.
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(b"INVALID CONNECTION PREFACE\r\n\r\n")
+            assert to_the_end(sock) == []
+
+
+def end_after_response(port):
+    """A request that Fang accepted before the client's GOAWAY gets its whole response, then a normal end."""
+    with connect(port, initial_window=0) as sock:
+        send(sock, HEADERS, END | END_HEADERS, 1, request(b"/large"))
+        assert receive(sock)[0] == HEADERS
+        send(sock, GOAWAY, 0, 0, bytes(8))
+        kind, _, _, data = receive(sock)
+        assert kind == GOAWAY and struct.unpack("!II", data[:8]) == (1, 0)
+        # PING replies need no answer, so the response ends while most of them are unread.
+        sock.sendall(frame(WINDOW, 0, 1, struct.pack("!I", 32768)) + frame(PING, ACK, 0, b"12345678") * 20)
+        body = [(flags, data) for kind, flags, data in to_the_end(sock) if kind == DATA]
+        assert b"".join(data for _, data in body) == b"x" * 32768 and body[-1][0] & END
+
+
+def end_is_bounded(port):
+    """A client that never closes doesn't keep the socket: Fang gives it up once its loop sees that 100 ms passed."""
+    with connect(port) as sock:
+        start = time.monotonic()
+        send(sock, PING, 0, 3, b"12345678")
+        assert codes(to_the_end(sock)) == [1]
+        while True:
+            try:
+                sock.sendall(b"x")
+            except (BrokenPipeError, ConnectionResetError):
+                break
+            assert time.monotonic() - start < 5, "the socket is still open"
+            time.sleep(0.005)
+        # The few bytes stay within the limit, so only the deadline can end it. A pause of this client only adds time.
+        assert time.monotonic() - start > 0.09, "closed before the deadline"
+
+
+def closing_slots_give_way(port):
+    """64 clients that never close take every slot, and a new client is still served. Earlier slots may expire while
+    the others are opened."""
+    held = []
+    try:
+        for _ in range(64):
+            held.append(connect(port))
+            send(held[-1], PING, 0, 3, b"12345678")
+        # Fang has ended each one before the new client comes. Until then it would refuse a 65th connection.
+        for sock in held:
+            assert codes(to_the_end(sock)) == [1]
+        health(port)
+    finally:
+        for sock in held:
+            sock.close()
+
+
 def timeout_isolation(port):
     with socket.create_connection(("127.0.0.1", port), timeout=7) as slow:
         slow.sendall(PREFACE[:1])
@@ -439,15 +528,19 @@ def main(binary):
         assert ready.startswith("READY "), ready
         port = int(ready.split()[1])
         for case in (health, padded_echo, slow_stream, invalid_length_isolated, expect,
-                     malformed_sequence, continuation_flood, reset_flood, timeout_isolation, trailers, cooperative_cancellation):
+                     malformed_sequence, continuation_flood, reset_flood, end_without_reset, end_after_response,
+                     end_is_bounded, closing_slots_give_way, timeout_isolation, trailers, cooperative_cancellation):
             case(port)
             results[case.__name__] = "passed"
             print(case.__name__ + ": passed", flush=True)
         results["curl"] = curl_probe(port)
-        drain(port, process)
-        stopped = True
-        results["drain"] = "passed"
-        assert process.wait(timeout=10) == 0
+        with connect(port) as idle:
+            drain(port, process)
+            stopped = True
+            results["drain"] = "passed"
+            assert codes(to_the_end(idle)) == [0]
+            # This client never closes. The server must not wait for it until the drain ends after 8 seconds.
+            assert process.wait(timeout=5) == 0
     finally:
         if process.poll() is None:
             if not stopped:

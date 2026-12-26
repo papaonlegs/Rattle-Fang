@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang_postgres::{Error, Field, Parameter, TransactionStatus};
+use fang_postgres::{Error, Field, Parameter, SessionOperations, TransactionStatus};
 use fang_postgres_secure::{Config, connect, pool, pool_extended};
 use std::fs;
 use std::net::SocketAddr;
@@ -88,6 +88,60 @@ fn extended_capacity(ca: &str, password: &[u8], capacity: usize) -> Result<(), E
     Ok(())
 }
 
+fn secure_repository<S: SessionOperations>(db: &mut S, timeout: Duration) -> Result<fang_postgres::QueryResult, Error> {
+    assert_eq!(db.transaction_status(), Some(TransactionStatus::Idle));
+    assert_eq!(db.query("SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()", &[])?.rows,
+        vec![vec![Field::Bool(true)]]);
+    db.query_command_with_timeout("CREATE TEMP TABLE secure_scope(n int4)", &[],
+        b"CREATE TABLE", TransactionStatus::Idle, timeout)?;
+    db.begin()?;
+    db.query_command_with_timeout("INSERT INTO secure_scope VALUES($1)", &[Parameter::I32(17)],
+        b"INSERT 0 1", TransactionStatus::InTransaction, timeout)?;
+    db.rollback()?;
+    assert_eq!(db.query("SELECT count(*) FROM secure_scope", &[])?.rows, vec![vec![Field::I64(0)]]);
+    db.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, timeout)?;
+    db.query_command_with_timeout("INSERT INTO secure_scope VALUES($1)", &[Parameter::I32(23)],
+        b"INSERT 0 1", TransactionStatus::InTransaction, timeout)?;
+    let commit = db.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, timeout)?;
+    assert_eq!(commit.command.as_slice(), b"COMMIT");
+    assert_eq!(commit.status, TransactionStatus::Idle);
+    db.query_with_timeout("SELECT n FROM secure_scope", &[], timeout)
+}
+
+fn secure_operations(ca: &str, password: &[u8]) -> Result<(), Error> {
+    let timeout = Duration::from_secs(5);
+    let mut direct = connect(&config(15434, "localhost", ca, password)?, timeout, timeout)?;
+    let owned = secure_repository(&mut direct, timeout)?;
+    direct.close()?;
+    assert_eq!(owned.rows, vec![vec![Field::I32(23)]]);
+    let pool = pool_extended(config(15434, "localhost", ca, password)?, 1, timeout)?;
+    let mut lease = pool.checkout(timeout)?;
+    let pid = lease.query("SELECT pg_backend_pid()", &[])?.rows;
+    let owned = secure_repository(&mut lease, timeout)?;
+    lease.release()?;
+    assert_eq!(owned.rows, vec![vec![Field::I32(23)]]);
+    let mut reused = pool.checkout(timeout)?;
+    assert_eq!(reused.query("SELECT pg_backend_pid()", &[])?.rows, pid);
+    assert_eq!(reused.query("SELECT to_regclass('pg_temp.secure_scope')::text", &[])?.rows, vec![vec![Field::Null]]);
+    reused.query_command_with_timeout("CREATE TEMP TABLE secure_deferred(n int4 UNIQUE DEFERRABLE INITIALLY DEFERRED)", &[],
+        b"CREATE TABLE", TransactionStatus::Idle, timeout)?;
+    reused.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, timeout)?;
+    reused.query_command_with_timeout("INSERT INTO secure_deferred VALUES(1),(1)", &[],
+        b"INSERT 0 2", TransactionStatus::InTransaction, timeout)?;
+    assert_eq!(reused.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, timeout),
+        Err(Error::Database(*b"23505")));
+    assert_eq!(reused.transaction_status(), None);
+    assert_eq!(reused.query("SELECT 1", &[]), Err(Error::Closed));
+    assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+    drop(reused);
+    let mut replacement = pool.checkout(timeout)?;
+    assert_ne!(replacement.query("SELECT pg_backend_pid()", &[])?.rows, pid);
+    replacement.release()?;
+    drop(pool);
+    println!("Verified scoped typed repository on TLS/SCRAM session and lease, rollback, exact command commit, owned result, reset and failed-COMMIT retirement");
+    Ok(())
+}
+
 fn main() -> Result<(), Error> {
     let mut args = std::env::args();
     args.next_bytes();
@@ -138,6 +192,7 @@ fn main() -> Result<(), Error> {
     assert!(pool_extended(config(15434, "localhost", &ca, &password)?, 129, timeout).is_err());
     // Existing pool() is intentionally still compatible with the 1–32 profile.
     assert!(fang_postgres_secure::pool(config(15434, "localhost", &ca, &password)?, 33, timeout).is_err());
+    secure_operations(&ca, &password)?;
     extended_capacity(&ca, &password, 100)?;
     extended_capacity(&ca, &password, 128)?;
     println!("Verified PostgreSQL TLS/SCRAM connection and pool passed");

@@ -1,0 +1,16 @@
+#![dialect(Rattle)]
+
+// Retain precisely the low nibble of the first octet, low six bits of
+// the third octet and every other octet. No randomness is created here.
+#[total]
+pub(crate) fn unpack(input: [u8; 10]) -> (u16, u64)
+    ensures rand_a_exact { result.0 ≡ specs.random_a_field input }
+    ensures rand_b_exact { result.1 ≡ specs.random_b_field input }
+    ensures bounds { result.0 < 4096 × result.1 < 4611686018427387904 }
+{
+    let [a, b, c, d, e, f, g, h, i, j] = input;
+    let rand_a = ((a % 16) as u16) * 256 + b as u16;
+    let rand_b = ((((((((c % 64) as u64) * 256 + d as u64) * 256 + e as u64)
+        * 256 + f as u64) * 256 + g as u64) * 256 + h as u64) * 256 + i as u64) * 256 + j as u64;
+    (rand_a, rand_b)
+}

@@ -1,0 +1,1296 @@
+#![dialect(Rust)]
+
+//! Fixed dedicated worker owner for the optional Argon2id profile. No
+//! HTTP/DB integration, caller callbacks, borrowed inputs or provider abort.
+use crate::{policy, queue_policy, Error, PasswordGate, PasswordHash, MAX_PASSWORD_BYTES,
+    PHC_BYTES, MAX_ACTIVE};
+use fang_tls_openssl::cleanse;
+use std::mem;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+pub const MAX_QUEUED: usize = 64;
+/// Logical initialized credential bytes across preparing, queued and running jobs.
+pub const MAX_CREDENTIAL_BYTES: usize = (MAX_ACTIVE as usize + MAX_QUEUED) *
+    (MAX_PASSWORD_BYTES + PHC_BYTES);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WorkerConfig {
+    pub workers: u32,
+    pub queue_capacity: usize,
+    pub memory_budget_kib: u32,
+    pub credential_budget_bytes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueueError {
+    InvalidConfig,
+    PasswordTooLong,
+    InvalidHash,
+    Busy,
+    Closed,
+    WorkerStart,
+}
+
+/// One delivered result, without Debug/Display or a cloneable verifier.
+pub enum PasswordCompletion {
+    Hash(Result<PasswordHash, Error>),
+    Verify(Result<bool, Error>),
+}
+
+pub enum TicketPoll {
+    Pending,
+    Ready(PasswordCompletion),
+    /// Cancelled, already consumed or no longer owned.
+    Gone,
+}
+
+// The Vec owns exactly its initialized credential bytes; moving the wrapper
+// does not copy the password. Zero the initialized slice before deallocation.
+// Caller buffers, allocators, panics/abort, foreign copies and provider state
+// remain separate trust boundaries.
+struct Secret(Vec<u8>);
+impl Secret {
+    fn copy_from(bytes: &[u8]) -> Self {
+        let mut owned = Vec::with_capacity(bytes.len());
+        owned.extend_from_slice(bytes);
+        Self(owned)
+    }
+    fn zeroed(bytes: usize) -> Self { Self(vec![0u8; bytes]) }
+    fn wipe(&mut self) { cleanse(self.0.as_mut_slice()); }
+}
+impl Drop for Secret {
+    fn drop(&mut self) { self.wipe(); }
+}
+
+struct Job {
+    password: Secret,
+    stored: Option<Secret>,
+    charge: usize,
+}
+
+impl Job {
+    fn execute(&self, gate: &PasswordGate) -> PasswordCompletion {
+        match &self.stored {
+            Some(stored) => PasswordCompletion::Verify(gate.verify(&self.password.0, &stored.0)),
+            None => PasswordCompletion::Hash(gate.hash(&self.password.0)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key { index: usize, generation: u64 }
+
+enum Phase {
+    Vacant,
+    Preparing { charge: usize },
+    Queued(Job),
+    Running { charge: usize, deliver: bool },
+    Ready(PasswordCompletion),
+}
+
+struct Slot { generation: u64, phase: Phase }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode { Open, Drain, Cancel }
+
+struct State {
+    mode: Mode,
+    slots: Vec<Slot>,
+    queue: Vec<Key>,
+    running: u32,
+    preparing: usize,
+    waiters: usize,
+    charged: usize,
+    last_generation: u64,
+}
+
+struct Shared {
+    config: WorkerConfig,
+    gate: PasswordGate,
+    state: Mutex<State>,
+    work: Condvar,
+    completed: Condvar,
+}
+
+impl Shared {
+    fn new(config: WorkerConfig) -> Result<Arc<Self>, QueueError> {
+        let count = queue_policy::slot_limit(config.workers, config.queue_capacity)
+            .ok_or(QueueError::InvalidConfig)?;
+        if !queue_policy::valid_budget(config.credential_budget_bytes) {
+            return Err(QueueError::InvalidConfig);
+        }
+        let gate = PasswordGate::new(config.workers, config.memory_budget_kib)
+            .map_err(|_| QueueError::InvalidConfig)?;
+        let mut slots = Vec::with_capacity(count);
+        for _ in 0..count {
+            slots.push(Slot { generation: 0, phase: Phase::Vacant });
+        }
+        Ok(Arc::new(Self {
+            config, gate,
+            state: Mutex::new(State {
+                mode: Mode::Open, slots,
+                queue: Vec::with_capacity(config.queue_capacity),
+                running: 0, preparing: 0, waiters: 0, charged: 0, last_generation: 0,
+            }),
+            work: Condvar::new(), completed: Condvar::new(),
+        }))
+    }
+
+    // Shared condition variable has waiters for different exact slot
+    // generations. Broadcast after the state transaction; notify_one
+    // could wake a ticket whose own condition did not change.
+    fn finish_result(&self, key: Key, completion: PasswordCompletion) -> bool {
+        let finished = {
+            let mut state = self.state.lock().unwrap();
+            state.finish(key, completion)
+        };
+        if finished { self.completed.notify_all(); }
+        finished
+    }
+
+    fn cancel_ticket(&self, key: Key) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.cancel(key);
+        }
+        self.completed.notify_all();
+    }
+
+    fn stop_mode(&self, mode: Mode) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.stop(mode);
+        }
+        self.work.notify_all();
+        self.completed.notify_all();
+    }
+}
+
+impl State {
+    fn matches(&self, key: Key) -> bool {
+        match self.slots.get(key.index) {
+            Some(slot) => queue_policy::same_generation(slot.generation, key.generation),
+            None => false,
+        }
+    }
+
+    fn has_queue_room(&self, maximum: usize) -> bool {
+        let Some(pending) = queue_policy::pending_total(self.queue.len(), self.preparing) else { return false; };
+        queue_policy::queue_room(pending, maximum)
+    }
+
+    fn refund_after_drop(&mut self, amount: usize) {
+        // Only a private transition calls this, after destroying the exact
+        // charged job. Impossible accounting corruption is not recovered
+        // by inventing a free slot or resetting the counter.
+        self.charged = queue_policy::refund(self.charged, amount)
+            .expect("password worker accounting");
+    }
+
+    // A preparation occupies both a retained slot and one future queue
+    // position before any credential buffer is allocated by its issuer.
+    fn reserve_preparation(&mut self, config: WorkerConfig, amount: usize) -> Result<Key, QueueError> {
+        if self.mode != Mode::Open { return Err(QueueError::Closed); }
+        if !self.has_queue_room(config.queue_capacity) { return Err(QueueError::Busy); }
+        let index = self.slots.iter().position(|slot| matches!(&slot.phase, Phase::Vacant))
+            .ok_or(QueueError::Busy)?;
+        let generation = queue_policy::next_generation(self.last_generation).ok_or(QueueError::Closed)?;
+        let next = queue_policy::charge(self.charged, amount, config.credential_budget_bytes)
+            .ok_or(QueueError::Busy)?;
+        let preparing = queue_policy::pending_total(self.preparing, 1).ok_or(QueueError::Busy)?;
+        self.charged = next;
+        self.preparing = preparing;
+        self.last_generation = generation;
+        self.slots[index] = Slot { generation, phase: Phase::Preparing { charge: amount } };
+        Ok(Key { index, generation })
+    }
+
+    fn can_commit(&self, key: Key, amount: usize) -> bool {
+        self.mode == Mode::Open && self.matches(key) &&
+            matches!(&self.slots[key.index].phase, Phase::Preparing { charge } if *charge == amount)
+    }
+
+    // Caller holds the same state guard used for can_commit. The queue
+    // position was reserved at admission; no second charge or credential copy.
+    fn commit_preparation(&mut self, key: Key, job: Job) {
+        assert!(self.can_commit(key, job.charge));
+        self.preparing = queue_policy::refund(self.preparing, 1).expect("password preparation occupancy");
+        self.slots[key.index].phase = Phase::Queued(job);
+        self.queue.push(key);
+    }
+
+    // Only the admitted owner calls after its owned initialized buffers
+    // have been cleansed and dropped, including an uncommitted/cancelled job.
+    fn abandon_preparation(&mut self, key: Key) -> bool {
+        if !self.matches(key) { return false; }
+        let charge = match &self.slots[key.index].phase {
+            Phase::Preparing { charge } => *charge,
+            _ => return false,
+        };
+        self.preparing = queue_policy::refund(self.preparing, 1).expect("password preparation occupancy");
+        self.refund_after_drop(charge);
+        self.slots[key.index].phase = Phase::Vacant;
+        true
+    }
+
+    fn take(&mut self, workers: u32) -> Option<(Key, Job)> {
+        if self.queue.is_empty() || self.mode == Mode::Cancel { return None; }
+        let key = self.queue.remove(0);
+        assert!(self.matches(key));
+        let phase = mem::replace(&mut self.slots[key.index].phase, Phase::Vacant);
+        let Phase::Queued(job) = phase else { panic!("password worker queue invariant"); };
+        self.running = policy::reserve(self.running, workers).expect("password worker occupancy");
+        self.slots[key.index].phase = Phase::Running { charge: job.charge, deliver: true };
+        Some((key, job))
+    }
+
+    // Only the owning worker calls this after its synchronous operation has
+    // returned and its owned credentials have been cleansed/dropped.
+    fn finish(&mut self, key: Key, completion: PasswordCompletion) -> bool {
+        if !self.matches(key) { return false; }
+        let (charge, deliver) = match &self.slots[key.index].phase {
+            Phase::Running { charge, deliver } => (*charge, *deliver),
+            _ => return false,
+        };
+        self.running = policy::release(self.running).expect("password worker occupancy");
+        self.refund_after_drop(charge);
+        if deliver { self.slots[key.index].phase = Phase::Ready(completion); }
+        else { self.slots[key.index].phase = Phase::Vacant; drop(completion); }
+        true
+    }
+
+    fn cancel(&mut self, key: Key) {
+        if !self.matches(key) { return; }
+        let phase = mem::replace(&mut self.slots[key.index].phase, Phase::Vacant);
+        match phase {
+            Phase::Vacant => (),
+            Phase::Preparing { charge } => {
+                // No ticket exists yet. Stop disables commit; the unique
+                // external preparation still owns its initialized bytes.
+                self.slots[key.index].phase = Phase::Preparing { charge };
+            }
+            Phase::Queued(job) => {
+                let position = self.queue.iter().position(|queued| *queued == key)
+                    .expect("password worker queue invariant");
+                self.queue.remove(position);
+                let charge = job.charge;
+                // Bounded initialized credential cleanse occurs under the
+                // short state lock before the slot/byte charge is refunded.
+                // No KDF, random generation, I/O or wait under the lock.
+                drop(job);
+                self.refund_after_drop(charge);
+            }
+            Phase::Running { charge, .. } => {
+                // Invalidate delivery only. The owned job, real active KDF
+                // permit, worker slot, and bytes remain until worker return.
+                self.slots[key.index].phase = Phase::Running { charge, deliver: false };
+            }
+            Phase::Ready(completion) => drop(completion),
+        }
+    }
+
+    fn poll(&mut self, key: Key) -> TicketPoll {
+        if !self.matches(key) { return TicketPoll::Gone; }
+        if matches!(&self.slots[key.index].phase, Phase::Ready(_)) {
+            let phase = mem::replace(&mut self.slots[key.index].phase, Phase::Vacant);
+            let Phase::Ready(completion) = phase else { panic!("password worker completion invariant"); };
+            return TicketPoll::Ready(completion);
+        }
+        match &self.slots[key.index].phase {
+            Phase::Queued(_) | Phase::Running { deliver: true, .. } => TicketPoll::Pending,
+            _ => TicketPoll::Gone,
+        }
+    }
+
+    fn stop(&mut self, mode: Mode) {
+        assert!(mode != Mode::Open);
+        self.mode = mode;
+        if mode == Mode::Cancel {
+            for index in 0..self.slots.len() {
+                let key = Key { index, generation: self.slots[index].generation };
+                self.cancel(key);
+            }
+        }
+    }
+}
+
+fn submit(shared: &Arc<Shared>, password: &[u8], stored: Option<&[u8]>)
+    -> Result<PasswordTicket, QueueError> {
+    let password_bytes = policy::password_size(password.len()).ok_or(QueueError::PasswordTooLong)?;
+    let stored_bytes = match stored {
+        Some(bytes) => policy::phc_size(bytes.len()).ok_or(QueueError::InvalidHash)?,
+        None => 0,
+    };
+    // These have independently admitted maxima 1024 and 97 respectively.
+    let amount = password_bytes + stored_bytes;
+    // Do not wait for contended admission. Capacity includes retained ready
+    // results as well as running/queued jobs, so abandoned users cannot
+    // accumulate unbounded completed verifier objects.
+    let mut state = shared.state.try_lock().map_err(|_| QueueError::Busy)?;
+    if state.mode != Mode::Open { return Err(QueueError::Closed); }
+    if !state.has_queue_room(shared.config.queue_capacity) {
+        return Err(QueueError::Busy);
+    }
+    let index = state.slots.iter().position(|slot| matches!(&slot.phase, Phase::Vacant))
+        .ok_or(QueueError::Busy)?;
+    let generation = queue_policy::next_generation(state.last_generation).ok_or(QueueError::Closed)?;
+    let next = queue_policy::charge(state.charged, amount, shared.config.credential_budget_bytes)
+        .ok_or(QueueError::Busy)?;
+    // Charge before copying either credential. No user/provider work can
+    // run concurrently inside this short bounded allocation/copy section.
+    state.charged = next;
+    state.last_generation = generation;
+    let job = Job {
+        password: Secret::copy_from(password),
+        stored: stored.map(Secret::copy_from),
+        charge: amount,
+    };
+    let key = Key { index, generation };
+    state.slots[index] = Slot { generation, phase: Phase::Queued(job) };
+    state.queue.push(key);
+    shared.work.notify_one();
+    Ok(PasswordTicket { shared: shared.clone(), key: Some(key) })
+}
+
+fn prepare(shared: &Arc<Shared>, password_len: usize, verify: bool)
+    -> Result<PreparedPassword, QueueError> {
+    let password_bytes = policy::password_size(password_len).ok_or(QueueError::PasswordTooLong)?;
+    let stored_bytes = if verify { PHC_BYTES } else { 0 };
+    // Both lengths have fixed admitted maxima. The real queue and byte
+    // state is reserved before allocating either exact initialized buffer.
+    let amount = password_bytes + stored_bytes;
+    let key = {
+        let mut state = shared.state.try_lock().map_err(|_| QueueError::Busy)?;
+        state.reserve_preparation(shared.config, amount)?
+    };
+    let mut prepared = PreparedPassword { shared: shared.clone(), key: Some(key), job: None };
+    prepared.job = Some(Job {
+        password: Secret::zeroed(password_bytes),
+        stored: if verify { Some(Secret::zeroed(PHC_BYTES)) } else { None },
+        charge: amount,
+    });
+    Ok(prepared)
+}
+
+/// One reserved, non-cloneable preparation of a real queued password job.
+/// The exact initialized secret slices belong to this issuer until commit
+/// or disposal; the caller must fill them with its admitted decoded bytes.
+/// No worker can execute this preparation before commit. No callback or
+/// borrowed input is retained. Dispose on input failure, without commit.
+pub struct PreparedPassword {
+    shared: Arc<Shared>,
+    key: Option<Key>,
+    job: Option<Job>,
+}
+
+impl PreparedPassword {
+    /// Fill the exact zero-initialized password slice; no owned input copy
+    /// is needed. The supplied bytes, including any NUL, are the password.
+    pub fn password_mut(&mut self) -> &mut [u8] {
+        self.job.as_mut().expect("password preparation").password.0.as_mut_slice()
+    }
+
+    /// A verify preparation also owns exactly 97 initialized PHC bytes.
+    /// The full canonical profile is still parsed only by the CPU worker.
+    pub fn stored_mut(&mut self) -> Option<&mut [u8]> {
+        let job = self.job.as_mut().expect("password preparation");
+        job.stored.as_mut().map(|stored| stored.0.as_mut_slice())
+    }
+
+    /// Move the initialized credential owner into its reserved queue slot.
+    /// The caller must release any database lease before committing; the
+    /// worker may begin immediately. On Busy/Closed the consumed owner is
+    /// cleansed and refunded, not retried. No credential copy or user
+    /// callback occurs while committing the short state transaction.
+    pub fn commit(mut self) -> Result<PasswordTicket, QueueError> {
+        self.try_commit()
+    }
+
+    fn try_commit(&mut self) -> Result<PasswordTicket, QueueError> {
+        let key = self.key.expect("password preparation");
+        {
+            let mut state = self.shared.state.try_lock().map_err(|_| QueueError::Busy)?;
+            let amount = self.job.as_ref().expect("password preparation").charge;
+            if !state.can_commit(key, amount) { return Err(QueueError::Closed); }
+            let job = self.job.take().expect("password preparation");
+            state.commit_preparation(key, job);
+            self.key = None;
+        }
+        self.shared.work.notify_one();
+        Ok(PasswordTicket { shared: self.shared.clone(), key: Some(key) })
+    }
+
+    /// Dispose without starting work. The cleanup acquires only the short
+    /// state lock after cleansing and dropping the exact owned buffers.
+    pub fn cancel(self) { drop(self); }
+}
+
+impl Drop for PreparedPassword {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            drop(self.job.take());
+            let mut state = self.shared.state.lock().unwrap();
+            assert!(state.abandon_preparation(key));
+        }
+    }
+}
+
+fn worker(shared: Arc<Shared>) {
+    run_worker(shared, |gate, job| job.execute(gate));
+}
+
+// The sole production caller above supplies the fixed native operation. A
+// test-only controlled closure can witness transitions while work is held;
+// there is no public/custom executor or secret-retaining callback.
+fn run_worker<F: Fn(&PasswordGate, &Job) -> PasswordCompletion>(shared: Arc<Shared>, execute: F) {
+    loop {
+        let (key, job) = {
+            let mut state = shared.state.lock().unwrap();
+            loop {
+                if let Some(work) = state.take(shared.config.workers) { break work; }
+                if state.mode != Mode::Open { return; }
+                state = shared.work.wait(state).unwrap();
+            }
+        };
+        let completion = execute(&shared.gate, &job);
+        drop(job);
+        // Stale or duplicate completions cannot return another job's charge
+        // or deliver a result. Broadcast only after the actual transition
+        // and after the provider's owned credential cleanup.
+        assert!(shared.finish_result(key, completion));
+    }
+}
+
+/// Non-cloneable one-shot ticket. No secret is stored in this handle.
+pub struct PasswordTicket { shared: Arc<Shared>, key: Option<Key> }
+
+impl PasswordTicket {
+    /// Try a short state lock; contention reports Pending. Does not wait
+    /// on the KDF, perform provider work, or run a network callback.
+    pub fn poll(&mut self) -> TicketPoll {
+        let Some(key) = self.key else { return TicketPoll::Gone; };
+        let Ok(mut state) = self.shared.state.try_lock() else { return TicketPoll::Pending; };
+        let result = state.poll(key);
+        if !matches!(&result, TicketPoll::Pending) { self.key = None; }
+        result
+    }
+
+    /// Transfer the unique ticket into a consuming coordinator wait and
+    /// one optional generation-bound cancellation handle. No new job or
+    /// credential copy. Use the wait only on a fixed bounded application
+    /// coordinator, never a network worker or while holding a DB lease.
+    pub fn into_wait(self) -> (PasswordWait, PasswordCancellation) {
+        let cancellation = PasswordCancellation { shared: self.shared.clone(), key: self.key };
+        (PasswordWait { ticket: self }, cancellation)
+    }
+
+    /// Cancel delivery. Queued work is cleansed and removed, running work
+    /// keeps its exact slot and byte charge until the provider returns.
+    /// This short state-lock operation never waits for the KDF itself.
+    pub fn cancel(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.shared.cancel_ticket(key);
+        }
+    }
+}
+
+impl Drop for PasswordTicket {
+    fn drop(&mut self) { self.cancel(); }
+}
+
+/// A non-cloneable capability to cancel a single ticket generation.
+/// Dropping it is inert; explicitly consuming cancel is idempotent for a
+/// gone or stale generation and cannot cancel a later job in the slot.
+pub struct PasswordCancellation { shared: Arc<Shared>, key: Option<Key> }
+
+impl PasswordCancellation {
+    /// Discard delivery and wake a waiting coordinator. This takes only
+    /// the short state transaction; a running native KDF is not aborted
+    /// or refunded early. A stale cancellation cannot consume a result.
+    pub fn cancel(mut self) {
+        if let Some(key) = self.key.take() { self.shared.cancel_ticket(key); }
+    }
+}
+
+/// A non-cloneable, consuming wait for a unique password ticket.
+/// This is not a network-worker wait or a provider deadline. The caller
+/// must arrange a real deadline/peer cancellation through the paired
+/// PasswordCancellation, and must release any database lease first.
+pub struct PasswordWait { ticket: PasswordTicket }
+
+impl PasswordWait {
+    /// Wait on the shared condition variable, rechecking only this exact
+    /// generation under the state mutex after each notification. There
+    /// can be at most one waiter per admitted slot in aggregate, even if
+    /// a cancelled/stale waiter has not yet been scheduled to exit.
+    /// Ok(None) is gone/cancelled, not an accepted credential. Busy
+    /// consumes/cancels the ticket rather than retaining unbounded waiters.
+    /// A hung provider can outlive a cancelled wait; its real resources
+    /// are still retained until actual return.
+    pub fn wait(mut self) -> Result<Option<PasswordCompletion>, QueueError> {
+        let Some(key) = self.ticket.key else { return Ok(None); };
+        let shared = self.ticket.shared.clone();
+        let mut state = shared.state.lock().unwrap();
+        let mut registered = false;
+        loop {
+            let result = state.poll(key);
+            match result {
+                TicketPoll::Pending => {
+                    if !registered {
+                        let Some(next) = queue_policy::charge(state.waiters, 1, state.slots.len()) else {
+                            // Drop the guard before the consumed ticket
+                            // destructor cancels its own delivery.
+                            drop(state);
+                            return Err(QueueError::Busy);
+                        };
+                        state.waiters = next;
+                        registered = true;
+                    }
+                    state = shared.completed.wait(state).unwrap();
+                }
+                TicketPoll::Ready(completion) => {
+                    if registered {
+                        state.waiters = queue_policy::refund(state.waiters, 1).expect("password waiter occupancy");
+                    }
+                    self.ticket.key = None;
+                    return Ok(Some(completion));
+                }
+                TicketPoll::Gone => {
+                    if registered {
+                        state.waiters = queue_policy::refund(state.waiters, 1).expect("password waiter occupancy");
+                    }
+                    self.ticket.key = None;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+/// Dedicated optional password CPU workers. Share a finite instance;
+/// shutdown/drop joins actual running work and must not run on an HTTP worker.
+pub struct PasswordWorkers {
+    shared: Arc<Shared>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl PasswordWorkers {
+    pub fn new(config: WorkerConfig) -> Result<Self, QueueError> {
+        let shared = Shared::new(config)?;
+        let mut owner = Self { shared, handles: Vec::with_capacity(config.workers as usize) };
+        for _ in 0..config.workers {
+            let worker_state = owner.shared.clone();
+            let handle = thread::Builder::new().spawn(move || worker(worker_state))
+                .map_err(|_| QueueError::WorkerStart)?;
+            owner.handles.push(handle);
+        }
+        Ok(owner)
+    }
+
+    /// Admit a real queue position and exact byte charge before decoding
+    /// or allocating a caller credential. Dropping the owner cancels it.
+    pub fn prepare_hash(&self, decoded_len: usize) -> Result<PreparedPassword, QueueError> {
+        prepare(&self.shared, decoded_len, false)
+    }
+
+    /// Admit the exact decoded password and fixed PHC buffer in the same
+    /// real queue/byte budget. No KDF runs until the unique owner commits.
+    pub fn prepare_verify(&self, decoded_len: usize) -> Result<PreparedPassword, QueueError> {
+        prepare(&self.shared, decoded_len, true)
+    }
+
+    pub fn submit_hash(&self, password: &[u8]) -> Result<PasswordTicket, QueueError> {
+        submit(&self.shared, password, None)
+    }
+
+    /// The exact PHC byte length is checked before copying. The native
+    /// full canonical profile parse and KDF verification happen in the
+    /// dedicated worker, as one redacted PasswordCompletion::Verify.
+    pub fn submit_verify(&self, password: &[u8], stored: &[u8]) -> Result<PasswordTicket, QueueError> {
+        submit(&self.shared, password, Some(stored))
+    }
+
+    /// Close admission, cancel queued/ready delivery and join running work.
+    /// Native KDF calls cannot be interrupted. May block until provider return.
+    pub fn shutdown(mut self) { self.stop(Mode::Cancel); }
+
+    /// Close admission, process admitted queued work, join workers. Existing
+    /// tickets can still take completed results afterwards.
+    pub fn drain(mut self) { self.stop(Mode::Drain); }
+
+    fn stop(&mut self, mode: Mode) {
+        if self.handles.is_empty() { return; }
+        self.shared.stop_mode(mode);
+        // Never join while holding the state or the native KDF gate.
+        while let Some(handle) = self.handles.pop() { handle.join().unwrap(); }
+    }
+}
+
+impl Drop for PasswordWorkers {
+    fn drop(&mut self) { self.stop(Mode::Cancel); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MEMORY_KIB, PHC_BYTES};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    fn config(workers: u32, queue_capacity: usize, credential_budget_bytes: usize) -> WorkerConfig {
+        WorkerConfig { workers, queue_capacity, memory_budget_kib: MEMORY_KIB * workers,
+            credential_budget_bytes }
+    }
+
+    fn gone(ticket: &mut PasswordTicket) { assert!(matches!(ticket.poll(), TicketPoll::Gone)); }
+
+    fn await_condition<F: Fn() -> bool>(test: F) {
+        let start = Instant::now();
+        while !test() {
+            assert!(start.elapsed() < Duration::from_secs(30), "password worker fixture deadline");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn exact_config_and_scalar_bounds() {
+        for workers in [0u32, 9] { assert!(matches!(Shared::new(config(workers, 1, 1)), Err(QueueError::InvalidConfig))); }
+        for queue in [0usize, 65] { assert!(matches!(Shared::new(config(1, queue, 1)), Err(QueueError::InvalidConfig))); }
+        for bytes in [0usize, MAX_CREDENTIAL_BYTES + 1] {
+            assert!(matches!(Shared::new(config(1, 1, bytes)), Err(QueueError::InvalidConfig)));
+        }
+        let mut inadequate = config(2, 1, 10);
+        inadequate.memory_budget_kib -= 1;
+        assert!(matches!(Shared::new(inadequate), Err(QueueError::InvalidConfig)));
+        let maximum = Shared::new(config(8, 64, MAX_CREDENTIAL_BYTES)).unwrap();
+        assert_eq!(maximum.state.lock().unwrap().slots.len(), 72);
+        assert_eq!(MAX_CREDENTIAL_BYTES, 80712);
+        assert_eq!(queue_policy::slot_limit(8,64), Some(72));
+        assert_eq!(queue_policy::slot_limit(1,1), Some(2));
+        assert!(queue_policy::queue_room(63,64));
+        assert!(!queue_policy::queue_room(64,64));
+        assert_eq!(queue_policy::charge(3,2,5), Some(5));
+        assert_eq!(queue_policy::charge(3,3,5), None);
+        assert_eq!(queue_policy::charge(usize::MAX,1,usize::MAX), None);
+        assert_eq!(queue_policy::refund(0,1), None);
+        assert_eq!(queue_policy::refund(5,5), Some(0));
+        assert_eq!(queue_policy::next_generation(u64::MAX-1), Some(u64::MAX));
+        assert_eq!(queue_policy::next_generation(u64::MAX), None);
+        // Inspect only the live owned initialized buffer, never freed memory.
+        let mut secret = Secret::copy_from(b"synthetic fixture");
+        secret.wipe();
+        assert!(secret.0.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn queued_cancellation_exact_charge_fifo_and_one_shot_reuse() {
+        let shared = Shared::new(config(1,2,5)).unwrap();
+        assert!(matches!(submit(&shared,&[0;MAX_PASSWORD_BYTES+1],None),Err(QueueError::PasswordTooLong)));
+        assert!(matches!(submit(&shared,b"x",Some(&[0;96])),Err(QueueError::InvalidHash)));
+        let mut first = submit(&shared,b"abc",None).unwrap();
+        let stale = first.key.unwrap();
+        let mut second = submit(&shared,b"de",None).unwrap();
+        assert!(matches!(submit(&shared,b"",None),Err(QueueError::Busy)));
+        assert_eq!(shared.state.lock().unwrap().charged,5);
+        first.cancel();
+        gone(&mut first);
+        assert_eq!(shared.state.lock().unwrap().charged,2);
+        // Byte cap rejects even though a queue slot is available.
+        assert!(matches!(submit(&shared,b"1234",None),Err(QueueError::Busy)));
+        let mut third = submit(&shared,b"fgh",None).unwrap();
+        assert_ne!(third.key.unwrap().generation, stale.generation);
+        {
+            let mut state = shared.state.lock().unwrap();
+            assert!(!state.finish(stale,PasswordCompletion::Verify(Ok(true))));
+            assert_eq!(state.charged,5);
+            let (key,job) = state.take(1).unwrap();
+            assert!(key == second.key.unwrap());
+            assert_eq!(job.password.0.as_slice(),b"de");
+            drop(job);
+            assert!(state.finish(key,PasswordCompletion::Verify(Ok(false))));
+            assert!(!state.finish(key,PasswordCompletion::Verify(Ok(true))));
+            assert_eq!(state.charged,3);
+            let (key,job) = state.take(1).unwrap();
+            assert!(key == third.key.unwrap());
+            assert_eq!(key.index,stale.index);
+            // Old generation while the very same slot is actually running:
+            // a stale completion must not refund or consume the replacement.
+            assert!(!state.finish(stale,PasswordCompletion::Verify(Ok(false))));
+            assert_eq!(state.charged,3);
+            assert_eq!(state.running,1);
+            assert_eq!(job.password.0.as_slice(),b"fgh");
+            drop(job);
+            assert!(state.finish(key,PasswordCompletion::Verify(Ok(true))));
+            assert_eq!(state.charged,0);
+        }
+        assert!(matches!(second.poll(),TicketPoll::Ready(PasswordCompletion::Verify(Ok(false)))));
+        gone(&mut second);
+        assert!(matches!(third.poll(),TicketPoll::Ready(PasswordCompletion::Verify(Ok(true)))));
+        gone(&mut third);
+        let mut state = shared.state.lock().unwrap();
+        state.last_generation = u64::MAX;
+        drop(state);
+        assert!(matches!(submit(&shared,b"x",None),Err(QueueError::Closed)));
+    }
+
+    #[test]
+    fn retained_results_bound_slot_count_and_phc_bytes_are_charged() {
+        let shared = Shared::new(config(1,1,PHC_BYTES+1)).unwrap();
+        let mut first = submit(&shared,b"x",Some(&[0;PHC_BYTES])).unwrap();
+        assert_eq!(shared.state.lock().unwrap().charged,PHC_BYTES+1);
+        {
+            let mut state = shared.state.lock().unwrap();
+            let (key,job) = state.take(1).unwrap();
+            assert!(job.stored.is_some());
+            drop(job);
+            assert!(state.finish(key,PasswordCompletion::Verify(Err(Error::InvalidHash))));
+        }
+        let mut second = submit(&shared,b"y",None).unwrap();
+        {
+            let mut state = shared.state.lock().unwrap();
+            let (key,job) = state.take(1).unwrap();
+            drop(job);
+            assert!(state.finish(key,PasswordCompletion::Verify(Ok(false))));
+            assert_eq!(state.running,0);
+            assert_eq!(state.charged,0);
+            assert!(state.queue.is_empty());
+        }
+        // Both finite result slots are retained, despite no queued bytes or
+        // running work. A dropped/consumed ticket releases only its own slot.
+        assert!(matches!(submit(&shared,b"",None),Err(QueueError::Busy)));
+        first.cancel();
+        gone(&mut first);
+        let replacement = submit(&shared,b"",None).unwrap();
+        drop(replacement);
+        assert!(matches!(second.poll(),TicketPoll::Ready(PasswordCompletion::Verify(Ok(false)))));
+        gone(&mut second);
+    }
+
+    #[test]
+    fn running_cancel_retains_exact_gate_and_charge_until_worker_returns() {
+        let shared = Shared::new(config(1,2,5)).unwrap();
+        let mut first = submit(&shared,b"abcd",None).unwrap();
+        let mut queued = submit(&shared,b"e",None).unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let resume = Arc::new(AtomicBool::new(false));
+        let worker_state = shared.clone();
+        let on_enter = entered.clone();
+        let on_resume = resume.clone();
+        let handle = thread::spawn(move || {
+            run_worker(worker_state, |gate,job| {
+                let _permit = gate.enter().unwrap();
+                assert_eq!(job.password.0.len(),4);
+                on_enter.store(true,Ordering::Release);
+                await_condition(|| on_resume.load(Ordering::Acquire));
+                PasswordCompletion::Verify(Ok(true))
+            });
+        });
+        await_condition(|| entered.load(Ordering::Acquire));
+        first.cancel();
+        gone(&mut first);
+        queued.cancel();
+        gone(&mut queued);
+        {
+            let state = shared.state.lock().unwrap();
+            assert_eq!(state.running,1);
+            assert_eq!(state.charged,4);
+            assert!(state.queue.is_empty());
+        }
+        assert!(matches!(shared.gate.enter(),Err(Error::Busy)));
+        // Queue has room but the still-running credential is charged.
+        assert!(matches!(submit(&shared,b"xx",None),Err(QueueError::Busy)));
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.stop(Mode::Cancel);
+            shared.work.notify_all();
+            assert_eq!(state.charged,4);
+        }
+        assert!(matches!(submit(&shared,b"",None),Err(QueueError::Closed)));
+        resume.store(true,Ordering::Release);
+        handle.join().unwrap();
+        let state = shared.state.lock().unwrap();
+        assert_eq!(state.running,0);
+        assert_eq!(state.charged,0);
+        assert!(state.slots.iter().all(|slot| matches!(&slot.phase,Phase::Vacant)));
+        drop(state);
+        assert!(shared.gate.enter().is_ok());
+    }
+
+    fn submit_hash_fixture(owner: &PasswordWorkers) -> PasswordTicket {
+        let start = Instant::now();
+        loop {
+            match owner.submit_hash(b"synthetic queue fixture") {
+                Ok(ticket) => return ticket,
+                Err(QueueError::Busy) => {
+                    assert!(start.elapsed() < Duration::from_secs(30));
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => panic!("unexpected password queue admission"),
+            }
+        }
+    }
+
+    fn submit_verify_fixture(owner:&PasswordWorkers,password:&[u8],stored:&[u8])->PasswordTicket {
+        let start = Instant::now();
+        loop {
+            match owner.submit_verify(password,stored) {
+                Ok(ticket) => return ticket,
+                Err(QueueError::Busy) => {
+                    assert!(start.elapsed() < Duration::from_secs(30));
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => panic!("unexpected password queue admission"),
+            }
+        }
+    }
+
+    #[test]
+    fn lock_contention_no_wait_and_shutdown_cancels_ready_and_queued() {
+        let shared=Shared::new(config(1,2,10)).unwrap();
+        let mut completed=submit(&shared,b"x",None).unwrap();
+        let mut queued=submit(&shared,b"yz",None).unwrap();
+        {
+            let mut state=shared.state.lock().unwrap();
+            assert!(matches!(submit(&shared,b"",None),Err(QueueError::Busy)));
+            assert!(matches!(completed.poll(),TicketPoll::Pending));
+            let (key,job)=state.take(1).unwrap();
+            drop(job);
+            assert!(state.finish(key,PasswordCompletion::Verify(Ok(true))));
+            assert_eq!(state.charged,2);
+            state.stop(Mode::Cancel);
+            assert_eq!(state.charged,0);
+            assert_eq!(state.running,0);
+            assert!(state.queue.is_empty());
+            assert!(state.slots.iter().all(|slot| matches!(&slot.phase,Phase::Vacant)));
+        }
+        gone(&mut completed);
+        gone(&mut queued);
+        assert!(matches!(submit(&shared,b"",None),Err(QueueError::Closed)));
+
+        let owner=PasswordWorkers::new(config(1,1,MAX_CREDENTIAL_BYTES)).unwrap();
+        let mut pending=submit_hash_fixture(&owner);
+        owner.shutdown();
+        gone(&mut pending);
+    }
+
+    #[test]
+    fn prepared_owner_charges_real_queue_before_copy_and_moves_once() {
+        let shared = Shared::new(config(1,2,PHC_BYTES+3)).unwrap();
+        assert_eq!(queue_policy::pending_total(64,0),Some(64));
+        assert_eq!(queue_policy::pending_total(63,1),Some(64));
+        assert_eq!(queue_policy::pending_total(64,1),None);
+        assert_eq!(queue_policy::pending_total(usize::MAX,usize::MAX),None);
+        assert!(matches!(prepare(&shared,MAX_PASSWORD_BYTES+1,false),Err(QueueError::PasswordTooLong)));
+        let mut prepared = prepare(&shared,3,false).unwrap();
+        let stale=prepared.key.unwrap();
+        {
+            let mut state=shared.state.lock().unwrap();
+            assert_eq!(state.preparing,1);
+            assert_eq!(state.charged,3);
+            assert!(state.queue.is_empty());
+            assert!(state.take(1).is_none());
+        }
+        assert!(prepared.password_mut().iter().all(|byte| *byte==0));
+        assert!(prepared.stored_mut().is_none());
+        assert!(matches!(prepare(&shared,1,true),Err(QueueError::Busy)));
+        let direct=submit(&shared,b"x",None).unwrap();
+        assert!(matches!(prepare(&shared,0,false),Err(QueueError::Busy)));
+        assert!(matches!(submit(&shared,b"",None),Err(QueueError::Busy)));
+        drop(direct);
+        prepared.password_mut().copy_from_slice(b"a\0z");
+        let mut ticket=prepared.commit().unwrap();
+        {
+            let mut state=shared.state.lock().unwrap();
+            assert_eq!(state.preparing,0);
+            assert_eq!(state.charged,3);
+            assert!(!state.abandon_preparation(stale));
+            let (key,job)=state.take(1).unwrap();
+            assert!(key == stale);
+            assert!(job.password.0.as_slice() == b"a\0z");
+            assert!(job.stored.is_none());
+            drop(job);
+            assert!(state.finish(key,PasswordCompletion::Verify(Ok(true))));
+        }
+        assert!(matches!(ticket.poll(),TicketPoll::Ready(PasswordCompletion::Verify(Ok(true)))));
+        gone(&mut ticket);
+        let empty=prepare(&shared,0,false).unwrap();
+        assert_ne!(empty.key.unwrap().generation,stale.generation);
+        assert_eq!(empty.key.unwrap().index,stale.index);
+        assert_eq!(shared.state.lock().unwrap().preparing,1);
+        assert!(!shared.state.lock().unwrap().abandon_preparation(stale));
+        empty.cancel();
+        let state=shared.state.lock().unwrap();
+        assert_eq!(state.preparing,0);
+        assert_eq!(state.charged,0);
+        assert!(state.slots.iter().all(|slot| matches!(&slot.phase,Phase::Vacant)));
+    }
+
+    #[test]
+    fn contended_commit_keeps_exact_charge_until_disposal() {
+        let shared=Shared::new(config(1,1,3)).unwrap();
+        let mut grant=prepare(&shared,3,false).unwrap();
+        grant.password_mut().copy_from_slice(b"abc");
+        let key=grant.key.unwrap();
+        let holding=Arc::new(AtomicBool::new(false));
+        let busy=Arc::new(AtomicBool::new(false));
+        let disposed=Arc::new(AtomicBool::new(false));
+        let lock_state=shared.clone();
+        let lock_holding=holding.clone();
+        let saw_busy=busy.clone();
+        let saw_disposed=disposed.clone();
+        let holder=thread::spawn(move || {
+            let state=lock_state.state.lock().unwrap();
+            lock_holding.store(true,Ordering::Release);
+            await_condition(|| saw_busy.load(Ordering::Acquire));
+            assert_eq!(state.preparing,1);
+            assert_eq!(state.charged,3);
+            assert!(state.queue.is_empty());
+            assert!(!state.can_commit(Key{index:key.index,generation:0},3));
+            assert!(!saw_disposed.load(Ordering::Acquire));
+            assert!(matches!(submit(&lock_state,b"",None),Err(QueueError::Busy)));
+        });
+        await_condition(|| holding.load(Ordering::Acquire));
+        // Exercise the same try_commit used by public consuming commit;
+        // signal its Busy result before dropping on the other thread.
+        assert!(matches!(grant.try_commit(),Err(QueueError::Busy)));
+        busy.store(true,Ordering::Release);
+        drop(grant);
+        disposed.store(true,Ordering::Release);
+        holder.join().unwrap();
+        let state=shared.state.lock().unwrap();
+        assert_eq!(state.preparing,0);
+        assert_eq!(state.charged,0);
+        assert!(state.queue.is_empty());
+        drop(state);
+        let replacement=prepare(&shared,3,false).unwrap();
+        assert_ne!(replacement.key.unwrap().generation,key.generation);
+        assert!(!shared.state.lock().unwrap().abandon_preparation(key));
+        drop(replacement);
+        assert_eq!(shared.state.lock().unwrap().charged,0);
+    }
+
+    #[test]
+    fn uncommitted_verify_owner_retains_charge_through_stop_and_drop() {
+        for mode in [Mode::Drain,Mode::Cancel] {
+            let shared=Shared::new(config(1,1,MAX_PASSWORD_BYTES+PHC_BYTES)).unwrap();
+            let mut grant=prepare(&shared,MAX_PASSWORD_BYTES,true).unwrap();
+            assert_eq!(grant.password_mut().len(),MAX_PASSWORD_BYTES);
+            assert_eq!(grant.stored_mut().unwrap().len(),PHC_BYTES);
+            assert!(grant.password_mut().iter().all(|byte| *byte==0));
+            assert!(grant.stored_mut().unwrap().iter().all(|byte| *byte==0));
+            grant.password_mut()[0]=b'x';
+            grant.stored_mut().unwrap()[0]=b'$';
+            {
+                let mut state=shared.state.lock().unwrap();
+                assert!(matches!(prepare(&shared,0,false),Err(QueueError::Busy)));
+                state.stop(mode);
+                assert_eq!(state.preparing,1);
+                assert_eq!(state.charged,MAX_PASSWORD_BYTES+PHC_BYTES);
+                assert!(state.take(1).is_none());
+            }
+            assert!(matches!(submit(&shared,b"",None),Err(QueueError::Closed)));
+            assert!(matches!(prepare(&shared,0,false),Err(QueueError::Closed)));
+            assert!(matches!(grant.commit(),Err(QueueError::Closed)));
+            let state=shared.state.lock().unwrap();
+            assert_eq!(state.preparing,0);
+            assert_eq!(state.charged,0);
+            assert!(state.slots.iter().all(|slot| matches!(&slot.phase,Phase::Vacant)));
+        }
+        let shared=Shared::new(config(1,1,PHC_BYTES)).unwrap();
+        let mut grant=prepare(&shared,0,true).unwrap();
+        assert!(grant.password_mut().is_empty());
+        assert!(grant.stored_mut().is_some());
+        // Dropping before commit is a normal decode-error disposal path.
+        drop(grant);
+        assert_eq!(shared.state.lock().unwrap().charged,0);
+        assert_eq!(shared.state.lock().unwrap().preparing,0);
+        shared.state.lock().unwrap().last_generation=u64::MAX;
+        assert!(matches!(prepare(&shared,0,false),Err(QueueError::Closed)));
+    }
+
+    #[test]
+    fn actual_owner_joins_without_forcing_external_preparation_disposal() {
+        for mode in [Mode::Drain,Mode::Cancel] {
+            let owner=PasswordWorkers::new(config(1,1,3)).unwrap();
+            let start=Instant::now();
+            let mut grant=loop {
+                match owner.prepare_hash(3) {
+                    Ok(grant)=>break grant,
+                    Err(QueueError::Busy)=>{
+                        assert!(start.elapsed()<Duration::from_secs(30));
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_)=>panic!("unexpected prepared owner admission"),
+                }
+            };
+            grant.password_mut().copy_from_slice(b"abc");
+            let shared=owner.shared.clone();
+            if mode==Mode::Drain {owner.drain();} else {owner.shutdown();}
+            {
+                let state=shared.state.lock().unwrap();
+                assert_eq!(state.preparing,1);
+                assert_eq!(state.charged,3);
+                assert_eq!(state.running,0);
+                assert!(state.queue.is_empty());
+            }
+            assert!(matches!(grant.commit(),Err(QueueError::Closed)));
+            let state=shared.state.lock().unwrap();
+            assert_eq!(state.preparing,0);
+            assert_eq!(state.charged,0);
+            assert!(state.slots.iter().all(|slot| matches!(&slot.phase,Phase::Vacant)));
+        }
+    }
+
+    fn prepared_fixture(owner:&PasswordWorkers,password:&[u8],stored:Option<&[u8]>) -> PasswordTicket {
+        let start=Instant::now();
+        loop {
+            let admitted=match stored {
+                Some(_)=>owner.prepare_verify(password.len()),
+                None=>owner.prepare_hash(password.len()),
+            };
+            let mut grant=match admitted {
+                Ok(grant)=>grant,
+                Err(QueueError::Busy)=>{
+                    assert!(start.elapsed()<Duration::from_secs(30));
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(_)=>panic!("unexpected prepared admission"),
+            };
+            grant.password_mut().copy_from_slice(password);
+            if let Some(phc)=stored { grant.stored_mut().unwrap().copy_from_slice(phc); }
+            match grant.commit() {
+                Ok(ticket)=>return ticket,
+                Err(QueueError::Busy)=>{
+                    assert!(start.elapsed()<Duration::from_secs(30));
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_)=>panic!("unexpected prepared commit"),
+            }
+        }
+    }
+
+    #[test]
+    fn actual_prepared_worker_and_canonical_provider() {
+        let owner=PasswordWorkers::new(config(1,2,MAX_CREDENTIAL_BYTES)).unwrap();
+        let password=b"prepared-\xc3\xa9\0";
+        let mut hash_ticket=prepared_fixture(&owner,password,None);
+        owner.drain();
+        let hash=match hash_ticket.poll() {
+            TicketPoll::Ready(PasswordCompletion::Hash(Ok(hash)))=>Some(hash),
+            TicketPoll::Ready(PasswordCompletion::Hash(Err(Error::Unavailable)))=>None,
+            _=>panic!("unexpected prepared hash result"),
+        };
+        gone(&mut hash_ticket);
+        if let Some(hash)=hash {
+            let owner=PasswordWorkers::new(config(1,3,MAX_CREDENTIAL_BYTES)).unwrap();
+            let mut correct=prepared_fixture(&owner,password,Some(hash.as_bytes()));
+            let mut wrong=prepared_fixture(&owner,b"wrong",Some(hash.as_bytes()));
+            let invalid=[0u8;PHC_BYTES];
+            let mut malformed=prepared_fixture(&owner,password,Some(&invalid));
+            owner.drain();
+            assert!(matches!(correct.poll(),TicketPoll::Ready(PasswordCompletion::Verify(Ok(true)))));
+            assert!(matches!(wrong.poll(),TicketPoll::Ready(PasswordCompletion::Verify(Ok(false)))));
+            assert!(matches!(malformed.poll(),TicketPoll::Ready(PasswordCompletion::Verify(Err(Error::InvalidHash)))));
+            gone(&mut correct);
+            gone(&mut wrong);
+            gone(&mut malformed);
+        }
+    }
+
+    #[test]
+    fn actual_worker_drain_and_provider_result() {
+        // This is the real CPU-worker owner and provider, not the held-work
+        // fixture above. Separate hosted consumer requires isolated success.
+        let owner = PasswordWorkers::new(config(1,2,MAX_CREDENTIAL_BYTES)).unwrap();
+        let mut ticket = submit_hash_fixture(&owner);
+        owner.drain();
+        let hash = match ticket.poll() {
+            TicketPoll::Ready(PasswordCompletion::Hash(Ok(hash))) => Some(hash),
+            TicketPoll::Ready(PasswordCompletion::Hash(Err(Error::Unavailable))) => None,
+            _ => panic!("unexpected password worker result"),
+        };
+        gone(&mut ticket);
+        if let Some(hash) = hash {
+            let owner = PasswordWorkers::new(config(2,2,MAX_CREDENTIAL_BYTES)).unwrap();
+            let mut correct = submit_verify_fixture(&owner,b"synthetic queue fixture",hash.as_bytes());
+            let mut wrong = submit_verify_fixture(&owner,b"wrong",hash.as_bytes());
+            owner.drain();
+            assert!(matches!(correct.poll(),TicketPoll::Ready(PasswordCompletion::Verify(Ok(true)))));
+            gone(&mut correct);
+            assert!(matches!(wrong.poll(),TicketPoll::Ready(PasswordCompletion::Verify(Ok(false)))));
+            gone(&mut wrong);
+        }
+    }
+
+
+    // Bounded fixture observation only. The production wait sleeps on
+    // the condition variable and never polls this helper.
+    fn observed_within<F: Fn() -> bool>(test: F) -> bool {
+        let start = Instant::now();
+        while !test() {
+            if start.elapsed() >= Duration::from_secs(10) { return false; }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    #[test]
+    fn exact_wait_generation_and_external_cancel_never_refund_running_work() {
+        let shared = Shared::new(config(2, 2, 8)).unwrap();
+        let first = submit(&shared, b"a", None).unwrap();
+        let second = submit(&shared, b"bb", None).unwrap();
+        let first_key = first.key.unwrap();
+        let second_key = second.key.unwrap();
+        let (first_wait, first_cancel) = first.into_wait();
+        let (second_wait, second_cancel) = second.into_wait();
+        let (first_job, second_job) = {
+            let mut state = shared.state.lock().unwrap();
+            let (one, first_job) = state.take(2).unwrap();
+            let (two, second_job) = state.take(2).unwrap();
+            assert!(one == first_key && two == second_key);
+            (first_job, second_job)
+        };
+        let first_done = AtomicBool::new(false);
+        let second_done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let first_flag = &first_done;
+            let second_flag = &second_done;
+            let waiting_first = scope.spawn(move || {
+                let result = first_wait.wait();
+                first_flag.store(true, Ordering::Release);
+                result
+            });
+            let waiting_second = scope.spawn(move || {
+                let result = second_wait.wait();
+                second_flag.store(true, Ordering::Release);
+                result
+            });
+            let entered = observed_within(|| shared.state.lock().unwrap().waiters == 2);
+            drop(second_job);
+            assert!(shared.finish_result(second_key, PasswordCompletion::Verify(Ok(true))));
+            let second_woke = observed_within(|| second_done.load(Ordering::Acquire));
+            let first_pending = !first_done.load(Ordering::Acquire);
+            // External owner can cancel on deadline or peer close. The
+            // first real job/charge remains running until its owner finishes.
+            first_cancel.cancel();
+            let first_woke = observed_within(|| first_done.load(Ordering::Acquire));
+            if !entered || !first_woke || !second_woke {
+                // Rescue a broken notifier so the fixture can fail
+                // instead of leaving scoped test threads blocked.
+                shared.stop_mode(Mode::Cancel);
+                shared.completed.notify_all();
+            }
+            let a = waiting_first.join().unwrap();
+            let b = waiting_second.join().unwrap();
+            assert!(entered && first_pending && first_woke && second_woke);
+            assert!(matches!(a, Ok(None)));
+            assert!(matches!(b, Ok(Some(PasswordCompletion::Verify(Ok(true))))));
+        });
+        {
+            let state = shared.state.lock().unwrap();
+            assert_eq!(state.waiters, 0);
+            assert_eq!(state.running, 1);
+            assert_eq!(state.charged, 1);
+            assert!(matches!(&state.slots[first_key.index].phase, Phase::Running { deliver: false, .. }));
+        }
+        let mut next = submit(&shared, b"new", None).unwrap();
+        let next_key = next.key.unwrap();
+        assert_eq!(next_key.index, second_key.index);
+        assert_ne!(next_key.generation, second_key.generation);
+        // A stale cancel handle cannot take the next generation's result.
+        second_cancel.cancel();
+        assert!(matches!(next.poll(), TicketPoll::Pending));
+        next.cancel();
+        drop(first_job);
+        assert!(shared.finish_result(first_key, PasswordCompletion::Verify(Ok(true))));
+        let state = shared.state.lock().unwrap();
+        assert_eq!(state.waiters, 0);
+        assert_eq!(state.running, 0);
+        assert_eq!(state.charged, 0);
+    }
+
+    #[test]
+    fn cancel_mode_broadcasts_once_to_all_exact_pending_waiters() {
+        let shared = Shared::new(config(1, 2, 8)).unwrap();
+        let (first, _cancel_first) = submit(&shared, b"a", None).unwrap().into_wait();
+        let (second, _cancel_second) = submit(&shared, b"b", None).unwrap().into_wait();
+        let first_done = AtomicBool::new(false);
+        let second_done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let first_flag = &first_done;
+            let second_flag = &second_done;
+            let a = scope.spawn(move || {
+                let result = first.wait();
+                first_flag.store(true, Ordering::Release);
+                result
+            });
+            let b = scope.spawn(move || {
+                let result = second.wait();
+                second_flag.store(true, Ordering::Release);
+                result
+            });
+            let entered = observed_within(|| shared.state.lock().unwrap().waiters == 2);
+            // One state transition invalidates both tickets, followed by
+            // one broadcast. A notify_one cannot release both waiters.
+            shared.stop_mode(Mode::Cancel);
+            let both_woke = observed_within(|| first_done.load(Ordering::Acquire) &&
+                second_done.load(Ordering::Acquire));
+            if !both_woke { shared.completed.notify_all(); }
+            assert!(matches!(a.join().unwrap(), Ok(None)));
+            assert!(matches!(b.join().unwrap(), Ok(None)));
+            assert!(entered && both_woke);
+        });
+        let state = shared.state.lock().unwrap();
+        assert_eq!(state.waiters, 0);
+        assert_eq!(state.charged, 0);
+        assert!(state.queue.is_empty());
+    }
+
+    #[test]
+    fn consuming_wait_refuses_a_full_waiter_counter_and_cancels_the_ticket() {
+        let shared = Shared::new(config(1, 1, 8)).unwrap();
+        let (waiting, cancel) = submit(&shared, b"abc", None).unwrap().into_wait();
+        {
+            // Finite arithmetic guard fixture, not a claim that arbitrary
+            // external threads may exceed retained ticket ownership.
+            let mut state = shared.state.lock().unwrap();
+            state.waiters = state.slots.len();
+        }
+        assert!(matches!(waiting.wait(), Err(QueueError::Busy)));
+        cancel.cancel();
+        let mut state = shared.state.lock().unwrap();
+        assert_eq!(state.waiters, state.slots.len());
+        assert_eq!(state.charged, 0);
+        assert!(state.queue.is_empty());
+        state.waiters = 0;
+    }
+
+    #[test]
+    fn actual_worker_notifies_consuming_coordinator_wait() {
+        let owner = PasswordWorkers::new(config(1, 1, MAX_CREDENTIAL_BYTES)).unwrap();
+        let (waiting, cancellation) = submit_hash_fixture(&owner).into_wait();
+        let done = AtomicBool::new(false);
+        let result = thread::scope(|scope| {
+            let flag = &done;
+            let coordinator = scope.spawn(move || {
+                let result = waiting.wait();
+                flag.store(true, Ordering::Release);
+                result
+            });
+            let woke = observed_within(|| done.load(Ordering::Acquire));
+            if !woke { cancellation.cancel(); }
+            let result = coordinator.join().unwrap();
+            assert!(woke);
+            result
+        });
+        owner.drain();
+        match result {
+            Ok(Some(PasswordCompletion::Hash(Ok(_)))) |
+            Ok(Some(PasswordCompletion::Hash(Err(Error::Unavailable)))) => (),
+            _ => panic!("unexpected password waiter provider result"),
+        }
+    }
+}
+

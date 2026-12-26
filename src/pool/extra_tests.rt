@@ -1,0 +1,250 @@
+#![dialect(Rust)]
+
+// Private integration witnesses for the actual HTTP/1 pool. These exercise
+// owned registration and release paths, not a second reservation model.
+use super::*;
+use crate::protocol::Version;
+use crate::server::{assert_unanswered, requested, wait_for_test_flag};
+use crate::suspend::{Plan, Reply};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+
+fn ready(pool: &Pool<'_>) -> u64 {
+    let start = Instant::now();
+    loop {
+        if let Some(token) = pool.readiness.look().unwrap() { return token; }
+        assert!(start.elapsed() < Duration::from_secs(5), "pool report timed out");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn claimed(pool: &Pool<'_>, listener: &TcpListener) -> (TcpStream, Lease) {
+    let (client, stream) = requested(listener);
+    pool.admit(stream, None, Instant::now());
+    let token = ready(pool);
+    let mut lease = pool.claim(token).unwrap();
+    // Model the already parsed request at the private suspend/upgrade seam.
+    // Drain only these fixed fixture bytes before calling either path.
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 64];
+    let start = Instant::now();
+    while seen.len() < b"GET / HTTP/1.0\r\n\r\n".len() {
+        match readiness::receive(&lease.connection.stream, &mut buf) {
+            Ok(0) => panic!("fixture request closed"),
+            Ok(n) => seen.extend_from_slice(&buf[..n]),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),
+            Err(_) => panic!("fixture request failed"),
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    assert_eq!(seen.as_slice(), b"GET / HTTP/1.0\r\n\r\n");
+    lease.connection.drained = true;
+    (client, lease)
+}
+
+fn source_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (source, _) = listener.accept().unwrap();
+    (peer, source)
+}
+
+fn input() -> Input { Input { bytes: [0; 1024], next: 0, end: 0 } }
+
+fn deferred_reply(source: TcpStream, flag: Arc<AtomicBool>) -> Box<Reply> {
+    Box::new(Reply { version: Version::V10, is_head: false,
+        response: crate::Response::text("").unwrap(),
+        plan: Box::new(Plan::Readable(source, Duration::from_secs(30), Box::new(move |_| {
+            flag.store(true, Ordering::Release);
+            Ok(b"ok".to_vec())
+        }))), reuse: false, may_close: false })
+}
+
+#[test]
+fn failed_reply_start_refunds_before_any_wait_is_published() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    pool.enable_deferred(1);
+    pool.enable_websockets(1);
+    let (mut client, lease) = claimed(&pool, &listener);
+    let (_peer, source) = source_pair();
+    let called = Arc::new(AtomicBool::new(false));
+    let callback = called.clone();
+    // Deliberately invalid private fixture: public Plan construction refuses
+    // this deadline. The actual Reply::start must fail after admission.
+    let overflow = Duration::from_secs(u64::MAX);
+    assert!(Instant::now().checked_add(overflow).is_none());
+    let reply = Box::new(Reply { version: Version::V10, is_head: false,
+        response: crate::Response::text("").unwrap(),
+        plan: Box::new(Plan::Readable(source, overflow, Box::new(move |_| {
+            callback.store(true, Ordering::Release);
+            Ok(b"unreachable".to_vec())
+        }))), reuse: false, may_close: false });
+    pool.suspend(lease, &mut input(), reply);
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).unwrap();
+    assert!(wire.starts_with(b"HTTP/1.0 503 Service Unavailable\r\n"));
+    assert!(!called.load(Ordering::Acquire));
+    assert!(pool.is_empty());
+    assert_eq!(pool.extra_counts(), (0, 0, false));
+    assert!(pool.reserve_upgrade().is_some());
+}
+
+#[test]
+fn failed_add_and_failed_arm_refund_and_remove_the_actual_wait_registration() {
+    for fail_first_add in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = ServerConfig::default();
+        let stop = AtomicBool::new(false);
+        let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
+        pool.enable_deferred(1);
+        pool.enable_websockets(1);
+        let (mut client, lease) = claimed(&pool, &listener);
+        if fail_first_add {
+            // A real descriptor of the wrong kind makes the first ADD fail.
+            pool.readiness = readiness::broken();
+        } else {
+            // Keep the readable source valid but remove the actual client
+            // registration; ADD succeeds and the later MOD cannot arm it.
+            pool.readiness.remove(lease.connection.stream.as_raw_fd()).unwrap();
+        }
+        let (mut peer, source) = source_pair();
+        let alias = source.try_clone().unwrap();
+        let called = Arc::new(AtomicBool::new(false));
+        pool.suspend(lease, &mut input(), deferred_reply(source, called.clone()));
+        assert_unanswered(&mut client);
+        assert!(pool.is_empty());
+        assert_eq!(pool.extra_counts(), (0, 0, false));
+        assert!(!called.load(Ordering::Acquire));
+        let next = pool.reserve_upgrade().unwrap();
+        drop(next);
+        assert_eq!(pool.extra_counts(), (0, 0, false));
+        peer.write_all(b"x").unwrap();
+        let start = Instant::now();
+        while !readiness::has_bytes(&alias) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+        if !fail_first_add {
+            // The retained duplicate keeps the description live: a leaked
+            // successful ADD would report this byte. DEL removed it instead.
+            assert!(pool.readiness.look().unwrap().is_none());
+        }
+        let mut byte = [0u8; 1];
+        assert_eq!(readiness::receive(&alias, &mut byte).unwrap(), 1);
+        assert_eq!(byte, *b"x");
+    }
+}
+
+#[test]
+fn actual_legacy_wait_and_upgrade_share_one_allowance_and_adaptive_has_no_defer() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
+    pool.enable_deferred(1);
+    pool.enable_websockets(1);
+    let (mut waiting, first) = claimed(&pool, &listener);
+    let (_peer, source) = source_pair();
+    let called = Arc::new(AtomicBool::new(false));
+    pool.suspend(first, &mut input(), deferred_reply(source, called.clone()));
+    assert_eq!(pool.extra_counts(), (1, 0, false));
+    let (mut refused, second) = claimed(&pool, &listener);
+    let head = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".to_vec();
+    let handler: EventHandler = Box::new(|_, _| Ok(()));
+    pool.upgrade(second, &mut input(), head, handler);
+    let mut wire = Vec::new();
+    refused.read_to_end(&mut wire).unwrap();
+    assert!(wire.starts_with(b"HTTP/1.1 503 Service Unavailable\r\n"));
+    assert_eq!(pool.extra_counts(), (1, 0, false));
+    pool.close();
+    assert_unanswered(&mut waiting);
+    assert!(!called.load(Ordering::Acquire));
+    assert_eq!(pool.extra_counts(), (0, 0, false));
+
+    let mut adaptive = Pool::new(3, Service::Fixed, &config, &stop, 1).unwrap();
+    adaptive.enable_adaptive(2, 2, None);
+    adaptive.enable_websockets(1);
+    assert!(adaptive.reserve_deferred().is_none());
+    let (mut socket, lease) = claimed(&adaptive, &listener);
+    let head = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".to_vec();
+    let handler: EventHandler = Box::new(|_, _| Ok(()));
+    adaptive.upgrade(lease, &mut input(), head, handler);
+    assert_eq!(adaptive.extra_counts(), (0, 1, false));
+    assert!(adaptive.reserve_upgrade().is_none());
+    adaptive.close();
+    wire.clear();
+    socket.read_to_end(&mut wire).unwrap();
+    assert!(wire.starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
+    assert_eq!(adaptive.extra_counts(), (0, 0, false));
+}
+
+#[test]
+fn ready_and_cancel_orders_refund_once_and_callback_does_not_hold_wait_permit() {
+    for source_first in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = ServerConfig::default();
+        let stop = AtomicBool::new(false);
+        let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
+        pool.enable_deferred(1);
+        pool.enable_websockets(1);
+        let (mut client, lease) = claimed(&pool, &listener);
+        let index = lease.index;
+        let (mut peer, source) = source_pair();
+        let entered = Arc::new(AtomicBool::new(false));
+        let resume = Arc::new(AtomicBool::new(false));
+        let entered_by_callback = entered.clone();
+        let resume_by_callback = resume.clone();
+        let reply = Box::new(Reply { version: Version::V10, is_head: false,
+            response: crate::Response::text("").unwrap(),
+            plan: Box::new(Plan::Readable(source, Duration::from_secs(30), Box::new(move |stream| {
+                let mut byte = [0u8; 1];
+                assert_eq!(readiness::receive(&stream, &mut byte).unwrap(), 1);
+                assert_eq!(byte, *b"x");
+                entered_by_callback.store(true, Ordering::Release);
+                wait_for_test_flag(&resume_by_callback);
+                Ok(b"ok".to_vec())
+            }))), reuse: false, may_close: false });
+        pool.suspend(lease, &mut input(), reply);
+        assert_eq!(pool.extra_counts(), (1, 0, false));
+        let turn = pool.slots[index].lock().unwrap().turn;
+        let cancellation = identity::pack(index, turn, false).unwrap();
+        let wanted = identity::pack(index, turn, true).unwrap();
+        peer.write_all(b"x").unwrap();
+        let token = ready(&pool);
+        assert_eq!(token, wanted);
+        // The source is genuinely ready. Select the competing socket report
+        // in either deterministic order at the same locked owner transfer.
+        // This fixture does not assert which report the kernel would deliver.
+        if source_first {
+            let lease = pool.claim(token).unwrap();
+            let pool_ref = &pool;
+            thread::scope(|scope| {
+                let worker = scope.spawn(move || pool_ref.resume_deferred(lease, &mut input()));
+                wait_for_test_flag(&entered);
+                assert!(pool.claim(cancellation).is_none());
+                assert_eq!(pool.extra_counts(), (0, 0, false));
+                // Legacy callback may still execute: its wait reservation
+                // has been released, allowing another extra owner.
+                let permit = pool.reserve_upgrade().unwrap();
+                drop(permit);
+                resume.store(true, Ordering::Release);
+                worker.join().unwrap();
+            });
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).unwrap();
+            assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
+            assert!(wire.ends_with(b"ok"));
+        } else {
+            let lease = pool.claim(cancellation).unwrap();
+            pool.release(lease);
+            assert!(pool.claim(token).is_none());
+            assert!(!entered.load(Ordering::Acquire));
+            assert_unanswered(&mut client);
+        }
+        assert!(pool.claim(token).is_none());
+        assert!(pool.is_empty());
+        assert_eq!(pool.extra_counts(), (0, 0, false));
+    }
+}

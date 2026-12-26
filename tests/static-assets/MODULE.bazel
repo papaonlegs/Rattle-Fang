@@ -1,0 +1,9 @@
+module(name = "fang_static_assets_example")
+
+bazel_dep(name = "fang")
+bazel_dep(name = "rattle")
+
+local_path_override(
+    module_name = "fang",
+    path = "../..",
+)

@@ -1,0 +1,196 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Fang OpenAPI evaluation",
+    "version": "0.1.0",
+    "description": "Finite catalogue consumer evaluation only. The listed operations, schemas and sample statuses are not a complete production API contract."
+  },
+  "paths": {
+    "/v1/books/{id}": {
+      "get": {
+        "operationId": "getBook",
+        "description": "Read the bounded catalogue record for a numeric book identifier.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 999
+            }
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Catalogue record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 999
+                    },
+                    "available": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "available"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed identifier."
+          },
+          "422": {
+            "description": "Identifier outside the application range."
+          },
+          "default": {
+            "description": "Other framework or internal errors are outside this finite evaluation."
+          }
+        }
+      }
+    },
+    "/v1/books/featured": {
+      "get": {
+        "operationId": "getFeaturedBook",
+        "description": "Read the featured book through the literal route.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Featured catalogue record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 999
+                    },
+                    "available": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "available"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Other framework or internal errors are outside this finite evaluation."
+          }
+        }
+      }
+    },
+    "/v1/books/{id}/hold-quote": {
+      "post": {
+        "operationId": "quoteHold",
+        "description": "Calculate a hold quote. The synthetic header gate and accepted copy count are application policy; no reservation is persisted.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 999
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "copies": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3
+                  }
+                },
+                "required": [
+                  "copies"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "EvaluationKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The requested copy count for the selected book.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 999
+                    },
+                    "copies": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 3
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "copies"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed identifier or request JSON."
+          },
+          "403": {
+            "description": "Missing, duplicate or incorrect synthetic key."
+          },
+          "422": {
+            "description": "Identifier or copy count outside the application range."
+          },
+          "default": {
+            "description": "Other framework or internal errors are outside this finite evaluation."
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "EvaluationKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Evaluation-Key",
+        "description": "Synthetic evaluation header only. Not a production authentication mechanism."
+      }
+    }
+  }
+}

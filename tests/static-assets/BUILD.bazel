@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "asset_consumer",
+    root = "src/main.rt",
+    srcs = ["src/main.rt", "src/generated.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    fallback = False,
+)

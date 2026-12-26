@@ -1,0 +1,144 @@
+name: Fang affected codec gates
+
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '41 3 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: affected-codec-gates-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Only these four non-required package gates are routed in phase one.
+# Required root exchange/consumer, trusted API/lint and source archive
+# checks retain their existing jobs and branch-protection contexts.
+jobs:
+  policy-fixtures:
+    # Fast candidate source tests only. Never read or authorize their
+    # output as a routing decision; the plan runs separately from base.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Check finite raw-diff, dependency and aggregate fixtures
+        run: |
+          python3 -I scripts/test-classify-ci-changes.py
+          python3 -I scripts/test-ci-impact.py
+
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      policy: ${{ steps.impact.outputs.policy }}
+      protobuf: ${{ steps.impact.outputs.protobuf }}
+      grpc_wire: ${{ steps.impact.outputs.grpc_wire }}
+      grpc_server: ${{ steps.impact.outputs.grpc_server }}
+      protoc: ${{ steps.impact.outputs.protoc }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Apply exact default-branch policy or select all four gates
+        id: impact
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
+          BASE_REPO: ${{ github.event.pull_request.base.repo.full_name || '' }}
+          BASE_REPO_ID: ${{ github.event.pull_request.base.repo.id || '' }}
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/affected-codec.XXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          full() {
+            printf '%s\n' protobuf=true grpc_wire=true grpc_server=true protoc=true
+          }
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            full > "$scratch/decisions"
+            echo 'Explicit or scheduled run: all codec gates selected.'
+          elif [[ "$BASE_REF" == master && "$BASE_REPO" == hvckfy/Rattle-Fang &&
+                  "$GITHUB_REPOSITORY" == hvckfy/Rattle-Fang &&
+                  "$BASE_REPO_ID" =~ ^[0-9]+$ && "$BASE_REPO_ID" == "${GITHUB_REPOSITORY_ID:-}" &&
+                  "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+               test "$(git --no-replace-objects rev-parse HEAD)" = "$HEAD_SHA" &&
+               git --no-replace-objects show "$BASE_SHA:scripts/ci-impact.py" > "$scratch/policy.py" &&
+               python3 -I "$scratch/policy.py" "$BASE_SHA" "$HEAD_SHA" > "$scratch/decisions" &&
+               awk -F= '
+                 $0 !~ /^(protobuf|grpc_wire|grpc_server|protoc)=(true|false)$/ || seen[$1]++ { invalid=1 }
+                 END { exit (invalid || NR!=4) }
+               ' "$scratch/decisions"; then
+            echo 'Selected codec gates using the exact PR-base policy.'
+          else
+            full > "$scratch/decisions"
+            echo '::warning::PR-base policy unavailable or invalid; all codec gates selected.'
+          fi
+          cat "$scratch/decisions" >> "$GITHUB_OUTPUT"
+          echo 'policy=codec-impact-v1' >> "$GITHUB_OUTPUT"
+
+  protobuf:
+    needs: plan
+    if: ${{ always() && !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.policy != 'codec-impact-v1' || needs.plan.outputs.protobuf != 'false') }}
+    uses: ./.github/workflows/fang-protobuf.yml
+
+  grpc_wire:
+    needs: plan
+    if: ${{ always() && !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.policy != 'codec-impact-v1' || needs.plan.outputs.grpc_wire != 'false') }}
+    uses: ./.github/workflows/fang-grpc.yml
+
+  grpc_server:
+    needs: plan
+    if: ${{ always() && !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.policy != 'codec-impact-v1' || needs.plan.outputs.grpc_server != 'false') }}
+    uses: ./.github/workflows/fang-grpc-server.yml
+
+  protoc:
+    needs: plan
+    if: ${{ always() && !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.policy != 'codec-impact-v1' || needs.plan.outputs.protoc != 'false') }}
+    uses: ./.github/workflows/fang-protoc.yml
+
+  affected-codec-gates:
+    name: Affected codec gates
+    needs: [policy-fixtures, plan, protobuf, grpc_wire, grpc_server, protoc]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      FIXTURES: ${{ needs['policy-fixtures'].result }}
+      PLAN: ${{ needs.plan.result }}
+      POLICY: ${{ needs.plan.outputs.policy }}
+      PROTOBUF_SELECTED: ${{ needs.plan.outputs.protobuf }}
+      PROTOBUF_RESULT: ${{ needs.protobuf.result }}
+      GRPC_WIRE_SELECTED: ${{ needs.plan.outputs.grpc_wire }}
+      GRPC_WIRE_RESULT: ${{ needs.grpc_wire.result }}
+      GRPC_SERVER_SELECTED: ${{ needs.plan.outputs.grpc_server }}
+      GRPC_SERVER_RESULT: ${{ needs.grpc_server.result }}
+      PROTOC_SELECTED: ${{ needs.plan.outputs.protoc }}
+      PROTOC_RESULT: ${{ needs.protoc.result }}
+    steps:
+      - name: Require each selected gate and exactly the permitted skips
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$FIXTURES" = success
+          test "$PLAN" = success
+          test "$POLICY" = codec-impact-v1
+          check() {
+            case "$2:$3" in
+              true:success|false:skipped) ;;
+              *) echo "::error::Missing, failed or unexpected gate: $1"; exit 1 ;;
+            esac
+            printf '%s selected=%s result=%s\n' "$1" "$2" "$3" >> "$GITHUB_STEP_SUMMARY"
+          }
+          check protobuf "$PROTOBUF_SELECTED" "$PROTOBUF_RESULT"
+          check grpc_wire "$GRPC_WIRE_SELECTED" "$GRPC_WIRE_RESULT"
+          check grpc_server "$GRPC_SERVER_SELECTED" "$GRPC_SERVER_RESULT"
+          check protoc "$PROTOC_SELECTED" "$PROTOC_RESULT"

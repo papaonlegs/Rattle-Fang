@@ -1,0 +1,68 @@
+name: Fang PostgreSQL scoped lease operations
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-postgres/**'
+      - '.github/workflows/fang-postgres-lease.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-postgres/**'
+      - '.github/workflows/fang-postgres-lease.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lease-operations:
+    name: Scoped lease theorem and external ownership controls
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build, reject and restore exact ownership/proof cases
+        env:
+          LEASE_EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          LEASE_EVIDENCE_DIR: ${{ runner.temp }}/fang-pg-lease-evidence
+        run: |
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          test "$(cat packages/fang-postgres/.bazelversion)" = "$(cat .bazelversion)"
+          test "$(cat packages/fang-postgres/tests/lease-consumer/.bazelversion)" = "$(cat .bazelversion)"
+          python3 -I packages/fang-postgres/tests/check_lease_operations.py
+      - name: Retain scrubbed proof and ownership evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-pg-lease-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fang-pg-lease-evidence
+          if-no-files-found: error
+          retention-days: 7

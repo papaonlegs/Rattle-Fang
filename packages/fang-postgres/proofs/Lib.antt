@@ -5,6 +5,10 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as slots-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as connection-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as accounting-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as dml-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as dml-insert_rows-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as dml-decimal_count-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as dml-parse-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use with_lists as protocol-level-default_tactic
 
 from RattleGenerated.Prelude use List, Some, length, take, ◌++◌, ◌+◌, ◌-◌, ◌≡◌, ◌∷◌, []

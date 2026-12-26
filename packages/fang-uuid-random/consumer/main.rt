@@ -1,0 +1,20 @@
+#![dialect(Rust)]
+
+use fang_uuid::{Uuid, Variant, V7_MAX_UNIX_MS};
+use fang_uuid_random::{Error, generate_at};
+
+fn main() {
+    // Successful samples are never printed, including on assertion failure.
+    assert!(generate_at(V7_MAX_UNIX_MS + 1) == Err(Error::TimestampOutOfRange));
+    for unix_ms in [0, 123, 1_645_557_742_000, V7_MAX_UNIX_MS] {
+        let value = generate_at(unix_ms).unwrap();
+        assert!(value.variant() == Variant::Rfc9562);
+        assert!(value.version() == Some(7));
+        assert!(value.v7_timestamp_ms() == Some(unix_ms));
+        assert!(Uuid::parse_canonical(&value.format()).unwrap() == value);
+        let bytes = value.into_bytes();
+        assert!(bytes[6] & 0xf0 == 0x70 && bytes[8] & 0xc0 == 0x80);
+        assert!(Uuid::from_bytes(bytes) == value);
+    }
+    println!("Independent UUIDv7 consumer passed timestamp and structural provider checks");
+}

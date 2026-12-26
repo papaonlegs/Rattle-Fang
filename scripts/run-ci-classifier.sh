@@ -6,7 +6,13 @@ head=${2:?expected head SHA}
 scratch=$(mktemp -d "$RUNNER_TEMP/ci-classifier.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 
-git show "$base:scripts/classify-ci-changes.py" > "$scratch/classifier.py"
+git --no-replace-objects show "$base:scripts/classify-ci-changes.py" > "$scratch/classifier.py"
+# Older trusted bases do not have the optional-impact policy. New bases
+# materialize its exact sibling, never a head/worktree copy. If missing,
+# the classifier's optional decisions fail closed.
+if ! git --no-replace-objects show "$base:scripts/ci-impact.py" > "$scratch/ci-impact.py" 2>/dev/null; then
+    rm -f -- "$scratch/ci-impact.py"
+fi
 GITHUB_OUTPUT="$scratch/outputs" python3 -I "$scratch/classifier.py" "$base" "$head"
 
 # Do not pass through partial, duplicate, or malformed decisions.

@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang_postgres::{Connection, Error, Pool, TransactionStatus, MAX_FRAME_BYTES};
+use fang_postgres::{CommandResult, Connection, CountedSessionOperations, DmlPolicy, Error, Pool, SessionOperations, TransactionStatus, MAX_FRAME_BYTES};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -204,7 +204,7 @@ fn session_phases() -> io::Result<()> {
 
 mod partial_io {
     use super::{io, thread, Duration, Error, TransactionStatus, AUTHENTICATED_IDLE};
-    use fang_postgres::{AuthResponse, Authenticator, Parameter, Session, Transport};
+    use fang_postgres::{AuthResponse, Authenticator, DmlPolicy, DmlResult, Parameter, Session, Transport};
     use std::sync::Mutex;
 
     const BUDGET: Duration = Duration::from_secs(5);
@@ -472,6 +472,125 @@ mod partial_io {
             TransactionStatus::Idle, *b"23505");
     }
 
+    const INSERT_SQL: &str = "INSERT INTO items VALUES(1) ON CONFLICT DO NOTHING";
+    const DELETE_SQL: &str = "DELETE FROM items";
+    const INSERT_REQUEST: &[u8] = b"P\0\0\0:\0INSERT INTO items VALUES(1) ON CONFLICT DO NOTHING\0\0\0B\0\0\0\x0e\0\0\0\0\0\0\0\x01\0\x01D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\x04\x01S\0\0\0\x04";
+    const DELETE_REQUEST: &[u8] = b"P\0\0\0\x19\0DELETE FROM items\0\0\0B\0\0\0\x0e\0\0\0\0\0\0\0\x01\0\x01D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\x04\x01S\0\0\0\x04";
+
+    fn dml_accepted(sql: &str, request: &[u8], policy: DmlPolicy, reply: &'static [u8], rows: u64,
+        status: TransactionStatus) {
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let mut session = open(&log, BUDGET);
+        *log.lock().unwrap() = Exchange::new(reply, BUDGET);
+        assert_eq!(session.query_dml_with_timeout(sql, &[], policy, status, BUDGET),
+            Ok(DmlResult { affected_rows: rows, status }));
+        assert_eq!(session.transaction_status(), Some(status));
+        {
+            let trace = log.lock().unwrap();
+            assert!(trace.input.is_empty() && !trace.dropped);
+            assert_eq!(trace.output.as_slice(), request);
+        }
+        *log.lock().unwrap() = Exchange::new(b"", BUDGET);
+        session.close().unwrap();
+        assert_eq!(log.lock().unwrap().output.as_slice(), b"X\0\0\0\x04");
+    }
+
+    fn dml_rejected(sql: &str, request: &[u8], policy: DmlPolicy, reply: &'static [u8],
+        fault: Option<(Direction, Fault)>, error: Error) {
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let mut session = open(&log, BUDGET);
+        let mut exchange = Exchange::new(reply, BUDGET);
+        exchange.fault = fault;
+        *log.lock().unwrap() = exchange;
+        assert_eq!(session.query_dml_with_timeout(sql, &[], policy, TransactionStatus::InTransaction, BUDGET), Err(error));
+        assert_eq!(session.transaction_status(), None);
+        assert!(log.lock().unwrap().dropped);
+        assert_eq!(session.query_dml_with_timeout(sql, &[], policy, TransactionStatus::InTransaction, BUDGET), Err(Error::Closed));
+        assert_eq!(session.query("SELECT 1", &[]), Err(Error::Closed));
+        session.close().unwrap();
+        assert_eq!(log.lock().unwrap().output.as_slice(), request);
+    }
+
+    pub fn check_dml() {
+        let insert = DmlPolicy::InsertOne;
+        let delete = DmlPolicy::Delete { minimum: 0, maximum: u64::MAX };
+        let narrow = DmlPolicy::Delete { minimum: 2, maximum: 3 };
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let mut session = open(&log, BUDGET);
+        *log.lock().unwrap() = Exchange::new(b"", BUDGET);
+        assert_eq!(session.query_dml_with_timeout(DELETE_SQL, &[],
+            DmlPolicy::Delete { minimum: 1, maximum: 0 }, TransactionStatus::Idle, BUDGET), Err(Error::InvalidInput));
+        assert_eq!(session.query_dml_with_timeout(INSERT_SQL, &[], insert, TransactionStatus::Failed, BUDGET),
+            Err(Error::InvalidInput));
+        assert_eq!(session.query_dml_with_timeout("bad\0sql", &[], insert, TransactionStatus::Idle, BUDGET),
+            Err(Error::InvalidInput));
+        assert_eq!(session.query_dml_with_timeout(INSERT_SQL, &[], insert, TransactionStatus::Idle, Duration::ZERO),
+            Err(Error::InvalidInput));
+        assert_eq!(session.transaction_status(), Some(TransactionStatus::Idle));
+        {
+            let trace = log.lock().unwrap();
+            assert!(!trace.dropped && trace.reads == 0 && trace.writes == 0);
+        }
+        session.close().unwrap();
+
+        dml_accepted(INSERT_SQL, INSERT_REQUEST, insert, b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 0\0Z\0\0\0\x05T", 0, TransactionStatus::InTransaction);
+        dml_accepted(INSERT_SQL, INSERT_REQUEST, insert, b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0Z\0\0\0\x05I", 1, TransactionStatus::Idle);
+        dml_accepted(DELETE_SQL, DELETE_REQUEST, delete, b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dDELETE 0\0Z\0\0\0\x05T", 0, TransactionStatus::InTransaction);
+        dml_accepted(DELETE_SQL, DELETE_REQUEST, delete, b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0 DELETE 18446744073709551615\0Z\0\0\0\x05T", u64::MAX, TransactionStatus::InTransaction);
+        dml_accepted(DELETE_SQL, DELETE_REQUEST, narrow, b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dDELETE 2\0Z\0\0\0\x05T", 2, TransactionStatus::InTransaction);
+        dml_accepted(DELETE_SQL, DELETE_REQUEST, narrow, b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dDELETE 3\0Z\0\0\0\x05T", 3, TransactionStatus::InTransaction);
+
+        let bad_insert: [&'static [u8]; 8] = [
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 2\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 1 1\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x10INSERT 0 01\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x10INSERT 0 1 \0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dDELETE 1\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 2\0E\0\0\0\x16SERROR\0C23505\0Mx\0\0Z\0\0\0\x05I",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0C\0\0\0\x0fINSERT 0 1\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x06\0\0C\0\0\0\x0fINSERT 0 1\0Z\0\0\0\x05T",
+        ];
+        for reply in bad_insert { dml_rejected(INSERT_SQL, INSERT_REQUEST, insert, reply, None, Error::Protocol); }
+        let bad_delete: [&'static [u8]; 11] = [
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0 DELETE 18446744073709551616\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0eDELETE 01\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0eDELETE +1\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0eDELETE 1 \0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0eDELETE 1\0\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04I\0\0\0\x04Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04D\0\0\0\x06\0\0C\0\0\0\x0dDELETE 0\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04C\0\0\0\x0dDELETE 1\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dDELETE 1\0Z\0\0\0\x05I",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dDELETE 1\0Z\0\0\0\x05E",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dDELETE 1\0Z\0\0\0\x06T\0",
+        ];
+        for reply in bad_delete { dml_rejected(DELETE_SQL, DELETE_REQUEST, delete, reply, None, Error::Protocol); }
+        dml_rejected(DELETE_SQL, DELETE_REQUEST, narrow, b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dDELETE 1\0Z\0\0\0\x05T", None, Error::Protocol);
+        dml_rejected(DELETE_SQL, DELETE_REQUEST, narrow, b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dDELETE 4\0Z\0\0\0\x05T", None, Error::Protocol);
+        dml_rejected(DELETE_SQL, DELETE_REQUEST, delete, b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dDELETE 1\0Z\0\0\0\x05T",
+            Some((Direction::Read, Fault::Zero)), Error::Io);
+
+        // A genuine valid count followed by an ordinary Sync error remains
+        // an error, not success. No retry; explicit later rollback only.
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let mut session = open(&log, BUDGET);
+        *log.lock().unwrap() = Exchange::new(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0E\0\0\0\x16SERROR\0C23505\0Mx\0\0Z\0\0\0\x05E", BUDGET);
+        assert_eq!(session.query_dml_with_timeout(INSERT_SQL, &[], insert, TransactionStatus::InTransaction, BUDGET),
+            Err(Error::Database(*b"23505")));
+        assert_eq!(session.transaction_status(), Some(TransactionStatus::Failed));
+        {
+            let trace = log.lock().unwrap();
+            assert!(trace.input.is_empty() && !trace.dropped);
+            assert_eq!(trace.output.as_slice(), INSERT_REQUEST);
+        }
+        *log.lock().unwrap() = Exchange::new(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dROLLBACK\0Z\0\0\0\x05I", BUDGET);
+        session.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK", TransactionStatus::Idle, BUDGET).unwrap();
+        assert_eq!(log.lock().unwrap().output.as_slice(), b"P\0\0\0\x10\0ROLLBACK\0\0\0B\0\0\0\x0e\0\0\0\0\0\0\0\x01\0\x01D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\x04\x01S\0\0\0\x04");
+        *log.lock().unwrap() = Exchange::new(b"", BUDGET);
+        session.close().unwrap();
+        println!("Fragmented counted DML: exact tags/NoData/Ready, malformed and ambiguous outcomes, no replay");
+    }
+
     pub fn check() {
         let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
         let mut session = open(&log, BUDGET);
@@ -582,6 +701,87 @@ fn reset_replies() -> io::Result<()> {
     pool_reset(b"n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05I", Ok(()))
 }
 
+fn commit_through_scope<S: SessionOperations>(db: &mut S, timeout: Duration) -> Result<CommandResult, Error> {
+    db.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, timeout)?;
+    db.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, timeout)
+}
+
+// Even CommandComplete without ReadyForQuery is not acknowledgement. The
+// exact peer observes one BEGIN and one COMMIT, then no replay/reset/Terminate.
+fn leased_commit_without_ready() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let t = thread::spawn(move || -> io::Result<()> {
+        let mut stream = peer(listener, AUTHENTICATED_IDLE)?;
+        consume_query(&mut stream, b"\0BEGIN\0\0\0")?;
+        stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T")?;
+        consume_query(&mut stream, b"\0COMMIT\0\0\0")?;
+        stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0bCOMMIT\0")?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        let mut byte = [0; 1];
+        assert_eq!(stream.read(&mut byte)?, 0);
+        Ok(())
+    });
+    let first = AtomicBool::new(true);
+    let timeout = Duration::from_secs(2);
+    let pool = Pool::with_connector(1, timeout, move |remaining| {
+        if !first.swap(false, Ordering::SeqCst) { return Err(Error::AuthenticationRequired); }
+        Connection::connect_loopback_trust(port, "fang", "fang", remaining)
+    }).unwrap();
+    let mut lease = pool.checkout(timeout).unwrap();
+    assert_eq!(commit_through_scope(&mut lease, timeout), Err(Error::Io));
+    assert_eq!(lease.transaction_status(), None);
+    assert_eq!(lease.query("SELECT 1", &[]), Err(Error::Closed));
+    assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+    assert_eq!(lease.release(), Err(Error::TransactionState));
+    assert!(matches!(pool.checkout(timeout), Err(Error::AuthenticationRequired)));
+    t.join().unwrap()?;
+    println!("Exact scoped COMMIT truncation: no replay, no reset, charge retained until disposal");
+    Ok(())
+}
+
+fn dml_commit_through_scope<S: CountedSessionOperations>(db: &mut S, timeout: Duration) -> Result<CommandResult, Error> {
+    db.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, timeout)?;
+    let result = db.query_dml_with_timeout("INSERT INTO items VALUES(1) ON CONFLICT DO NOTHING", &[], DmlPolicy::InsertOne,
+        TransactionStatus::InTransaction, timeout)?;
+    assert_eq!(result.affected_rows, 1);
+    db.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, timeout)
+}
+
+fn leased_dml_lost_commit() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let t = thread::spawn(move || -> io::Result<()> {
+        let mut stream = peer(listener, AUTHENTICATED_IDLE)?;
+        consume_query(&mut stream, b"\0BEGIN\0\0\0")?;
+        stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T")?;
+        consume_query(&mut stream, b"\0INSERT INTO items VALUES(1) ON CONFLICT DO NOTHING\0\0\0")?;
+        stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0Z\0\0\0\x05T")?;
+        consume_query(&mut stream, b"\0COMMIT\0\0\0")?;
+        stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0bCOMMIT\0")?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        let mut byte = [0; 1];
+        assert_eq!(stream.read(&mut byte)?, 0);
+        Ok(())
+    });
+    let first = AtomicBool::new(true);
+    let timeout = Duration::from_secs(2);
+    let pool = Pool::with_connector(1, timeout, move |remaining| {
+        if !first.swap(false, Ordering::SeqCst) { return Err(Error::AuthenticationRequired); }
+        Connection::connect_loopback_trust(port, "fang", "fang", remaining)
+    }).unwrap();
+    let mut lease = pool.checkout(timeout).unwrap();
+    assert_eq!(dml_commit_through_scope(&mut lease, timeout), Err(Error::Io));
+    assert_eq!(lease.transaction_status(), None);
+    assert_eq!(lease.query("SELECT 1", &[]), Err(Error::Closed));
+    assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+    assert_eq!(lease.release(), Err(Error::TransactionState));
+    assert!(matches!(pool.checkout(timeout), Err(Error::AuthenticationRequired)));
+    t.join().unwrap()?;
+    println!("Actual counted DML followed by truncated COMMIT: no replay, no reset, charge retained until disposal");
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     refuse(b"R\0\0\0\x08\0\0\0\x03", Error::AuthenticationRequired)?;
     refuse(b"R\xff\xff\xff\xff", Error::Limit)?;
@@ -590,8 +790,11 @@ fn main() -> io::Result<()> {
     session_phases()?;
     partial_io::check();
     partial_io::check_commands();
+    partial_io::check_dml();
     partial_header()?;
     reset_replies()?;
+    leased_commit_without_ready()?;
+    leased_dml_lost_commit()?;
     println!("Malformed peer, deadline and pool reset tests passed");
     Ok(())
 }

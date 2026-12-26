@@ -9,8 +9,10 @@ mod accounting;
 mod protocol;
 mod slots;
 mod pool;
+mod dml;
 
-pub use crate::connection::{AuthResponse, Authenticator, CommandResult, Connection, LoopbackTransport, Session, TransactionStatus, Transport};
+pub use crate::connection::{AuthResponse, Authenticator, CommandResult, Connection, CountedSessionOperations, DmlResult, LoopbackTransport, Session, SessionOperations, TransactionStatus, Transport};
+pub use crate::dml::DmlPolicy;
 pub use crate::pool::{Lease, Pool, SessionLease, SessionPool, MAX_CONNECTIONS, MAX_EXTENDED_CONNECTIONS};
 pub use crate::wire::{Column, Field, Parameter, QueryResult, Type, MAX_COMMAND_TAG_BYTES, MAX_FRAME_BYTES, MAX_RESULT_BYTES, MAX_ROWS};
 

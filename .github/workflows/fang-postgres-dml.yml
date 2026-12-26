@@ -1,0 +1,118 @@
+name: Fang PostgreSQL counted DML contracts
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-postgres/src/**'
+      - 'packages/fang-postgres/BUILD.bazel'
+      - 'packages/fang-postgres/MODULE.bazel*'
+      - 'packages/fang-postgres/.bazel*'
+      - 'packages/fang-postgres/specs/**'
+      - 'packages/fang-postgres/proofs/**'
+      - 'packages/fang-postgres/tests/backend.rt'
+      - 'packages/fang-postgres/tests/peer.rt'
+      - 'packages/fang-postgres/tests/check_dml_*.py'
+      - '.github/workflows/fang-postgres-dml.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-postgres/src/**'
+      - 'packages/fang-postgres/BUILD.bazel'
+      - 'packages/fang-postgres/MODULE.bazel*'
+      - 'packages/fang-postgres/.bazel*'
+      - 'packages/fang-postgres/specs/**'
+      - 'packages/fang-postgres/proofs/**'
+      - 'packages/fang-postgres/tests/backend.rt'
+      - 'packages/fang-postgres/tests/peer.rt'
+      - 'packages/fang-postgres/tests/check_dml_*.py'
+      - '.github/workflows/fang-postgres-dml.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  counted-dml:
+    name: Counted DML exact native proof and semantic controls
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      DML_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      DML_BASE: ${{ github.event.pull_request.base.sha || '' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the exact checkout
+        run: test "$(git rev-parse HEAD)" = "$DML_HEAD"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check real native graph and fragmented peer
+        working-directory: packages/fang-postgres
+        run: |
+          set -euo pipefail
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(cat ../../.bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          flags=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false)
+          bazel build "${flags[@]}" //:fang_postgres //:backend_test //:peer_test //:protocol_test
+          bazel test "${flags[@]}" --nocache_test_results --test_output=all //:protocol_test
+          evidence="$RUNNER_TEMP/fang-pg-dml-evidence"
+          test ! -e "$evidence" && test ! -L "$evidence"
+          install -d -m 700 "$evidence"
+          raw=$(mktemp "$RUNNER_TEMP/fang-pg-dml-graph.XXXXXX")
+          trap 'rm -f -- "$raw"' EXIT
+          bazel aquery "${flags[@]}" --output=jsonproto --include_commandline=true --include_artifacts=true \
+            --include_param_files=true 'deps(//:fang_postgres + //:protocol_test + //:backend_test + //:peer_test)' > "$raw"
+          python3 -I tests/check_dml_graph.py "$raw" "$evidence/graph.json" "$DML_HEAD" "$DML_BASE" "$RATTLE_COMMIT" 9.3.1
+          {
+            printf 'head=%s\nbase=%s\ncompiler=%s\nbazel=%s\n' "$DML_HEAD" "$DML_BASE" "$RATTLE_COMMIT" "$(bazel --version)"
+            for target in protocol_test_harness backend_test peer_test; do
+              exe="bazel-bin/$target"
+              verdict="$exe.verdict"
+              test -f "$exe" && test ! -L "$exe" && test -f "$verdict" && test ! -L "$verdict"
+              cmp -- "$exe" "$verdict"
+              sha256sum -- "$exe" "$verdict"
+            done
+          } > "$evidence/publication.txt"
+          for target in protocol_test_harness backend_test peer_test; do
+            ledger="bazel-bin/$target.verdict.axioms"
+            if test -e "$ledger" || test -L "$ledger"; then
+              test -f "$ledger" && test ! -L "$ledger" && test ! -s "$ledger"
+            fi
+          done
+          timeout 45 ./bazel-bin/peer_test
+      - name: Exact production and test theorem mutation controls
+        env:
+          DML_EVIDENCE_DIR: ${{ runner.temp }}/fang-pg-dml-evidence
+        run: python3 -I packages/fang-postgres/tests/check_dml_proofs.py
+      - name: Retain only the named sanitized evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-pg-dml-evidence-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/fang-pg-dml-evidence/graph.json
+            ${{ runner.temp }}/fang-pg-dml-evidence/mutations.json
+            ${{ runner.temp }}/fang-pg-dml-evidence/publication.txt
+          if-no-files-found: error
+          retention-days: 7

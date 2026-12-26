@@ -1,0 +1,284 @@
+#![dialect(Rust)]
+
+// Independent evaluation consumer, not a Fang API or an OpenAPI generator.
+// Its request-log sink is enabled only for the finite in-process probes.
+use fang::{testing::exchange, App, ApplicationError, JsonWriter, Request,
+    RequestLogRoute, RequestValues, Response, Router, Status};
+use std::io;
+use std::sync::{Arc, Mutex};
+
+struct RouteDoc {
+    method: &'static str,
+    pattern: &'static str,
+    // These descriptions are application declarations, not inferred types.
+    operation: &'static [&'static str],
+}
+
+// Independently written co-located descriptions. Key ordering is not the
+// ordering of the external JSON document. The checker compares canonical JSON,
+// not general equivalence of OpenAPI or JSON Schema descriptions.
+const BOOK: &[&str] = &[
+    "{\"operationId\":\"getBook\",",
+    "\"description\":\"Read the bounded catalogue record for a numeric book identifier.\",",
+    "\"security\":[],\"parameters\":[{\"in\":\"path\",\"name\":\"id\",\"required\":true,",
+    "\"schema\":{\"minimum\":1,\"maximum\":999,\"type\":\"integer\"}}],",
+    "\"responses\":{\"400\":{\"description\":\"Malformed identifier.\"},",
+    "\"422\":{\"description\":\"Identifier outside the application range.\"},",
+    "\"200\":{\"description\":\"Catalogue record.\",\"content\":{\"application/json\":{\"schema\":",
+    "{\"type\":\"object\",\"required\":[\"id\",\"available\"],\"additionalProperties\":false,",
+    "\"properties\":{\"available\":{\"type\":\"boolean\"},\"id\":{\"type\":\"integer\",\"maximum\":999,\"minimum\":1}}}}}},",
+    "\"default\":{\"description\":\"Other framework or internal errors are outside this finite evaluation.\"}}}",
+];
+
+const FEATURED: &[&str] = &[
+    "{\"description\":\"Read the featured book through the literal route.\",",
+    "\"operationId\":\"getFeaturedBook\",\"security\":[],",
+    "\"responses\":{\"200\":{\"description\":\"Featured catalogue record.\",",
+    "\"content\":{\"application/json\":{\"schema\":{\"additionalProperties\":false,\"type\":\"object\",",
+    "\"properties\":{\"available\":{\"type\":\"boolean\"},\"id\":{\"minimum\":1,\"maximum\":999,\"type\":\"integer\"}},",
+    "\"required\":[\"id\",\"available\"]}}}},",
+    "\"default\":{\"description\":\"Other framework or internal errors are outside this finite evaluation.\"}}}",
+];
+
+const QUOTE: &[&str] = &[
+    "{\"operationId\":\"quoteHold\",",
+    "\"description\":\"Calculate a hold quote. The synthetic header gate and accepted copy count are application policy; no reservation is persisted.\",",
+    "\"security\":[{\"EvaluationKey\":[]}],\"parameters\":[{\"name\":\"id\",\"required\":true,\"in\":\"path\",",
+    "\"schema\":{\"maximum\":999,\"type\":\"integer\",\"minimum\":1}}],",
+    "\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",",
+    "\"required\":[\"copies\"],\"properties\":{\"copies\":{\"maximum\":3,\"type\":\"integer\",\"minimum\":1}}}}}},",
+    "\"responses\":{\"403\":{\"description\":\"Missing, duplicate or incorrect synthetic key.\"},",
+    "\"400\":{\"description\":\"Malformed identifier or request JSON.\"},",
+    "\"422\":{\"description\":\"Identifier or copy count outside the application range.\"},",
+    "\"200\":{\"description\":\"The requested copy count for the selected book.\",\"content\":{\"application/json\":",
+    "{\"schema\":{\"type\":\"object\",\"required\":[\"id\",\"copies\"],\"additionalProperties\":false,",
+    "\"properties\":{\"copies\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"id\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":999}}}}}},",
+    "\"default\":{\"description\":\"Other framework or internal errors are outside this finite evaluation.\"}}}",
+];
+
+struct Catalogue {
+    app: App,
+    accepted: Vec<RouteDoc>,
+}
+
+impl Catalogue {
+    fn new() -> Self {
+        Self { app: App::new(), accepted: Vec::new() }
+    }
+
+    // Only successful actual registrations are recorded. The fixture never
+    // hands out its App or calls another registration API.
+    fn route<F>(&mut self, doc: RouteDoc, handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        assert!(self.accepted.len() < 8);
+        self.app.route(doc.method.as_bytes(), doc.pattern.as_bytes(), handler)?;
+        self.accepted.push(doc);
+        Ok(())
+    }
+
+    fn finish(mut self, log: Arc<Mutex<Vec<Observed>>>) -> io::Result<(Router, Vec<RouteDoc>)> {
+        self.app.set_request_log_sink(move |event| {
+            let route = match event.route {
+                RequestLogRoute::Matched { method, pattern } => {
+                    // Only the registered, bounded labels are copied. There
+                    // is no incoming path, header, token or body in this sink.
+                    assert!(method.len() <= 16 && pattern.len() <= 128);
+                    Label::Matched(method.to_vec(), pattern.to_vec())
+                }
+                RequestLogRoute::MethodNotAllowed => Label::MethodNotAllowed,
+                RequestLogRoute::NotFound => Label::NotFound,
+                _ => panic!("unexpected evaluation dispatch kind"),
+            };
+            let mut rows = log.lock().unwrap();
+            assert!(rows.is_empty(), "one observation per in-process exchange");
+            rows.push(Observed { route, status: event.status.unwrap() });
+        });
+        Ok((self.app.into_router()?, self.accepted))
+    }
+}
+
+fn book_id(req: &Request) -> Result<i64, ApplicationError> {
+    let id = req.param_value("id").and_then(|value| value.unsigned())
+        .map_err(|_| ApplicationError::BadRequest)?;
+    if id == 0 || id > 999 { return Err(ApplicationError::UnprocessableContent); }
+    Ok(id as i64)
+}
+
+fn book(id: i64) -> Result<Response, ApplicationError> {
+    let body = JsonWriter::new().integer("id", id).map_err(|_| ApplicationError::Internal)?
+        .boolean("available", id == 7).map_err(|_| ApplicationError::Internal)?.finish();
+    Response::json(Status::Ok, body).map_err(|_| ApplicationError::Internal)
+}
+
+fn get_book(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    book(book_id(req)?)
+}
+
+fn get_featured(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    book(7)
+}
+
+fn quote_hold(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    // Deliberately synthetic example policy. This is not a real credential,
+    // authentication package, timing-safe verifier or authorization design.
+    let keys = req.header_values(b"X-Evaluation-Key");
+    if keys.len() != 1 || keys[0] != b"fixture-openapi-only" {
+        return Err(ApplicationError::Forbidden);
+    }
+    let id = book_id(req)?;
+    let tree = req.json_tree().map_err(|_| ApplicationError::BadRequest)?;
+    let copies = tree.root().field("copies").and_then(|value| value.integer())
+        .map_err(|_| ApplicationError::BadRequest)?;
+    if copies < 1 || copies > 3 { return Err(ApplicationError::UnprocessableContent); }
+    let body = JsonWriter::new().integer("id", id).map_err(|_| ApplicationError::Internal)?
+        .integer("copies", copies).map_err(|_| ApplicationError::Internal)?.finish();
+    Response::json(Status::Ok, body).map_err(|_| ApplicationError::Internal)
+}
+
+enum Label {
+    Matched(Vec<u8>, Vec<u8>),
+    MethodNotAllowed,
+    NotFound,
+}
+
+struct Observed {
+    route: Label,
+    status: u16,
+}
+
+#[derive(Clone, Copy)]
+enum Expected {
+    Matched(&'static str, &'static str),
+    MethodNotAllowed,
+    NotFound,
+}
+
+struct Case {
+    line: &'static [u8],
+    headers: &'static [u8],
+    body: &'static [u8],
+    status: u16,
+    reason: &'static [u8],
+    expected_body: &'static [u8],
+    expected: Expected,
+}
+
+fn body_start(wire: &[u8]) -> usize {
+    let mut i = 0;
+    while i + 4 <= wire.len() {
+        if &wire[i..i + 4] == b"\r\n\r\n" { return i + 4; }
+        i += 1;
+    }
+    panic!("missing response head terminator")
+}
+
+fn contains(bytes: &[u8], needle: &[u8]) -> bool {
+    if needle.len() > bytes.len() { return false; }
+    for i in 0..=(bytes.len() - needle.len()) {
+        if &bytes[i..i + needle.len()] == needle { return true; }
+    }
+    false
+}
+
+fn probe(router: &Router, log: &Arc<Mutex<Vec<Observed>>>, case: &Case) {
+    assert!(log.lock().unwrap().is_empty());
+    let mut input = case.line.to_vec();
+    input.extend_from_slice(b" HTTP/1.1\r\nHost: x\r\n");
+    input.extend_from_slice(case.headers);
+    input.extend_from_slice(b"Content-Length: ");
+    input.extend_from_slice(case.body.len().to_string().as_bytes());
+    input.extend_from_slice(b"\r\n\r\n");
+    input.extend_from_slice(case.body);
+    let wire = exchange(router, &input).unwrap();
+    let mut expected = b"HTTP/1.1 ".to_vec();
+    expected.extend_from_slice(case.reason);
+    expected.extend_from_slice(b"\r\n");
+    assert!(wire.starts_with(&expected));
+    let end = body_start(&wire);
+    assert_eq!(&wire[end..], case.expected_body);
+    let json = case.status == 200;
+    if json { assert!(contains(&wire[..end], b"\r\nContent-Type: application/json\r\n")); }
+
+    // This is the actual winner label/draft status from the compiled router.
+    // The independently parsed wire status/body are checked above.
+    let Observed { route, status } = {
+        let mut rows = log.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        rows.pop().unwrap()
+    };
+    assert_eq!(status, case.status);
+    match (route, case.expected) {
+        (Label::Matched(method, pattern), Expected::Matched(want_method, want_pattern)) => {
+            assert_eq!(method.as_slice(), want_method.as_bytes());
+            assert_eq!(pattern.as_slice(), want_pattern.as_bytes());
+            let receipt = if json { std::str::from_utf8(&wire[end..]).unwrap() } else { "-" };
+            // Only successful synthetic response JSON is emitted, never
+            // request bytes or error-body details.
+            println!("matched\t{}\t{}\t{}\t{}", std::str::from_utf8(&method).unwrap(),
+                std::str::from_utf8(&pattern).unwrap(), status, receipt);
+        }
+        (Label::MethodNotAllowed, Expected::MethodNotAllowed) => {
+            assert!(contains(&wire[..end], b"\r\nAllow: GET\r\n"));
+            println!("unmatched\tmethod-not-allowed\t{}", status);
+        }
+        (Label::NotFound, Expected::NotFound) => {
+            println!("unmatched\tnot-found\t{}", status);
+        }
+        _ => panic!("unexpected actual dispatch label"),
+    }
+}
+
+fn main() -> io::Result<()> {
+    let mut catalogue = Catalogue::new();
+    catalogue.route(RouteDoc { method: "GET", pattern: "/v1/books/:id", operation: BOOK }, get_book)?;
+    catalogue.route(RouteDoc { method: "GET", pattern: "/v1/books/featured", operation: FEATURED }, get_featured)?;
+    catalogue.route(RouteDoc { method: "POST", pattern: "/v1/books/:id/hold-quote", operation: QUOTE }, quote_hold)?;
+    // The actual builder rejects a duplicate shape, even with a different
+    // parameter name. It must not be added to the documentation ledger.
+    assert!(catalogue.route(RouteDoc { method: "GET", pattern: "/v1/books/:other", operation: BOOK }, get_book).is_err());
+    assert_eq!(catalogue.accepted.len(), 3);
+
+    let log = Arc::new(Mutex::new(Vec::<Observed>::new()));
+    let (router, docs) = catalogue.finish(log.clone())?;
+    for doc in &docs {
+        let mut operation = Vec::new();
+        for part in doc.operation { operation.extend_from_slice(part.as_bytes()); }
+        assert!(operation.len() <= 4096);
+        println!("registration\t{}\t{}\t{}", doc.method, doc.pattern,
+            std::str::from_utf8(&operation).unwrap());
+    }
+
+    let book_route = Expected::Matched("GET", "/v1/books/:id");
+    let quote_route = Expected::Matched("POST", "/v1/books/:id/hold-quote");
+    let json = b"Content-Type: application/json\r\n";
+    let key = b"Content-Type: application/json\r\nX-Evaluation-Key: fixture-openapi-only\r\n";
+    let duplicate = b"Content-Type: application/json\r\nX-Evaluation-Key: fixture-openapi-only\r\nX-Evaluation-Key: fixture-openapi-only\r\n";
+    let cases = [
+        Case { line: b"GET /v1/books/featured", headers: b"", body: b"", status: 200, reason: b"200 OK",
+            expected_body: b"{\"id\":7,\"available\":true}", expected: Expected::Matched("GET", "/v1/books/featured") },
+        Case { line: b"GET /v1/books/8", headers: b"", body: b"", status: 200, reason: b"200 OK",
+            expected_body: b"{\"id\":8,\"available\":false}", expected: book_route },
+        Case { line: b"GET /v1/books/x", headers: b"", body: b"", status: 400, reason: b"400 Bad Request",
+            expected_body: b"Bad Request\n", expected: book_route },
+        Case { line: b"GET /v1/books/0", headers: b"", body: b"", status: 422, reason: b"422 Unprocessable Content",
+            expected_body: b"Unprocessable Content\n", expected: book_route },
+        Case { line: b"POST /v1/books/7/hold-quote", headers: json, body: b"{\"copies\":2}", status: 403, reason: b"403 Forbidden",
+            expected_body: b"Forbidden\n", expected: quote_route },
+        Case { line: b"POST /v1/books/7/hold-quote", headers: duplicate, body: b"{\"copies\":2}", status: 403, reason: b"403 Forbidden",
+            expected_body: b"Forbidden\n", expected: quote_route },
+        Case { line: b"POST /v1/books/7/hold-quote", headers: key, body: b"{\"copies\":\"2\"}", status: 400, reason: b"400 Bad Request",
+            expected_body: b"Bad Request\n", expected: quote_route },
+        Case { line: b"POST /v1/books/7/hold-quote", headers: key, body: b"{\"copies\":4}", status: 422, reason: b"422 Unprocessable Content",
+            expected_body: b"Unprocessable Content\n", expected: quote_route },
+        Case { line: b"POST /v1/books/7/hold-quote", headers: key, body: b"{\"copies\":2}", status: 200, reason: b"200 OK",
+            expected_body: b"{\"id\":7,\"copies\":2}", expected: quote_route },
+        Case { line: b"HEAD /v1/books/8", headers: b"", body: b"", status: 405, reason: b"405 Method Not Allowed",
+            expected_body: b"", expected: Expected::MethodNotAllowed },
+        Case { line: b"GET /missing", headers: b"", body: b"", status: 404, reason: b"404 Not Found",
+            expected_body: b"Not Found\n", expected: Expected::NotFound },
+    ];
+    for case in &cases { probe(&router, &log, case); }
+    assert!(log.lock().unwrap().is_empty());
+    println!("complete\t{}\t{}", docs.len(), cases.len());
+    Ok(())
+}

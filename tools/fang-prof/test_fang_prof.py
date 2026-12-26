@@ -14,6 +14,16 @@ import exercise_logical
 
 
 class ProfileTests(unittest.TestCase):
+    def test_generated_meter_proof_import_precedes_definitions(self):
+        imports = "from Rattle.core.specs.Lemmas.Auto use auto\n"
+        definitions = "\npub ruleset root-default_tactic = (auto)\n"
+        addition = "pub from Rattle.core.specs.Lemmas.Auto use auto as profile_meter-accumulator-default_tactic\n"
+        self.assertEqual(prepare_core.add_meter_proof_import(imports + definitions),
+                         imports + addition + definitions)
+        for text in (definitions, imports + imports + definitions):
+            with self.assertRaises(ValueError):
+                prepare_core.add_meter_proof_import(text)
+
     def test_logical_counter_anchors_observe_actual_mutation(self):
         self.assertEqual(tuple(name.lower() for name in prepare_core.LOGICAL_NAMES), exercise.LOGICAL_NAMES)
         take, hold, release = [new for _, new in prepare_core.LOGICAL_COUNTERS["src/body_budget.rt"]]
@@ -400,6 +410,29 @@ class ProfileTests(unittest.TestCase):
                          + len(prepare_core.INJECTIONS["src/http2_state.rt"])
                          + len(prepare_core.INJECTIONS["src/hpack.rt"]), len(exercise.H2_NAMES))
 
+    def test_hpack_push_scope_is_only_the_call_and_keeps_stage_order(self):
+        stages = prepare_core.INJECTIONS["src/hpack.rt"]
+        self.assertEqual([stage for _, stage, _ in stages], ["H2_HPACK_PUSH", "H2_HPACK_ENCODE"])
+        self.assertNotIn("H2_HPACK_PUSH", prepare_core.H2_SESSION_STAGES)
+        anchor, stage, size = stages[0]
+        self.assertEqual((anchor, stage, size), (prepare_core.HPACK_PUSH_CALL, "H2_HPACK_PUSH", "fragment.len()"))
+        tail = (".map_err(|error| Fatal(if matches!(error, hpack::Error::Limit) "
+                "{ ENHANCE } else { COMPRESSION }))?;")
+        self.assertEqual(anchor, "        let result = self.hpack.push(fragment, end)" + tail)
+        replacement = prepare_core.H2_SESSION[anchor]
+        expected = ("        let result = {\n"
+                    "            let _profile = crate::profile_meter::span(&crate::profile_meter::H2_HPACK_PUSH, fragment.len());\n"
+                    "            self.hpack.push(fragment, end)\n"
+                    "        }" + tail)
+        self.assertEqual(replacement, expected)
+        self.assertEqual(replacement.count("self.hpack.push(fragment, end)"), 1)
+        self.assertEqual(prepare_core.number_spans(replacement).count(
+            "crate::profile_meter::ID_H2_HPACK_PUSH, fragment.len()"), 1)
+        self.assertEqual(prepare_core.replace_once(anchor, anchor, replacement), replacement)
+        for text in ("missing", anchor + "\n" + anchor):
+            with self.assertRaises(ValueError):
+                prepare_core.replace_once(text, anchor, replacement)
+
     def test_matched_websocket_zero_retained_session_pairs(self):
         stages = {name: {"calls": 0} for name in exercise.CORE_NAMES}
         for name in ("ws_session", "ws_release", "ws_upgrade_write", "ws_turn", "ws_decoder_feed",
@@ -558,8 +591,13 @@ class ProfileTests(unittest.TestCase):
         self.assertLess(publish.index("arm_cancel"), publish.index("DEFERRED_WAIT"))
         self.assertLess(publish.index("Completion::Terminal"), publish.index("slot.parked"))
         self.assertLess(publish.index("slot.parked"), publish.index("note_deferred_publication"))
-        resume = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "deferred.take()" in old)
+        resume = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "if !refunded" in old)
+        self.assertLess(resume.index("if !refunded"), resume.index("Completion::Resumed"))
         self.assertLess(resume.index("Completion::Resumed"), resume.index("drop(wait)"))
+        for original, replacement in prepare_core.DEFERRED_LIFECYCLE.items():
+            self.assertEqual(prepare_core.replace_once(original, original, replacement), replacement)
+            with self.assertRaises(ValueError):
+                prepare_core.replace_once(original + original, original, replacement)
         terminal = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "remove_wait" in old)
         self.assertLess(terminal.index("profile_wait.take()"), terminal.index("remove_wait"))
         for replacement in prepare_core.DEFERRED_CALLBACKS.values():

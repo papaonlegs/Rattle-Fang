@@ -1,0 +1,332 @@
+name: Fang RSS mechanism diagnostic
+
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Build-only first; sample only after independent build artifact review
+        type: choice
+        options: [build, sample]
+        default: build
+      build_run:
+        description: Independently reviewed prior successful build run ID (sample only)
+        type: string
+        required: false
+      build_attempt:
+        description: Exact reviewed build attempt (sample only)
+        type: string
+        required: false
+      artifact_id:
+        description: Exact reviewed original-image build artifact ID (sample only)
+        type: string
+        required: false
+      archive_sha256:
+        description: Reviewed original ZIP SHA256 without prefix (sample only)
+        type: string
+        required: false
+      receipt_sha256:
+        description: Reviewed exact original-image receipt.json SHA256 (sample only)
+        type: string
+        required: false
+      workers:
+        description: 64 first; separate worker sensitivity only when needed
+        type: choice
+        options: ['64', '256']
+        default: '64'
+      detail:
+        description: Separate optional bounded per-map/stack observation
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  BASE: 0ac4f9b311b0a93e0e9fdaa22212db64a89a003b
+  BASE_TREE: 06f33ac83f03f0060dad890393bc4a575cabf4d3
+  CANDIDATE: 14c820e3206cb9e540116cc9311a23e92b488ef9
+  CANDIDATE_TREE: e7251b02428ac109613835bf053edd75a74cb4a1
+
+jobs:
+  build:
+    name: Build exact original RSS images
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.stage == 'build') ||
+      (github.event_name == 'pull_request' && github.event.label.name == 'rss-diagnostic-build' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.base.repo.full_name == github.repository &&
+       github.event.pull_request.base.ref == 'master')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    concurrency:
+      group: fang-rss-diagnostic
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GOTOOLCHAIN: local
+      GOOS: linux
+      GOARCH: amd64
+      GOAMD64: v1
+      CGO_ENABLED: '0'
+      PR_BASE: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact diagnostic branch source
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = hvckfy/Rattle-Fang
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$PR_BASE" =~ ^[0-9a-f]{40}$ && "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]]
+            git fetch --no-tags --depth=1 origin "$PR_BASE"
+            git fetch --no-tags --depth=1 origin "$PR_HEAD"
+            git diff --name-only -z "$PR_BASE" "$PR_HEAD" | python3 -I -c '
+          import sys
+          expected={".github/workflows/rss-diagnostic.yml","benchmarks/rss_diagnostic.py",
+                    "benchmarks/test_rss_diagnostic.py","benchmarks/rss_ci.py","benchmarks/rss-diagnostic.md"}
+          actual=set(sys.stdin.buffer.read().decode().rstrip("\0").split("\0"))
+          if actual!=expected:raise SystemExit("unreviewed paths in RSS build-only PR")
+          '
+          else
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            test "$GITHUB_REF" = refs/heads/master
+          fi
+      - name: Verify exact original source revisions
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$BASE"
+          git fetch --no-tags --depth=1 origin "$CANDIDATE"
+          test "$(git rev-parse "$BASE^{tree}")" = "$BASE_TREE"
+          test "$(git rev-parse "$CANDIDATE^{tree}")" = "$CANDIDATE_TREE"
+          git worktree add --detach "$RUNNER_TEMP/rss-base-witness" "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/rss-head-witness" "$CANDIDATE"
+          git worktree add --detach "$RUNNER_TEMP/rss-harness" "$CANDIDATE"
+          # The diagnostic imports the exact historical helpers, even if a
+          # later master updates the client/benchmark tools. Keep pristine
+          # source witnesses separate from scratch build and harness trees.
+          cp benchmarks/rss_diagnostic.py benchmarks/test_rss_diagnostic.py benchmarks/rss_ci.py \
+            "$RUNNER_TEMP/rss-harness/benchmarks/"
+          python3 -I - "$GITHUB_WORKSPACE" "$RUNNER_TEMP/rss-base-witness" "$RUNNER_TEMP/rss-head-witness" <<'PY'
+          from pathlib import Path
+          import sys
+          sys.path.insert(0,str(Path(sys.argv[1])/"benchmarks"))
+          import rss_diagnostic as d
+          d.original_source(Path(sys.argv[2]),"base")
+          d.original_source(Path(sys.argv[3]),"head")
+          PY
+          mkdir "$RUNNER_TEMP/rss-build-artifact" "$RUNNER_TEMP/controlled-bin"
+      - name: Run finite diagnostic controls
+        run: python3 -I "$RUNNER_TEMP/rss-harness/benchmarks/test_rss_diagnostic.py"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore existing standard library proof cache (read only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Build the original Go generator
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/rss-build-artifact/go-build.log"
+          exec 3>&1
+          trap 'rc=$?; python3 -I "$GITHUB_WORKSPACE/benchmarks/rss_ci.py" show-log --log "$log" >&3 || rc=1; exit "$rc"' EXIT
+          {
+            cd "$RUNNER_TEMP/rss-harness"
+            printf 'RSS_GO_BUILD_BEGIN\n'
+            go version
+            test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
+            go test benchmarks/client/main.go benchmarks/client/main_test.go
+            go build -trimpath -o "$RUNNER_TEMP/controlled-bin/client" benchmarks/client/main.go
+            sha256sum "$RUNNER_TEMP/controlled-bin/client"
+            printf 'RSS_GO_BUILD_OK\n'
+          } > "$log" 2>&1
+      - name: Build both original proof-enabled O3 images
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/rss-build-artifact/fang-build.log"
+          exec 3>&1
+          trap 'rc=$?; python3 -I "$GITHUB_WORKSPACE/benchmarks/rss_ci.py" show-log --log "$log" >&3 || rc=1; exit "$rc"' EXIT
+          {
+            # Same original checkout path, target, flags and order. The
+            # original fallback setting remains unchanged, not strict.
+            tree="$RUNNER_TEMP/revision"
+            git worktree add --quiet --detach "$tree" "$BASE"
+            for side in base head; do
+              if [[ "$side" == base ]]; then revision="$BASE"; expected_tree="$BASE_TREE"
+              else revision="$CANDIDATE"; expected_tree="$CANDIDATE_TREE"; fi
+              git -C "$tree" checkout --quiet --detach "$revision"
+              test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
+              test "$(git -C "$tree" rev-parse HEAD^{tree})" = "$expected_tree"
+              git -C "$tree" diff --exit-code
+              git -C "$tree" diff --cached --exit-code
+              printf 'RSS_SERVER_BUILD_BEGIN revision=%s tree=%s\n' "$revision" "$expected_tree"
+              (
+                cd "$tree/benchmarks"
+                test "$RATTLE_COMMIT" = 3237c1496bb7566637d2bacf51c67d8c984d4e56
+                test "$(cat .bazelversion)" = "$(cat ../.bazelversion)"
+                test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+                bazel --version
+                bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+                  --sandbox_default_allow_network=false //:fang_server
+                install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/controlled-bin/$revision"
+              )
+              git -C "$tree" diff --exit-code
+              git -C "$tree" diff --cached --exit-code
+              sha256sum "$RUNNER_TEMP/controlled-bin/$revision"
+              printf 'RSS_SERVER_BUILD_OK revision=%s tree=%s\n' "$revision" "$expected_tree"
+            done
+          } > "$log" 2>&1
+      - name: Bind exact original images and build evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          test "$GITHUB_JOB" = build
+          auth="$RUNNER_TEMP/rss-build-auth"
+          mkdir "$auth"
+          gh api "repos/hvckfy/Rattle-Fang/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" > "$auth/run.json"
+          gh api "repos/hvckfy/Rattle-Fang/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" > "$auth/jobs.json"
+          unset GH_TOKEN
+          bundle="$RUNNER_TEMP/rss-build-artifact"
+          python3 -I benchmarks/rss_diagnostic.py admit-original \
+            --base-root "$RUNNER_TEMP/rss-base-witness" --head-root "$RUNNER_TEMP/rss-head-witness" \
+            --base-image "$RUNNER_TEMP/controlled-bin/$BASE" --head-image "$RUNNER_TEMP/controlled-bin/$CANDIDATE" \
+            --client-image "$RUNNER_TEMP/controlled-bin/client" --output "$bundle/images"
+          python3 -I benchmarks/rss_ci.py seal-build --repo "$GITHUB_WORKSPACE" --bundle "$bundle" \
+            --run-meta "$auth/run.json" --jobs-meta "$auth/jobs.json"
+          sha256sum "$bundle/images/receipt.json" "$bundle/build.json"
+      - name: Retain exact original RSS build artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-rss-diagnostic-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rss-build-artifact/
+          retention-days: 30
+          if-no-files-found: error
+
+  sample:
+    name: Measure one independently admitted ordinary RSS cell
+    if: github.event_name == 'workflow_dispatch' && inputs.stage == 'sample' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    concurrency:
+      group: fang-rss-diagnostic
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+    env:
+      BUILD_RUN: ${{ inputs.build_run }}
+      BUILD_ATTEMPT: ${{ inputs.build_attempt }}
+      ARTIFACT_ID: ${{ inputs.artifact_id }}
+      ARCHIVE_SHA: ${{ inputs.archive_sha256 }}
+      RECEIPT_SHA: ${{ inputs.receipt_sha256 }}
+      WORKERS: ${{ inputs.workers }}
+      DETAIL: ${{ inputs.detail }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require independent prior build approval and authenticate actual metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = hvckfy/Rattle-Fang
+          test "$GITHUB_REF" = refs/heads/master
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$BUILD_RUN" =~ ^[1-9][0-9]*$ && "$BUILD_ATTEMPT" =~ ^[1-9][0-9]*$ && "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARCHIVE_SHA" =~ ^[0-9a-f]{64}$ && "$RECEIPT_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$WORKERS" == 64 || "$WORKERS" == 256 ]]
+          [[ "$DETAIL" == true || "$DETAIL" == false ]]
+          auth="$RUNNER_TEMP/rss-auth"
+          mkdir "$auth"
+          gh api "repos/hvckfy/Rattle-Fang/actions/artifacts/$ARTIFACT_ID" > "$auth/artifact.json"
+          gh api "repos/hvckfy/Rattle-Fang/actions/runs/$BUILD_RUN/attempts/$BUILD_ATTEMPT" > "$auth/run.json"
+          gh api "repos/hvckfy/Rattle-Fang/actions/runs/$BUILD_RUN/attempts/$BUILD_ATTEMPT/jobs" > "$auth/jobs.json"
+          unset GH_TOKEN
+          python3 -I benchmarks/rss_ci.py verify-origin \
+            --artifact-meta "$auth/artifact.json" --run-meta "$auth/run.json" --jobs-meta "$auth/jobs.json" \
+            --build-run "$BUILD_RUN" --build-attempt "$BUILD_ATTEMPT" --artifact-id "$ARTIFACT_ID" \
+            --archive-sha256 "$ARCHIVE_SHA" --receipt-sha256 "$RECEIPT_SHA" --output "$auth/origin.json"
+      - name: Download exact approved original build archive without extraction
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ inputs.artifact_id }}
+          run-id: ${{ inputs.build_run }}
+          repository: hvckfy/Rattle-Fang
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/rss-download
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Verify original ZIP CRC, member ledger, exact binaries and build provenance
+        run: |
+          set -euo pipefail
+          python3 -I benchmarks/rss_ci.py verify-bundle \
+            --repo "$GITHUB_WORKSPACE" --origin "$RUNNER_TEMP/rss-auth/origin.json" --download "$RUNNER_TEMP/rss-download" \
+            --build-run "$BUILD_RUN" --build-attempt "$BUILD_ATTEMPT" --artifact-id "$ARTIFACT_ID" \
+            --archive-sha256 "$ARCHIVE_SHA" --receipt-sha256 "$RECEIPT_SHA" --output "$RUNNER_TEMP/rss-verified"
+      - name: Stage exact historical benchmark and profiler helpers
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$CANDIDATE"
+          test "$(git rev-parse "$CANDIDATE^{tree}")" = "$CANDIDATE_TREE"
+          git worktree add --detach "$RUNNER_TEMP/rss-harness" "$CANDIDATE"
+          cp benchmarks/rss_diagnostic.py "$RUNNER_TEMP/rss-harness/benchmarks/"
+      - name: Run only the admitted fixed ordinary RSS diagnostic in an isolated loopback namespace
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$DETAIL" == true ]]; then args=(--detail); fi
+          sudo ip netns add rss-diagnostic
+          trap 'sudo ip netns del rss-diagnostic' EXIT
+          sudo ip -n rss-diagnostic link set lo up
+          # Unlike build/artifact admission, the unprivileged sampler has
+          # no token or ambient CI configuration. Match the original open
+          # file limit and exact source-pinned shared-four-CPU client.
+          rc=0
+          sudo bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/rss-diagnostic --setuid "$(id -u)" --setgid "$(id -g)" \
+            env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C TZ=UTC \
+              GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_OS="$RUNNER_OS" RUNNER_ARCH="$RUNNER_ARCH" \
+              GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
+              GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" ImageVersion="${ImageVersion:-}" \
+              python3 -I "$RUNNER_TEMP/rss-harness/benchmarks/rss_diagnostic.py" measure \
+                --images "$RUNNER_TEMP/rss-verified/images" --receipt-sha256 "$RECEIPT_SHA" \
+                --workers "$WORKERS" "${args[@]}" --output "$RUNNER_TEMP/rss-results" || rc=$?
+          if [[ -d "$RUNNER_TEMP/rss-results" ]]; then
+            cp "$RUNNER_TEMP/rss-verified/verified-origin.json" "$RUNNER_TEMP/rss-results/admitted-build-origin.json"
+          fi
+          exit "$rc"
+      - name: Retain only sanitized diagnostic and original successful synthetic phase records
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-rss-diagnostic-measure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rss-results/
+          retention-days: 30
+          if-no-files-found: ignore
