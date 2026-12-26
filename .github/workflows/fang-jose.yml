@@ -1,0 +1,123 @@
+name: Fang optional HS256 JWT profile
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-jose/**'
+      - 'packages/fang-crypto/**'
+      - 'src/**'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - '.github/workflows/fang-jose.yml'
+      - '.bazelversion'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-jose/**'
+      - 'packages/fang-crypto/**'
+      - 'src/**'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - '.github/workflows/fang-jose.yml'
+      - '.bazelversion'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  jose:
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Install pinned independent peer and system-mode reference
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Validate finite exact-graph checker controls
+        working-directory: packages/fang-jose
+        run: python3 -I -m unittest discover -s ci -p 'test_check_verdict.py'
+      - name: Check exact native conditional verdict, provider graph and tests
+        working-directory: packages/fang-jose
+        env:
+          MODE: ${{ matrix.provider }}
+          PR_BASE: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          bash ci/check-provider.sh "$MODE" jose_test_harness
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=$MODE" \
+            --sandbox_default_allow_network=false --strip=never --nocache_test_results --test_output=all //:jose_test
+      - name: Targeted dual-owner semantic proof mutations and restored positive
+        if: matrix.provider == 'isolated'
+        run: python3 -I packages/fang-jose/tests/check_policy_proofs.py
+      - name: Check exact independent Fang consumer conditional verdict and provider graph
+        working-directory: packages/fang-jose/consumer
+        env:
+          MODE: ${{ matrix.provider }}
+          PR_BASE: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          bash ../ci/check-provider.sh "$MODE" consumer
+          cmp <(grep '^axiom ' "$RUNNER_TEMP/fang-jose-$MODE-jose_test_harness/verdict.axioms" | LC_ALL=C sort) \
+              <(grep '^axiom ' "$RUNNER_TEMP/fang-jose-$MODE-consumer/verdict.axioms" | LC_ALL=C sort)
+      - name: Retain exact conditional proof/provider/ELF evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-jose-${{ matrix.provider }}-${{ github.run_attempt }}-proof-evidence
+          path: |
+            ${{ runner.temp }}/fang-jose-${{ matrix.provider }}-jose_test_harness/
+            ${{ runner.temp }}/fang-jose-${{ matrix.provider }}-consumer/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Run independent stdlib interoperability and actual Fang application example
+        working-directory: packages/fang-jose/consumer
+        run: python3 -I ../ci/interop.py bazel-bin/consumer

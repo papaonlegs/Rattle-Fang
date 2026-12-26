@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+
+//! Pure optional server-side session lifecycle predicates. There is no
+//! credential, token, identity, clock, store, transport or authority here.
+mod policy;
+#[cfg(test)]
+mod tests;
+
+/// The explicit limits for planning one freshly issued session. No default
+/// or hidden eviction policy. All counts describe retained, charged slots.
+pub struct SessionPolicy {
+    account_cap: u64,
+    total_cap: u64,
+    max_lifetime_seconds: u64,
+}
+
+impl SessionPolicy {
+    /// Require positive caps and lifetime, with the account cap at most the
+    /// total cap. Time values here use absolute seconds supplied by the
+    /// application; this module neither reads nor validates a clock source.
+    pub fn new(account_cap: u64, total_cap: u64, max_lifetime_seconds: u64) -> Option<Self> {
+        if !policy::valid_limits(account_cap, total_cap, max_lifetime_seconds) { return None; }
+        Some(Self { account_cap, total_cap, max_lifetime_seconds })
+    }
+
+    /// A prospective arithmetic plan, never admission of a real session.
+    ///
+    /// The caller must pass the charged counts and current credential epoch
+    /// from the same authoritative, serialized transaction that reserves the
+    /// new row. Include undelivered, uncertain and retired-but-unreclaimed
+    /// rows in the charge. Never free a charge just because a client left.
+    /// Full capacity, inconsistent counts, invalid lifetime and overflowing
+    /// expiry return None without changing anything.
+    pub fn plan_issue(&self, now_seconds: u64, lifetime_seconds: u64,
+        account_sessions: u64, total_sessions: u64, credential_epoch: u64) -> Option<IssuePlan> {
+        let (account_after, total_after) =
+            policy::reserve_counts(account_sessions, total_sessions, self.account_cap, self.total_cap)?;
+        let expires_at_seconds = policy::issue_expiry(now_seconds, lifetime_seconds, self.max_lifetime_seconds)?;
+        Some(IssuePlan {
+            issued_at_seconds: now_seconds,
+            expires_at_seconds,
+            issued_limit_seconds: self.max_lifetime_seconds,
+            credential_epoch,
+            account_sessions_after: account_after,
+            total_sessions_after: total_after,
+        })
+    }
+}
+
+/// Nonsecret, prospective values only. This is not a reservation, session,
+/// identifier, token, COMMIT receipt or permission to respond to a client.
+pub struct IssuePlan {
+    issued_at_seconds: u64,
+    expires_at_seconds: u64,
+    issued_limit_seconds: u64,
+    credential_epoch: u64,
+    account_sessions_after: u64,
+    total_sessions_after: u64,
+}
+
+impl IssuePlan {
+    pub fn issued_at_seconds(&self) -> u64 { self.issued_at_seconds }
+    pub fn expires_at_seconds(&self) -> u64 { self.expires_at_seconds }
+    pub fn issued_limit_seconds(&self) -> u64 { self.issued_limit_seconds }
+    pub fn credential_epoch(&self) -> u64 { self.credential_epoch }
+    pub fn account_sessions_after(&self) -> u64 { self.account_sessions_after }
+    pub fn total_sessions_after(&self) -> u64 { self.total_sessions_after }
+}
+
+/// Nonsecret scalar observation of an independently looked-up session.
+/// Neither constructing it nor checking eligibility establishes that the
+/// row, account, tenant, verifier, clock or revocation state really exists.
+pub struct ObservedSession {
+    issued_at_seconds: u64,
+    expires_at_seconds: u64,
+    credential_epoch: u64,
+    revoked: bool,
+}
+
+impl ObservedSession {
+    /// Accept only a nonempty interval no longer than its trusted issuance
+    /// bound. The bound is the one admitted at issuance, not an arbitrary
+    /// value read from untrusted input or a later configuration limit.
+    /// Lowering the issuance cap alone does not silently shorten existing
+    /// sessions. A real store must bind all these observations to one row.
+    pub fn from_observed(issued_at_seconds: u64, expires_at_seconds: u64,
+        issued_limit_seconds: u64, credential_epoch: u64, revoked: bool) -> Option<Self> {
+        if !policy::valid_window(issued_at_seconds, expires_at_seconds, issued_limit_seconds) { return None; }
+        Some(Self { issued_at_seconds, expires_at_seconds, credential_epoch, revoked })
+    }
+
+    /// Eligibility only: time is in [issued, expiry), the credential epoch
+    /// matches the independently observed current epoch and the row is not
+    /// revoked. Verify the actual token digest, store identity, scope,
+    /// authoritative state and clock and serialize any sensitive operation
+    /// independently before granting access. Never infer a principal from
+    /// this boolean. A revoked observation is ineligible; a supplied time at
+    /// or past expiry is ineligible. Adapter must fail closed on invalid or
+    /// regressed time; this pure predicate has no monotonic clock state.
+    pub fn eligible_at(&self, now_seconds: u64, current_credential_epoch: u64) -> bool {
+        policy::eligible_at(self.issued_at_seconds, self.expires_at_seconds, now_seconds,
+            self.credential_epoch, current_credential_epoch, self.revoked)
+    }
+}
+
+/// Prospective nonwrapping next credential epoch for an all-session
+/// revocation. None at exhaustion. A password change must atomically
+/// change its verifier and revoke all sessions in the actual store, using
+/// this epoch only within that transaction. Never interpret this value as
+/// a committed revocation or reset an exhausted epoch to zero.
+pub fn next_credential_epoch(current: u64) -> Option<u64> {
+    policy::next_epoch(current)
+}

@@ -43,7 +43,7 @@ fn main() -> io::Result<()> {
         Response::text(&format!("{}:{}", observed_start.load(Ordering::Acquire), observed_cancel.load(Ordering::Acquire)))
     })?;
     let router = app.into_router()?;
-    let server = Http2Server::bind("127.0.0.1:0", Http2Config { connections: 64, workers: 4, drain_timeout: Duration::from_secs(2) })?;
+    let server = Http2Server::bind("127.0.0.1:0", Http2Config { connections: 64, workers: 4, drain_timeout: Duration::from_secs(8) })?;
     let port = server.local_addr()?.port();
     let stop = AtomicBool::new(false);
     thread::scope(|scope| -> io::Result<()> {

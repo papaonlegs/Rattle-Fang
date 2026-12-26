@@ -4,15 +4,17 @@
 use crate::body_budget::BodyBudget;
 use crate::http2_session::{Completion, Fatal, Identity, Session, Work};
 use crate::readiness::{self, Readiness, Wake};
-use crate::Router;
+use crate::{Router, CLOSE_DRAIN_BYTES, CLOSE_DRAIN_MILLIS};
 use std::collections::VecDeque;
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod closing;
 
 const MAX_CONNECTIONS: usize = 64;
 const MAX_WORKERS: usize = 16;
@@ -263,6 +265,8 @@ struct Peer<'a> {
     armed: bool,
     read_interest: bool,
     write_interest: bool,
+    /// Fang ended this connection and the peer did not, so the last frames may still be on their way.
+    ended: bool,
 }
 
 impl<'a> Peer<'a> {
@@ -271,7 +275,7 @@ impl<'a> Peer<'a> {
         Ok(Self { socket, session, input: Vec::new(), phase: Input::Preface,
             want: crate::http2_frame::PREFACE.len(), accepted: time, activity: time,
             read_started: Some(time), write_started: None, armed: true,
-            read_interest: true, write_interest: false })
+            read_interest: true, write_interest: false, ended: false })
     }
 
     fn fd(&self) -> i32 { self.socket.as_raw_fd() }
@@ -388,7 +392,10 @@ impl<'a> Peer<'a> {
         match error {
             PeerError::Close => false,
             PeerError::Fatal(fatal) => {
-                if !self.session.fail(fatal.0) { return false; }
+                if !self.session.fail(fatal.0) {
+                    self.ended = true;
+                    return false;
+                }
                 self.input.clear();
                 self.read_started = None;
                 self.write_started = None;
@@ -401,7 +408,10 @@ impl<'a> Peer<'a> {
     /// consumed or the required interest changes; idle sockets never spin
     /// on EPOLLOUT when they have no sendable frame.
     fn arm(&mut self, readiness: &Readiness, token: u64, time: u64) -> io::Result<bool> {
-        if self.session.drained() { return Ok(false); }
+        if self.session.drained() {
+            self.ended = true;
+            return Ok(false);
+        }
         let write = match self.session.output() {
             Ok(output) => output.is_some(),
             Err(fatal) => {
@@ -423,17 +433,68 @@ impl<'a> Peer<'a> {
     }
 }
 
+/// A connection that Fang ended. Closing it with unread bytes would reset it, and the peer could lose the last
+/// frames. So its later bytes are dropped until the peer closes too, or a limit is reached, which avoids the reset
+/// while they fit the limits. It can still close with unread bytes at a limit, when a new connection takes its slot or
+/// when the server's drain ends. The time limit is compared at times the owner loop samples, not as a hard bound.
+struct Closing {
+    socket: TcpStream,
+    since: u64,
+    /// Bytes that may still be dropped.
+    left: usize,
+}
+
+impl Closing {
+    /// Drop what has arrived. False once the connection is over.
+    fn discard(&mut self, time: u64) -> bool {
+        let elapsed = time.saturating_sub(self.since);
+        let mut scratch = [0; 4096];
+        let mut received = 0;
+        loop {
+            let Some(left) = closing::rest(self.left, received, elapsed, CLOSE_DRAIN_MILLIS) else { return false; };
+            self.left = left;
+            let size = scratch.len().min(left);
+            received = match readiness::receive(&self.socket, &mut scratch[..size]) {
+                Ok(0) => return false,
+                Ok(count) => count,
+                Err(error) => return matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+            };
+        }
+    }
+}
+
+/// Holds a connection in use, a closing one, or none.
 struct Slot<'a> {
     generation: u64,
     peer: Option<Peer<'a>>,
+    closing: Option<Closing>,
 }
 
 fn token(index: usize, generation: u64) -> u64 { (generation << SLOT_BITS) | index as u64 }
 
-fn retire(slot: &mut Slot<'_>) {
+fn retire(slot: &mut Slot<'_>, readiness: &Readiness, token: u64, time: u64) -> io::Result<()> {
     // Dropping the owned socket removes epoll registration; dropping its
     // Session cancels queued application gates without freeing running Work.
-    slot.peer = None;
+    let Some(peer) = slot.peer.take() else { return Ok(()); };
+    let Peer { socket, ended, .. } = peer;
+    if ended && socket.shutdown(Shutdown::Write).is_ok() {
+        readiness.arm(socket.as_raw_fd(), token)?;
+        slot.closing = Some(Closing { socket, since: time, left: CLOSE_DRAIN_BYTES });
+    }
+    Ok(())
+}
+
+/// A slot for a new connection. When all are taken, the oldest closing connection gives way.
+fn free_slot(slots: &mut [Slot<'_>], time: u64) -> Option<usize> {
+    let mut oldest: Option<(usize, u64)> = None;
+    for (index, slot) in slots.iter().enumerate() {
+        if slot.peer.is_some() || slot.generation >= MAX_GENERATION { continue; }
+        let Some(closing) = &slot.closing else { return Some(index); };
+        if !matches!(oldest, Some((_, since)) if since <= closing.since) { oldest = Some((index, closing.since)); }
+    }
+    let (index, _) = oldest?;
+    if let Some(mut closing) = slots[index].closing.take() { let _ = closing.discard(time); }
+    Some(index)
 }
 
 fn accept_peers<'a>(listener: &TcpListener, slots: &mut [Slot<'a>], readiness: &Readiness,
@@ -446,7 +507,7 @@ fn accept_peers<'a>(listener: &TcpListener, slots: &mut [Slot<'a>], readiness: &
             Err(error) if crate::server::is_shortage(&error) => return Ok(false),
             Err(error) => return Err(error),
         };
-        let Some(index) = slots.iter().position(|slot| slot.peer.is_none() && slot.generation < MAX_GENERATION) else { continue; };
+        let Some(index) = free_slot(slots, time) else { continue; };
         let slot = &mut slots[index];
         slot.generation += 1;
         if socket.set_nonblocking(true).is_err() || socket.set_nodelay(true).is_err() { continue; }
@@ -471,7 +532,7 @@ fn complete<'a>(slots: &mut [Slot<'a>], mailbox: &Mailbox<'a>, readiness: &Readi
             };
             keep && peer.arm(readiness, token(index, generation), time)?
         } else { false };
-        if !keep { retire(slot); }
+        if !keep { retire(slot, readiness, token(index, generation), time)?; }
     }
     Ok(())
 }
@@ -481,7 +542,7 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
     let mut listener = Some(listener);
     let mut listener_backoff = false;
     let mut slots = Vec::new();
-    for _ in 0..config.connections { slots.push(Slot { generation: 0, peer: None }); }
+    for _ in 0..config.connections { slots.push(Slot { generation: 0, peer: None, closing: None }); }
     let mut drain: Option<u64> = None;
     let mut tick = 0;
     let mut scan_start = 0;
@@ -500,11 +561,11 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
                     };
                     keep && peer.arm(readiness, token(index, generation), time)?
                 } else { false };
-                if !keep { retire(slot); }
+                if !keep { retire(slot, readiness, token(index, generation), time)?; }
             }
         }
         if matches!(drain, Some(end) if time >= end) { return Ok(()); }
-        if listener.is_none() && slots.iter().all(|slot| slot.peer.is_none()) { return Ok(()); }
+        if listener.is_none() && slots.iter().all(|slot| slot.peer.is_none() && slot.closing.is_none()) { return Ok(()); }
         complete(&mut slots, mailbox, readiness, time)?;
         if time >= tick {
             tick = time.saturating_add(TICK);
@@ -519,13 +580,15 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
                 let index = (scan_start + offset) % slots.len();
                 let slot = &mut slots[index];
                 let generation = slot.generation;
+                let ended = if let Some(closing) = &mut slot.closing { !closing.discard(time) } else { false };
+                if ended { slot.closing = None; }
                 let keep = if let Some(peer) = &mut slot.peer {
                     let keep = match peer.tick(time).and_then(|_| peer.submit(mailbox, time)) {
                         Ok(()) => true, Err(error) => peer.handle(error),
                     };
                     keep && peer.arm(readiness, token(index, generation), time)?
                 } else { false };
-                if !keep { retire(slot); }
+                if !keep { retire(slot, readiness, token(index, generation), time)?; }
             }
             scan_start = (scan_start + 1) % slots.len();
             // Even when every callback is blocked and no stream is ready,
@@ -551,6 +614,10 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
             let generation = event >> SLOT_BITS;
             if index >= slots.len() || slots[index].generation != generation { continue; }
             let slot = &mut slots[index];
+            if let Some(closing) = &mut slot.closing {
+                if closing.discard(time) { readiness.arm(closing.socket.as_raw_fd(), event)?; } else { slot.closing = None; }
+                continue;
+            }
             let keep = if let Some(peer) = &mut slot.peer {
                 peer.armed = false;
                 let keep = match peer.tick(time).and_then(|_| peer.read_turn(time))
@@ -559,7 +626,7 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
                 };
                 keep && peer.arm(readiness, token(index, generation), time)?
             } else { false };
-            if !keep { retire(slot); }
+            if !keep { retire(slot, readiness, token(index, generation), time)?; }
             mailbox.prune_cancelled();
         }
     }
@@ -619,4 +686,71 @@ fn cancelled_waiting_work_reclaims_saturated_slots_but_not_dequeued_work() {
     // Dequeued work remains owned until its worker drops it.
     drop(dequeued);
     assert_eq!(budget.left(), CHARGE * (WAITING + 1));
+}
+
+#[cfg(test)]
+fn closing_pair(since: u64) -> (TcpStream, Closing) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (socket, _) = listener.accept().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    (client, Closing { socket, since, left: CLOSE_DRAIN_BYTES })
+}
+
+/// Call `discard` at time zero until its answer or the bytes left are as expected.
+#[cfg(test)]
+fn discard_until(closing: &mut Closing, keep: bool, left: usize) {
+    let start = Instant::now();
+    loop {
+        let kept = closing.discard(0);
+        if kept == keep && (!keep || closing.left == left) { return; }
+        assert!(kept, "ended with {} bytes left", closing.left);
+        assert!(start.elapsed() < Duration::from_secs(5), "{} bytes left", closing.left);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_closing_connection_ends_at_the_deadline_at_the_byte_limit_or_with_its_peer() {
+    use std::io::Write;
+    let (mut client, mut closing) = closing_pair(1000);
+    client.write_all(b"late").unwrap();
+    assert!(closing.discard(1000));
+    assert!(closing.discard(1000 + CLOSE_DRAIN_MILLIS - 1));
+    assert!(!closing.discard(1000 + CLOSE_DRAIN_MILLIS));
+
+    let (mut client, mut closing) = closing_pair(0);
+    client.write_all(&[0; CLOSE_DRAIN_BYTES - 1]).unwrap();
+    discard_until(&mut closing, true, 1);
+    client.write_all(&[0]).unwrap();
+    discard_until(&mut closing, false, 0);
+
+    let (client, mut closing) = closing_pair(0);
+    drop(client);
+    discard_until(&mut closing, false, 0);
+    assert_eq!(closing.left, CLOSE_DRAIN_BYTES);
+}
+
+#[test]
+fn a_new_connection_takes_a_free_slot_or_the_oldest_closing_one() {
+    let mut slots = Vec::new();
+    let mut clients = Vec::new();
+    for since in [30, 10, 20, 10] {
+        let (client, closing) = closing_pair(since);
+        clients.push(client);
+        slots.push(Slot { generation: 1, peer: None, closing: Some(closing) });
+    }
+    assert_eq!(free_slot(&mut slots, 40), Some(1));
+    assert!(slots[1].closing.is_none());
+    // The free slot comes before the closing ones.
+    assert_eq!(free_slot(&mut slots, 40), Some(1));
+    // A slot that has used its last generation takes nobody, free or closing.
+    slots[1].generation = MAX_GENERATION;
+    slots[3].generation = MAX_GENERATION;
+    assert_eq!(free_slot(&mut slots, 40), Some(2));
+    slots[2].generation = MAX_GENERATION;
+    assert!(slots[0].closing.is_some() && slots[3].closing.is_some());
+    assert_eq!(free_slot(&mut slots, 40), Some(0));
+    slots[0].generation = MAX_GENERATION;
+    assert_eq!(free_slot(&mut slots, 40), None);
 }

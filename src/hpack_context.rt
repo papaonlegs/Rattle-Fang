@@ -1,0 +1,476 @@
+#![dialect(Rattle)]
+
+use crate::hpack::{Error, Header, MAX_BLOCK_BYTES, MAX_FIELD_BYTES, MAX_FIELDS, MAX_LIST_BYTES, MAX_TABLE_BYTES};
+
+ghost { from Rattle.core.specs.Sequences.Slice use HasAt };
+ghost { from Prim.Native.Nat use min };
+
+const FIELD_OVERHEAD: usize = 32;
+
+// Bound before adding the wire lengths, including on a 32-bit target.
+#[total]
+pub(crate) fn field_cost(name: usize, value: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb (name + value) types.hpack-MAX_FIELD_BYTES)
+            (Some (name + value + 32)) None
+    }
+{
+    if name > MAX_FIELD_BYTES || value > MAX_FIELD_BYTES - name { return None; }
+    Some(name + value + FIELD_OVERHEAD)
+}
+
+#[total]
+fn field_room(count: usize, used: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (ltb count types.hpack-MAX_FIELDS && leb (used + 32) types.hpack-MAX_LIST_BYTES)
+            (Some (min (types.hpack-MAX_LIST_BYTES - used - 32) types.hpack-MAX_FIELD_BYTES)) None
+    }
+{
+    if count >= MAX_FIELDS || used > MAX_LIST_BYTES - FIELD_OVERHEAD { return None; }
+    Some((MAX_LIST_BYTES - used - FIELD_OVERHEAD).min(MAX_FIELD_BYTES))
+}
+
+#[total]
+pub(crate) fn add_cost(used: usize, cost: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb (used + cost) types.hpack-MAX_LIST_BYTES) (Some (used + cost)) None
+    }
+{
+    if used > MAX_LIST_BYTES || cost > MAX_LIST_BYTES - used { return None; }
+    Some(used + cost)
+}
+
+// Accepted fields own the exact cumulative list charge. This count does
+// not estimate allocator capacity or count bytes of an unfinished string.
+#[derive(Drop)]
+pub(crate) struct FieldList {
+    fields: Vec<Header>,
+    bytes: usize,
+    ghost charged: { bytes ≡ specs.hpack_sum specs.hpack_width fields },
+    ghost bounded: { (bytes ≤ types.hpack-MAX_LIST_BYTES) × (length fields ≤ types.hpack-MAX_FIELDS) },
+}
+
+impl FieldList {
+    #[total]
+    pub(crate) fn new() -> Self
+        ensures { (result.fields ≡ []) × (result.bytes ≡ 0) }
+    {
+        Self { fields: Vec::new(), bytes: 0 }
+    }
+
+    #[total]
+    pub(crate) fn count(&self) -> usize
+        ensures { result ≡ length self.now.fields }
+    {
+        self.fields.len()
+    }
+
+    #[total]
+    pub(crate) fn room(&self) -> Option<usize>
+        ensures {
+            result ≡ cond (ltb (length self.now.fields) types.hpack-MAX_FIELDS
+                && leb (self.now.bytes + 32) types.hpack-MAX_LIST_BYTES)
+                (Some (min (types.hpack-MAX_LIST_BYTES - self.now.bytes - 32) types.hpack-MAX_FIELD_BYTES)) None
+        }
+    {
+        field_room(self.fields.len(), self.bytes)
+    }
+
+    #[total]
+    pub(crate) fn admit(&mut self, field: Header) -> Option<&Header>
+        ensures {
+            elim result [
+                None ↦ (self.new ≡ self.old)
+                    × ((types.hpack-MAX_FIELDS ≤ length self.old.fields)
+                        ⊎ (types.hpack-MAX_FIELD_BYTES < length field.name + length field.value)
+                        ⊎ (types.hpack-MAX_LIST_BYTES < self.old.bytes + specs.hpack_width field))
+              | Some stored ↦ (stored.now ≡ field) × (self.new.fields ≡ self.old.fields ++ [ field ])
+                    × (self.new.bytes ≡ self.old.bytes + specs.hpack_width field)
+                    × (length field.name + length field.value ≤ types.hpack-MAX_FIELD_BYTES)
+            ]
+        }
+    {
+        if self.fields.len() >= MAX_FIELDS { return None; }
+        let Some(cost) = field_cost(field.name.len(), field.value.len()) else { return None; };
+        let Some(next) = add_cost(self.bytes, cost) else { return None; };
+        self.bytes = next;
+        Some(self.fields.push_mut(field))
+    }
+
+    #[total]
+    pub(crate) fn finish(self) -> Vec<Header>
+        ensures {
+            (result ≡ self.fields) × (length result ≤ types.hpack-MAX_FIELDS)
+            × (specs.hpack_sum specs.hpack_width result ≤ types.hpack-MAX_LIST_BYTES)
+        }
+    {
+        self.fields
+    }
+}
+
+// The vector itself owns the fields. There is no separate list of estimated
+// entry widths: the ghost sum reads the names and values in that same vector.
+#[derive(Drop)]
+pub(crate) struct Table {
+    entries: Vec<Header>,
+    bytes: usize,
+    max: usize,
+    allowed: usize,
+    ghost charged: { bytes ≡ specs.hpack_sum specs.hpack_width entries },
+    ghost bounded: { (bytes ≤ max) × (max ≤ allowed) × (allowed ≤ 4096) },
+}
+
+impl Table {
+    #[total]
+    pub(crate) fn new(allowed: usize) -> Option<Self>
+        ensures {
+            elim result [
+                None ↦ 4096 < allowed
+              | Some t ↦ (allowed ≤ 4096) × (t.max ≡ allowed) × (t.allowed ≡ allowed)
+                  × (t.entries ≡ []) × (t.bytes ≡ 0)
+            ]
+        }
+    {
+        if allowed > MAX_TABLE_BYTES { return None; }
+        Some(Self { entries: Vec::new(), bytes: 0, max: allowed, allowed })
+    }
+
+    #[total]
+    pub(crate) fn used(&self) -> usize
+        ensures { result ≡ self.now.bytes }
+    {
+        self.bytes
+    }
+
+    #[total]
+    pub(crate) fn max(&self) -> usize
+        ensures { result ≡ self.now.max }
+    {
+        self.max
+    }
+
+    #[total]
+    pub(crate) fn allowed(&self) -> usize
+        ensures { result ≡ self.now.allowed }
+    {
+        self.allowed
+    }
+
+    #[total]
+    pub(crate) fn clear(&mut self)
+        ensures { (self.new.entries ≡ []) × (self.new.bytes ≡ 0) }
+        ensures { (self.new.max ≡ self.old.max) × (self.new.allowed ≡ self.old.allowed) }
+    {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    #[total]
+    fn pop_oldest(&mut self) -> Option<Header>
+        ensures { (self.new.max ≡ self.old.max) × (self.new.allowed ≡ self.old.allowed) }
+        ensures {
+            elim result [
+                None ↦ (self.old.entries ≡ []) × (self.old.bytes ≡ 0) × (self.new ≡ self.old)
+              | Some h ↦ (self.old.entries ≡ h ∷ self.new.entries)
+                  × (self.old.bytes ≡ self.new.bytes + length h.name + length h.value + 32)
+            ]
+        }
+    {
+        if self.entries.is_empty() { return None; }
+        let oldest = self.entries.remove(0);
+        self.bytes -= oldest.name.len() + oldest.value.len() + FIELD_OVERHEAD;
+        Some(oldest)
+    }
+
+    #[total]
+    pub(crate) fn evict_to(&mut self, budget: usize)
+        ensures { self.new.bytes ≤ budget }
+        ensures { self.new.entries ≡ specs.hpack_trim budget self.old.bytes self.old.entries }
+        ensures { (self.new.max ≡ self.old.max) × (self.new.allowed ≡ self.old.allowed) }
+    {
+        'evict: loop {
+            if self.used() <= budget { break 'evict; }
+            self.pop_oldest();
+        }
+    }
+
+    // Eviction precedes changing the limit. Reject a caller that has not
+    // evicted enough, rather than relying on its estimate of retained bytes.
+    #[total]
+    pub(crate) fn set_max(&mut self, size: usize) -> bool
+        ensures { result ≡ (leb self.old.bytes size && leb size self.old.allowed) }
+        ensures {
+            (self.new.entries ≡ self.old.entries) × (self.new.bytes ≡ self.old.bytes)
+            × (self.new.allowed ≡ self.old.allowed) × (self.new.max ≡ cond result size self.old.max)
+        }
+    {
+        if size > self.allowed || self.bytes > size { return false; }
+        self.max = size;
+        true
+    }
+
+    #[total]
+    pub(crate) fn insert(&mut self, field: &Header) -> bool
+        ensures { (self.new.max ≡ self.old.max) × (self.new.allowed ≡ self.old.allowed) }
+        ensures { result ≡ leb (length field.now.name + length field.now.value) types.hpack-MAX_FIELD_BYTES }
+        ensures {
+            let width = specs.hpack_width field.now in cond result
+                (cond (leb width self.old.max)
+                    (self.new.entries ≡ specs.hpack_trim (self.old.max - width) self.old.bytes self.old.entries ++ [ field.now ])
+                    ((self.new.entries ≡ []) × (self.new.bytes ≡ 0)))
+                (self.new ≡ self.old)
+        }
+    {
+        let Some(cost) = field_cost(field.name.len(), field.value.len()) else { return false; };
+        let max = self.max;
+        if cost > max {
+            self.clear();
+            return true;
+        }
+        self.evict_to(max - cost);
+        let mut name = Vec::new();
+        let mut value = Vec::new();
+        name.extend_from_bytes(&field.name);
+        value.extend_from_bytes(&field.value);
+        self.entries.push(Header { name, value, sensitive: field.sensitive });
+        self.bytes += cost;
+        true
+    }
+
+    // HPACK indexes the most recent field first, the opposite of storage order.
+    #[total]
+    pub(crate) fn dynamic(&self, offset: usize) -> Option<&Header>
+        ensures {
+            elim result [
+                None ↦ length self.now.entries ≤ offset
+              | Some h ↦ (offset < length self.now.entries)
+                  × HasAt self.now.entries (length self.now.entries - 1 - offset) h.now
+            ]
+        }
+    {
+        if offset >= self.entries.len() { return None; }
+        Some(&self.entries[self.entries.len() - 1 - offset])
+    }
+}
+
+#[derive(Drop)]
+pub(crate) enum Address {
+    Static(usize),
+    Dynamic(usize),
+}
+
+#[total]
+pub(crate) fn address(index: usize, static_len: usize) -> Option<Address>
+    ensures {
+        elim result [
+            None ↦ index ≡ 0
+          | Some place ↦ elim place [
+                types.hpack_context-Address.Static i ↦ (0 < index) × (index ≤ static_len) × (i + 1 ≡ index)
+              | types.hpack_context-Address.Dynamic i ↦ (static_len < index) × (static_len + 1 + i ≡ index)
+            ]
+        ]
+    }
+{
+    if index == 0 { return None; }
+    if index <= static_len { return Some(Address::Static(index - 1)); }
+    Some(Address::Dynamic(index - static_len - 1))
+}
+
+#[total]
+pub(crate) fn update_prefix(count: usize, fields: usize) -> bool
+    ensures { result ≡ (eqb fields 0 && ltb count 2) }
+{
+    fields == 0 && count < 2
+}
+
+#[total]
+pub(crate) fn update_size(count: usize, previous: usize, allowed: usize, size: usize) -> bool
+    ensures { result ≡ (leb size allowed && (eqb count 0 || leb previous size)) }
+{
+    size <= allowed && (count == 0 || previous <= size)
+}
+
+#[derive(Drop)]
+pub(crate) enum Fragment {
+    Buffered,
+    Complete(Vec<u8>),
+}
+
+/// One connection's inbound compression context. An error permanently
+/// poisons it; the transport must close rather than reuse it.
+#[derive(Drop)]
+pub(crate) struct Decoder {
+    table: Table,
+    block: Vec<u8>,
+    poisoned: bool,
+    ghost cap: { length block ≤ types.hpack-MAX_BLOCK_BYTES },
+    ghost drained: { poisoned ≡ true → (block ≡ []) × (table.entries ≡ []) × (table.bytes ≡ 0) },
+}
+
+impl Decoder {
+    #[total]
+    pub(crate) fn new(allowed: usize) -> Result<Self, Error>
+        ensures {
+            elim result [
+                Err error ↦ (4096 < allowed) × (error ≡ types.hpack-Error.Limit)
+              | Ok context ↦ (context.poisoned ≡ false) × (context.block ≡ [])
+                  × (context.table.entries ≡ []) × (context.table.bytes ≡ 0)
+                  × (context.table.max ≡ allowed) × (context.table.allowed ≡ allowed)
+            ]
+        }
+    {
+        let Some(table) = Table::new(allowed) else { return Err(Error::Limit); };
+        Ok(Self { table, block: Vec::new(), poisoned: false })
+    }
+
+    // Only the final branch calls the scalar parser, with the original table
+    // and exactly the completed buffer. The parser cannot borrow the poison
+    // flag or any pending fragment. Its return is covered by this contract;
+    // its internal byte grammar is checked separately.
+    #[partial]
+    #[unconfined]
+    pub(crate) fn push(&mut self, fragment: &[u8], end_headers: bool) -> Result<Option<Vec<Header>>, Error>
+        ensures sticky {
+            self.old.poisoned ≡ true → (result ≡ Err types.hpack-Error.Poisoned)
+                × (self.new ≡ self.old)
+        }
+        ensures error_clears {
+            elim result [
+                Err _ ↦ (self.new.poisoned ≡ true) × (self.new.block ≡ [])
+                    × (self.new.table.entries ≡ []) × (self.new.table.bytes ≡ 0)
+              | Ok _ ↦ (self.new.poisoned ≡ false)
+            ]
+        }
+        ensures admission {
+            self.old.poisoned ≡ false →
+                cond (leb (length self.old.block + length fragment.now) types.hpack-MAX_BLOCK_BYTES)
+                    (cond end_headers
+                        ((self.new.block ≡ []) × elim result [
+                            Ok maybe ↦ elim maybe [ None ↦ ⊥ | Some _ ↦ ⊤ ]
+                          | Err _ ↦ ⊤ ])
+                        ((result ≡ Ok None) × (self.new.table ≡ self.old.table)
+                            × (self.new.block ≡ specs.hpack_buffered self.old.block [ fragment.now ])))
+                    (result ≡ Err types.hpack-Error.Limit)
+        }
+    {
+        let block = match self.prepare(fragment, end_headers) {
+            Ok(Fragment::Buffered) => return Ok(None),
+            Ok(Fragment::Complete(block)) => block,
+            Err(Error::Poisoned) => return Err(Error::Poisoned),
+            Err(error) => {
+                self.poison();
+                return Err(error);
+            }
+        };
+        match crate::hpack::decode_block(&mut self.table, &block) {
+            Ok(fields) => Ok(Some(fields)),
+            Err(error) => {
+                self.poison();
+                Err(error)
+            }
+        }
+    }
+
+    // The complete fragment and unchanged initial table are prepared together.
+    #[total]
+    fn prepare(&mut self, part: &[u8], end: bool) -> Result<Fragment, Error>
+        ensures { (self.new.table ≡ self.old.table) × (self.new.poisoned ≡ self.old.poisoned) }
+        ensures {
+            elim result [
+                Err error ↦ (self.new.block ≡ self.old.block) ×
+                    (cond self.old.poisoned (error ≡ types.hpack-Error.Poisoned)
+                        ((error ≡ types.hpack-Error.Limit) × (types.hpack-MAX_BLOCK_BYTES < length self.old.block + length part.now)))
+              | Ok fragment ↦ (self.old.poisoned ≡ false) × (length self.old.block + length part.now ≤ types.hpack-MAX_BLOCK_BYTES)
+                  × elim fragment [
+                        types.hpack_context-Fragment.Buffered ↦ (end ≡ false) × (self.new.block ≡ specs.hpack_buffered self.old.block [ part.now ])
+                      | types.hpack_context-Fragment.Complete block ↦ (end ≡ true) × (self.new.block ≡ [])
+                          × (block ≡ specs.hpack_buffered self.old.block [ part.now ])
+                    ]
+            ]
+        }
+    {
+        if self.poisoned { return Err(Error::Poisoned); }
+        if self.block.len() > MAX_BLOCK_BYTES || part.len() > MAX_BLOCK_BYTES - self.block.len() { return Err(Error::Limit); }
+        self.block.extend_from_bytes(part);
+        if end {
+            Ok(Fragment::Complete(std::mem::replace(&mut self.block, Vec::new())))
+        } else {
+            Ok(Fragment::Buffered)
+        }
+    }
+
+    #[total]
+    fn poison(&mut self)
+        ensures {
+            (self.new.poisoned ≡ true) × (self.new.block ≡ [])
+            × (self.new.table.entries ≡ []) × (self.new.table.bytes ≡ 0)
+        }
+    {
+        poison(&mut self.table, &mut self.block, &mut self.poisoned);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_for_test(&self) -> &Table { &self.table }
+
+    #[cfg(test)]
+    pub(crate) fn buffer_for_test(&self) -> &[u8] { &self.block }
+}
+
+#[total]
+fn poison(table: &mut Table, buffer: &mut Vec<u8>, poisoned: &mut bool)
+    ensures {
+        (poisoned.new ≡ true) × (buffer.new ≡ []) × (table.new.entries ≡ []) × (table.new.bytes ≡ 0)
+        × (table.new.max ≡ table.old.max) × (table.new.allowed ≡ table.old.allowed)
+    }
+{
+    *poisoned = true;
+    buffer.clear();
+    table.clear();
+}
+
+// These are ASCII comparisons over the complete name, not Unicode folding
+// or a prefix match. The encoder forwards the received sensitive bit too.
+#[total]
+fn never_index(name: &[u8], explicit: bool) -> bool
+    ensures { (result ≡ true) ↔ ((explicit ≡ true) ⊎ specs.hpack_sensitive name.now) }
+{
+    explicit || name.eq_ignore_ascii_case(b"authorization")
+        || name.eq_ignore_ascii_case(b"proxy-authorization")
+        || name.eq_ignore_ascii_case(b"cookie") || name.eq_ignore_ascii_case(b"set-cookie")
+}
+
+// Both literal forms reserve the high nibble. A saturated name index only
+// adds continuation octets; it must not change the representation.
+#[total]
+fn literal_first(index: usize, sensitive: bool) -> u8
+    ensures { result ≡ min index 15 + cond sensitive 16 0 }
+    ensures { cond sensitive ((16 ≤ result) × (result < 32)) (result < 16) }
+{
+    let prefix = index.min(15) as u8;
+    if sensitive { 16 + prefix } else { prefix }
+}
+
+// Static name indices are in 0..=61; thus the saturated four-bit prefix
+// needs exactly one continuation octet, never another representation.
+#[total]
+pub(crate) fn append_literal_prefix(output: &mut Vec<u8>, name: &[u8], explicit: bool, index: usize) -> Result<(), Error>
+    ensures {
+        let width = cond (ltb index 15) 1 2 in
+        let sensitive = (explicit ≡ true) ⊎ specs.hpack_sensitive name.now in
+        elim result [
+            Ok _ ↦ (index ≤ 61) × (length output.new ≤ types.hpack-MAX_BLOCK_BYTES)
+                × (sensitive → output.new ≡ output.old ++ specs.hpack_literal_prefix index true)
+                × (¬ sensitive → output.new ≡ output.old ++ specs.hpack_literal_prefix index false)
+          | Err reason ↦ (reason ≡ types.hpack-Error.Limit) × (output.new ≡ output.old)
+                × ((61 < index) ⊎ (types.hpack-MAX_BLOCK_BYTES < length output.old + width))
+        ]
+    }
+{
+    if index > 61 { return Err(Error::Limit); }
+    let width = if index < 15 { 1 } else { 2 };
+    if output.len() > MAX_BLOCK_BYTES || width > MAX_BLOCK_BYTES - output.len() { return Err(Error::Limit); }
+    let sensitive = never_index(name, explicit);
+    output.push(literal_first(index, sensitive));
+    if index >= 15 { output.push((index - 15) as u8); }
+    Ok(())
+}

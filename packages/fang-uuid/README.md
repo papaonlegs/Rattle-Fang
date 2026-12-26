@@ -145,9 +145,9 @@ groups and 256 + 1,024 independent checks, and
 The immutable value-codec and proof sources were merged in [#474](https://github.com/hvckfy/Rattle-Fang/pull/474)
 at `e2577c1e10220dd829b68f4d5c889ea4f6fe5eea`.
 The source, proof and fixture evidence above belongs to that value stage,
-not the proposed v7 field-layout obligations below.
+not the later v7 field-layout obligations below.
 
-## Explicit UUIDv7 field layout (candidate)
+## Explicit UUIDv7 field layout
 
 `Uuid::from_v7_parts(unix_ms, rand_a, rand_b)` builds the random-field
 profile of [RFC 9562 §5.7](https://www.rfc-editor.org/rfc/rfc9562.html#name-uuid-version-7).
@@ -181,21 +181,33 @@ replace it; same-millisecond generation is random, not monotonic.
 Clock drift and collisions remain application concerns. UUIDs are
 identifiers, not credentials or authorization tokens.
 
-The production `src/v7.rt` candidate contracts specify exact positional
+The production `src/v7.rt` total contracts specify exact positional
 octets, reconstructed timestamp and random fields, version/variant,
-bounds and timestamp admission against `specs/Lib.antt`. Hosted checks
-must establish these obligations before they can be described as proved.
+bounds and timestamp admission against `specs/Lib.antt`. They were
+verified on exact head `92f883be101bed9b5637e6db2892a43f353ee46a` against
+base `0fbff190e7d5467b26b9a2769f5cf5106a9a9961` and merged via
+[#482](https://github.com/hvckfy/Rattle-Fang/pull/482) at
+`0e77ecb4f1a8e188b51df8637f2ac56166e602f5`.
 The native tests include the RFC example, all field bounds, every one-bit
 position in the three input fields, and all version/variant octet values.
 A distinct optional-package consumer emits 381 deterministic rows; the
 Python standard UUID library independently packs the expected 128-bit
 integer from the three fields and verifies exact byte/text and timestamp
 output. Isolated version, variant, field-order, random-field, boundary
-and reconstruction defects must fail their named production contracts.
+and reconstruction defects failed their named production contracts.
+The [native and independent consumer job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51533349361/job/159264685824)
+passed all ten fixture groups (seven existing and three new), 256
+independent value checks, 1,024 compatibility conversions and all 381
+UUIDv7 layouts/timestamps. The [existing](https://github.com/hvckfy/Rattle-Fang/actions/runs/51533349361/job/159264685206)
+and [new](https://github.com/hvckfy/Rattle-Fang/actions/runs/51533349361/job/159264685662)
+negative jobs each rejected all 12 intended semantic defects and
+passed their equivalent and restored-original positive controls.
 
 The actual entropy acquisition stage for [#470](https://github.com/hvckfy/Rattle-Fang/issues/470)
-is separate and remains open until verified with the already-approved
-optional provider. There is deliberately no UUIDv4 generator, clock
+is separate in the optional [fang_uuid_random adapter](../fang-uuid-random/README.md).
+Its production projection, two provider modes and real-provider failure
+checks require fresh hosted verification. The value module remains
+independent of provider acquisition. There is deliberately no UUIDv4 generator, clock
 source, CSPRNG, crypto/FFI, JSON/HTTP integration, database binding or
 automatic storage normalization in this value module. Those are distinct
 requirements of [#464](https://github.com/hvckfy/Rattle-Fang/issues/464).

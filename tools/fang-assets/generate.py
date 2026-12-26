@@ -1,0 +1,217 @@
+"""Opt-in Linux build-time static asset source experiment; no runtime dependency."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+MAX_MANIFEST_BYTES = 16384
+MAX_ASSETS = 32
+MAX_ASSET_BYTES = 65536
+MAX_TOTAL_BYTES = 262144
+MIN_RESPONSE_BYTES = 10
+MAX_NAME_BYTES = 128
+MAX_COMPONENTS = 8
+SEGMENT = re.compile(r"[A-Za-z0-9._-]{1,64}", re.ASCII)
+
+
+class AssetError(ValueError):
+    """Fixed diagnostic identifier, never an asset name or content."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise AssetError(reason)
+
+
+def components(name):
+    require(isinstance(name, str) and 0 < len(name) <= MAX_NAME_BYTES,
+            "invalid relative asset name")
+    parts = name.split("/")
+    require(1 <= len(parts) <= MAX_COMPONENTS and
+            all(SEGMENT.fullmatch(part) and part not in (".", "..") for part in parts),
+            "invalid relative asset name")
+    return parts
+
+
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def read_regular(root_fd, name, limit):
+    """Read only one opened ordinary leaf of the explicit trusted build tree.
+
+    Linux O_PATH does not open a device/FIFO for I/O. Inspect that descriptor,
+    then reopen the same regular object through the process's descriptor link.
+    There is no request-time use and no Rattle filesystem conformance claim.
+    """
+    parts = components(name)
+    current = os.dup(root_fd)
+    leaf = None
+    opened = None
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=current)
+            os.close(current)
+            current = child
+        leaf = os.open(parts[-1], os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC,
+                       dir_fd=current)
+        before = os.fstat(leaf)
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1,
+                "asset is not one ordinary regular file")
+        require(0 <= before.st_size <= limit, "asset exceeds byte limit")
+        opened = os.open("/proc/self/fd/" + str(leaf),
+                         os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        require(identity(os.fstat(opened)) == identity(before),
+                "asset changed during generation")
+        content = bytearray()
+        while len(content) <= limit:
+            chunk = os.read(opened, min(65536, limit + 1 - len(content)))
+            if not chunk:
+                break
+            content.extend(chunk)
+        require(len(content) <= limit, "asset exceeds byte limit")
+        require(len(content) == before.st_size and identity(os.fstat(opened)) == identity(before)
+                and identity(os.fstat(leaf)) == identity(before),
+                "asset changed during generation")
+        return bytes(content)
+    finally:
+        if opened is not None:
+            os.close(opened)
+        if leaf is not None:
+            os.close(leaf)
+        os.close(current)
+
+
+def unique_pairs(items):
+    result = {}
+    for key, value in items:
+        require(key not in result, "duplicate manifest field")
+        result[key] = value
+    return result
+
+
+def invalid_constant(_):
+    raise AssetError("invalid manifest value")
+
+
+def bounded_integer(value):
+    require(len(value) <= 7, "invalid manifest value")
+    return int(value)
+
+
+def manifest(raw):
+    try:
+        value = json.loads(raw.decode("utf-8", errors="strict"),
+                           object_pairs_hook=unique_pairs, parse_constant=invalid_constant,
+                           parse_float=invalid_constant, parse_int=bounded_integer)
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        raise AssetError("invalid manifest encoding") from None
+    require(type(value) is dict and set(value) == {"response_body_limit", "assets"},
+            "invalid manifest fields")
+    cap = value["response_body_limit"]
+    require(type(cap) is int and MIN_RESPONSE_BYTES <= cap <= MAX_ASSET_BYTES,
+            "invalid response body limit")
+    entries = value["assets"]
+    require(type(entries) is list and len(entries) <= MAX_ASSETS, "invalid asset count")
+    result = {}
+    for row in entries:
+        require(type(row) is dict and set(row) == {"name", "file"}, "invalid asset fields")
+        name, file_name = row["name"], row["file"]
+        components(name)
+        components(file_name)
+        require(name not in result, "duplicate asset name")
+        result[name] = file_name
+    return cap, sorted(result.items())
+
+
+def byte_string(value):
+    """A fixed byte literal: only safe ASCII is copied into source syntax."""
+    return 'b"' + "".join(chr(byte) if 32 <= byte <= 126 and byte not in (34, 92)
+                          else "\\x" + format(byte, "02x")
+                          for byte in value) + '"'
+
+
+def render(cap, entries):
+    lines = [
+        "// Generated by tools/fang-assets/generate.py; do not edit.",
+        "",
+        f"pub(super) const RESPONSE_BODY_LIMIT: usize = {cap};",
+        "",
+        "pub(super) fn lookup(name: &[u8]) -> Option<&'static [u8]> {",
+        "    let entries: &[(&[u8], &'static [u8])] = &[",
+    ]
+    for name, body in entries:
+        lines.append("        (" + byte_string(b"/assets/" + name.encode("ascii"))
+                     + ", " + byte_string(body) + "),")
+    lines.extend([
+        "    ];",
+        "    for &(path, body) in entries {",
+        "        if path == name { return Some(body); }",
+        "    }",
+        "    None",
+        "}",
+        "",
+    ])
+    return "\n".join(lines).encode("ascii")
+
+
+def generate(root, manifest_name):
+    require(sys.platform == "linux" and hasattr(os, "O_PATH"), "unsupported build host")
+    root_fd = os.open(root, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        cap, items = manifest(read_regular(root_fd, manifest_name, MAX_MANIFEST_BYTES))
+        entries = []
+        total = 0
+        for name, file_name in items:
+            body = read_regular(root_fd, file_name, cap)
+            require(len(body) <= MAX_TOTAL_BYTES - total, "aggregate asset bytes exceed limit")
+            total += len(body)
+            entries.append((name, body))
+        return render(cap, entries)
+    finally:
+        os.close(root_fd)
+
+
+def write_exclusive(path, content):
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    owned = os.fstat(descriptor)
+    try:
+        with os.fdopen(descriptor, "wb") as file:
+            if file.write(content) != len(content):
+                raise OSError("short generated source write")
+    except (OSError, ValueError):
+        # Best-effort cleanup inside the operator-controlled stable output
+        # directory; this lstat/unlink sequence is not hostile-race-safe.
+        try:
+            current = os.lstat(path)
+            if (current.st_dev, current.st_ino) == (owned.st_dev, owned.st_ino):
+                os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--manifest", required=True, help="relative manifest name")
+    parser.add_argument("--output", type=Path, required=True, help="new .rt source file")
+    args = parser.parse_args()
+    require(args.output.suffix == ".rt", "output must be Rattle source")
+    write_exclusive(args.output, generate(args.root, args.manifest))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except AssetError as error:
+        print("Static asset generation refused: " + str(error), file=sys.stderr)
+        raise SystemExit(1) from None
+    except (OSError, ValueError):
+        print("Static asset generation refused: build input or output unavailable", file=sys.stderr)
+        raise SystemExit(1) from None

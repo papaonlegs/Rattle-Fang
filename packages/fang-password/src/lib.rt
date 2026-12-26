@@ -1,10 +1,17 @@
 #![dialect(Rust)]
 
 //! Optional fixed Argon2id password profile. This is bounded synchronous
-//! cryptographic work, not an HTTP worker, session store or login policy.
+//! cryptographic work, with a separate bounded dedicated worker owner;
+//! not an HTTP worker, session store or login policy.
 mod ffi;
 mod phc;
 mod policy;
+mod queue_policy;
+mod workers;
+
+pub use workers::{PasswordWorkers, PreparedPassword, PasswordTicket, PasswordCompletion, TicketPoll,
+    PasswordWait, PasswordCancellation, WorkerConfig,
+    QueueError, MAX_QUEUED, MAX_CREDENTIAL_BYTES};
 #[cfg(test)]
 mod tests;
 

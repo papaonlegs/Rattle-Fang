@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import runpy
 import subprocess
 from pathlib import Path
 
@@ -15,15 +16,16 @@ JOBS = {
     "benchmark": ("benchmarks.yml", "benchmark"),
 }
 SCAN_LIMIT = 8
-# Other pull requests run the workload only with the `benchmark` label.
+# Shared/policy inputs run the full legacy matrix; benchmark-specific
+# changes retain the existing explicit label and prior-evidence handling.
 SERVER_IO = {"src/server.rt", "src/pool.rt", "src/readiness.rt", "src/stream.rt", "src/buffered_body.rt"}
 
 
 def policy_path(path):
-    return path.startswith(".github/workflows/") or path in {
-        "scripts/classify-ci-changes.py", "scripts/run-ci-classifier.sh",
-        "scripts/test-classify-ci-changes.py",
-    }
+    return (path.startswith((".github/", "scripts/"))
+            or (path.startswith("tests/") and not path.endswith(".rt"))
+            or "/ci/" in path or "/provenance/" in path
+            or path.rsplit("/", 1)[-1] == "expected-axioms.txt")
 
 
 def benchmark_path(path):
@@ -31,34 +33,58 @@ def benchmark_path(path):
             or path == ".github/workflows/benchmarks.yml")
 
 
+def regular_path(path):
+    return (re.fullmatch(r"[A-Za-z0-9_./+@-]{1,512}", path) is not None
+            and not path.startswith(("/", "-"))
+            and all(part not in ("", ".", "..", ".git") for part in path.split("/")))
+
+
 def classify(paths):
     checks = dict.fromkeys(JOBS, False)
     for path in paths:
-        if (
-            path.startswith("site/")
-            or path.lower().endswith((".md", ".mdx"))
-            or path in {"scripts/check-docs.py", "scripts/test-check-docs.py",
-                        "scripts/package-source.sh", "LICENSE"}
-        ):
+        if not regular_path(path):
+            return dict.fromkeys(JOBS, True)
+        name = path.rsplit("/", 1)[-1]
+        if (policy_path(path) or name in {".gitattributes", "AGENTS.md", "CONTRIBUTING.md",
+                                        "CODE_STYLE.md", "BUILD", "BUILD.bazel", "MODULE.bazel", "MODULE.bazel.lock",
+                                        "WORKSPACE", "WORKSPACE.bazel", "REPO.bazel"}
+                or name.startswith(".bazel") or name.endswith((".bzl", ".bazel"))
+                or path.startswith(("src/", "proofs/", "specs/"))
+                or (path.startswith("tests/") and not path.endswith(".rt"))):
+            return dict.fromkeys(JOBS, True)
+        if (path.startswith("site/") or
+                (path.startswith("docs/") and path.lower().endswith((".md", ".mdx")))
+                or path in {"README.md", "CHANGELOG.md", "PLAN.md", "LICENSE"}):
             continue
         if benchmark_path(path):
             checks["benchmark"] = True
-        if policy_path(path) or path.rsplit("/", 1)[-1] == ".gitattributes":
-            checks.update(exchange=True, consumer=True, baseline=True)
         elif path.startswith("tests/consumer/"):
             checks["consumer"] = True
         elif path.startswith("tests/"):
             checks["exchange"] = True
-        elif not path.startswith("benchmarks/"):
-            # The consumer depends on the root Fang module. Check unknown paths too.
-            checks.update(exchange=True, consumer=True)
+        else:
+            # Unknown or unproven isolation is never a skipped required
+            # job. The exact optional dependency policy may narrow only
+            # a demonstrated independent module change below.
+            return dict.fromkeys(JOBS, True)
     return checks
+
+
+def has_optional_paths(paths):
+    return any(path.startswith(("packages/", "tools/fang-protoc/", "tools/fang-migrate/"))
+               for path in paths)
+
+
+def exact_policy():
+    # run-ci-classifier.sh materializes this sibling strictly from the
+    # same PR-base Git commit; no import from the PR checkout.
+    return runpy.run_path(str(Path(__file__).with_name("ci-impact.py")))
 
 
 def readme_rattle_sample(revision):
     """Return the sole sample recognized by the consumer, or None if ambiguous."""
     result = subprocess.run(
-        ["git", "show", f"{revision}:README.md"],
+        ["git", "--no-replace-objects", "show", f"{revision}:README.md"],
         check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -84,17 +110,32 @@ def readme_rattle_sample(revision):
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args])
+    return subprocess.check_output(["git", "--no-replace-objects", *args])
 
 
 def paths_between(left, right):
-    data = git("diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", left, right, "--")
+    data = git("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+               "--ignore-submodules=none", left, right, "--")
     return [os.fsdecode(path) for path in data.split(b"\0") if path]
 
 
 def affected(left, right):
-    paths = paths_between(left, right)
-    checks = classify(paths)
+    try:
+        policy = exact_policy()
+        original, candidate = policy["inventory"](left), policy["inventory"](right)
+        paths = policy["exact_diff"](left, right, original, candidate)
+        checks = classify(paths)
+        if has_optional_paths(paths):
+            # Only the exact reviewed independent package closure may
+            # omit root checks. Missing/changed dependency evidence runs
+            # all. For every legacy pair (including docs and reuse), the
+            # actual regular modes/blob IDs and both path endpoints were
+            # checked above; no name-only invalid diff may become a skip.
+            decision = policy["plan"](left, right)
+            independent = decision.get("root_safe") is True and decision.get("full") is False
+            checks = dict.fromkeys(JOBS, not independent)
+    except (ValueError, KeyError, TypeError, UnicodeError, OSError, subprocess.SubprocessError):
+        return dict.fromkeys(JOBS, True)
     if "README.md" in paths and (
         (sample := readme_rattle_sample(left)) is None or sample != readme_rattle_sample(right)
     ):
@@ -169,14 +210,19 @@ def select(base, head, event, repository, workflow, get):
     evidence = []
     pr = event["pull_request"]
     require(pr["base"]["sha"] == base and pr["head"]["sha"] == head
+            and pr["base"]["ref"] == "master"
             and pr["base"]["repo"]["full_name"] == repository)
     positive_id(pr["number"])
     for side in ("base", "head"):
         positive_id(pr[side]["repo"]["id"])
         require(isinstance(pr[side]["ref"], str) and pr[side]["ref"])
     common, = git("merge-base", "--all", base, head).decode().splitlines()
-    paths = paths_between(common, head)
-    applicable = affected(common, head)
+    if common != base:
+        # A stale/diverged PR candidate is not the same dependency pair.
+        # Full required gates also apply to docs-only divergent changes.
+        return dict.fromkeys(JOBS, True)
+    paths = paths_between(base, head)
+    applicable = affected(base, head)
     if any(policy_path(path) for path in paths):
         return applicable
 

@@ -1,0 +1,106 @@
+#![dialect(Rust)]
+
+use super::{next_credential_epoch, ObservedSession, SessionPolicy};
+
+#[test]
+fn explicit_limits_only() {
+    assert!(SessionPolicy::new(0, 3, 10).is_none());
+    assert!(SessionPolicy::new(1, 0, 10).is_none());
+    assert!(SessionPolicy::new(3, 2, 10).is_none());
+    assert!(SessionPolicy::new(1, 1, 0).is_none());
+    assert!(SessionPolicy::new(1, 1, 1).is_some());
+    assert!(SessionPolicy::new(u64::MAX, u64::MAX, u64::MAX).is_some());
+}
+
+#[test]
+fn charge_limits_and_observation_order() {
+    let policy = SessionPolicy::new(2, 3, 10).unwrap();
+    let plan = policy.plan_issue(100, 5, 1, 2, 7).unwrap();
+    assert_eq!(plan.account_sessions_after(), 2);
+    assert_eq!(plan.total_sessions_after(), 3);
+    assert!(policy.plan_issue(100, 5, 2, 2, 7).is_none());
+    assert!(policy.plan_issue(100, 5, 0, 3, 7).is_none());
+    assert!(policy.plan_issue(100, 5, 1, 0, 7).is_none());
+    assert!(policy.plan_issue(100, 5, 0, u64::MAX, 7).is_none());
+    let last = SessionPolicy::new(u64::MAX, u64::MAX, 1).unwrap();
+    let plan = last.plan_issue(0, 1, u64::MAX - 1, u64::MAX - 1, 0).unwrap();
+    assert_eq!(plan.account_sessions_after(), u64::MAX);
+    assert_eq!(plan.total_sessions_after(), u64::MAX);
+    assert!(last.plan_issue(0, 1, u64::MAX, u64::MAX, 0).is_none());
+}
+
+#[test]
+fn lifetime_and_expiry_do_not_wrap() {
+    let policy = SessionPolicy::new(1, 1, 10).unwrap();
+    assert!(policy.plan_issue(100, 0, 0, 0, 0).is_none());
+    assert!(policy.plan_issue(100, 11, 0, 0, 0).is_none());
+    let plan = policy.plan_issue(100, 10, 0, 0, 7).unwrap();
+    assert_eq!(plan.issued_at_seconds(), 100);
+    assert_eq!(plan.expires_at_seconds(), 110);
+    assert_eq!(plan.issued_limit_seconds(), 10);
+    assert_eq!(plan.credential_epoch(), 7);
+    let at_end = policy.plan_issue(u64::MAX - 1, 1, 0, 0, 7).unwrap();
+    assert_eq!(at_end.expires_at_seconds(), u64::MAX);
+    assert!(policy.plan_issue(u64::MAX, 1, 0, 0, 7).is_none());
+    let longest = SessionPolicy::new(1, 1, u64::MAX).unwrap();
+    assert_eq!(longest.plan_issue(0, u64::MAX, 0, 0, 0).unwrap().expires_at_seconds(), u64::MAX);
+    assert!(longest.plan_issue(1, u64::MAX, 0, 0, 0).is_none());
+}
+
+#[test]
+fn reject_invalid_observed_windows() {
+    assert!(ObservedSession::from_observed(100, 100, 10, 0, false).is_none());
+    assert!(ObservedSession::from_observed(101, 100, 10, 0, false).is_none());
+    assert!(ObservedSession::from_observed(100, 111, 10, 0, false).is_none());
+    assert!(ObservedSession::from_observed(100, 101, 0, 0, false).is_none());
+    assert!(ObservedSession::from_observed(u64::MAX - 1, u64::MAX, u64::MAX, 0, false).is_some());
+    assert!(ObservedSession::from_observed(0, u64::MAX, u64::MAX - 1, 0, false).is_none());
+}
+
+#[test]
+fn interval_epoch_and_revocation_are_exact() {
+    let session = ObservedSession::from_observed(100, 110, 10, 7, false).unwrap();
+    assert!(!session.eligible_at(99, 7));
+    assert!(session.eligible_at(100, 7));
+    assert!(session.eligible_at(109, 7));
+    assert!(!session.eligible_at(110, 7));
+    assert!(!session.eligible_at(111, 7));
+    assert!(!session.eligible_at(105, 6));
+    assert!(!session.eligible_at(105, 8));
+    let revoked = ObservedSession::from_observed(100, 110, 10, 7, true).unwrap();
+    for now in [99, 100, 105, 109, 110, u64::MAX] {
+        assert!(!revoked.eligible_at(now, 7));
+    }
+    let boundary = ObservedSession::from_observed(u64::MAX - 1, u64::MAX, 1, u64::MAX, false).unwrap();
+    assert!(boundary.eligible_at(u64::MAX - 1, u64::MAX));
+    assert!(!boundary.eligible_at(u64::MAX, u64::MAX));
+    assert!(!boundary.eligible_at(u64::MAX - 1, 0));
+}
+
+#[test]
+fn independent_lifetimes_and_all_session_epoch() {
+    let a = ObservedSession::from_observed(100, 110, 10, 7, false).unwrap();
+    let b = ObservedSession::from_observed(101, 111, 10, 7, false).unwrap();
+    // Two independently issued rows remain eligible with the same current
+    // epoch; their individual revocation and expiry are separate.
+    let a_revoked = ObservedSession::from_observed(100, 110, 10, 7, true).unwrap();
+    assert!(a.eligible_at(101, 7));
+    assert!(b.eligible_at(101, 7));
+    assert!(!a_revoked.eligible_at(101, 7));
+    assert!(b.eligible_at(110, 7));
+    assert!(!a.eligible_at(110, 7));
+    let next = next_credential_epoch(7).unwrap();
+    assert_eq!(next, 8);
+    assert!(!a.eligible_at(105, next));
+    assert!(!b.eligible_at(105, next));
+    let fresh = ObservedSession::from_observed(105, 106, 1, next, false).unwrap();
+    assert!(fresh.eligible_at(105, next));
+    assert_eq!(next_credential_epoch(0), Some(1));
+    assert_eq!(next_credential_epoch(u64::MAX - 1), Some(u64::MAX));
+    assert_eq!(next_credential_epoch(u64::MAX), None);
+    // New lower issuance bounds apply only to new plans; the prior valid
+    // stored issuance bound is retained and independently checked.
+    let lowered = SessionPolicy::new(1, 1, 1).unwrap();
+    assert!(lowered.plan_issue(105, 10, 0, 0, next).is_none());
+    assert!(b.eligible_at(105, 7));
+}

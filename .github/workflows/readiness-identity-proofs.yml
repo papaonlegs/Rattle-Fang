@@ -1,0 +1,287 @@
+name: Fang HTTP/1 readiness identity and extra budget
+
+on:
+  pull_request:
+    paths:
+      - 'src/pool.rt'
+      - 'src/pool/**'
+      - 'src/readiness.rt'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'tests/readiness_identity/**'
+      - 'tests/extra_budget/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazelversion'
+      - '.github/workflows/readiness-identity-proofs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  readiness_shard:
+    name: readiness-identity-shard
+    outputs:
+      receipt_sha256: ${{ steps.receipt.outputs.receipt_sha256 }}
+      artifact_id: ${{ steps.bundle.outputs['artifact-id'] }}
+      artifact_digest: ${{ steps.bundle.outputs['artifact-digest'] }}
+    env:
+      FANG_PROOF_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      FANG_PROOF_BASE: ${{ github.event.pull_request.base.sha || '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - name: Fast finite aggregate envelope controls (synthetic only)
+        run: python3 -I tests/readiness_identity/shard_gate.py fixtures
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check finite exact-graph checker controls
+        run: python3 -I tests/readiness_identity/check_proofs.py --graph-fixtures
+      - name: Build production theorem, its typing and the native protocol harness
+        id: graph
+        env:
+          FANG_PROOF_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          FANG_PROOF_BASE: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          # The internal verdict is not a top-level DefaultInfo file; force
+          # exact verdict/publication materialization even for disk-cache hits.
+          download='--remote_download_regex=^bazel-out/[^/]+/bin/(protocol_test_harness([.]verdict)?|fang[.]tests[.]test-list)$'
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --color=no --curses=no "$download" //:fang //:protocol_test_harness \
+            2>&1 | tee "$RUNNER_TEMP/readiness-baseline-build.log"
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --color=no --curses=no "$download" --nocache_test_results --test_output=all //:protocol_test \
+            2>&1 | tee "$RUNNER_TEMP/readiness-baseline-native.log"
+          # Select the actual configured production and plain harness closure,
+          # including the crate-with-tests and its distinct linked theorem.
+          # The checker ties each producer and consumer by artifact identity,
+          # then compares the actual published harness bytes to its proved verdict.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'deps(//:fang + //:protocol_test_harness)' > "$RUNNER_TEMP/readiness-identity-proof-graph.json"
+          mkdir -p "$RUNNER_TEMP/readiness-identity-proof-evidence"
+          python3 -I tests/readiness_identity/check_proofs.py --proof-graph "$RUNNER_TEMP/readiness-identity-proof-graph.json" \
+            --proof-report "$RUNNER_TEMP/readiness-identity-proof-evidence/graph.json"
+          rm -f "$RUNNER_TEMP/readiness-identity-proof-graph.json"
+          if test -e bazel-bin/protocol_test_harness.verdict.axioms || test -L bazel-bin/protocol_test_harness.verdict.axioms; then
+            test -f bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -L bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -s bazel-bin/protocol_test_harness.verdict.axioms
+          fi
+      - name: Reject each planted readiness identity defect and accept both positive controls
+        run: |
+          python3 -I tests/readiness_identity/check_proofs.py \
+            --shard-report "$RUNNER_TEMP/readiness-identity-proof-evidence/mutation.json"
+      - name: Bind exact graph, mutation and native publication receipt
+        id: receipt
+        run: |
+          python3 -I tests/readiness_identity/shard_gate.py assemble --role readiness-identity \
+            --directory "$RUNNER_TEMP/readiness-identity-proof-evidence" \
+            --build-log "$RUNNER_TEMP/readiness-baseline-build.log" \
+            --native-log "$RUNNER_TEMP/readiness-baseline-native.log"
+          rm -f "$RUNNER_TEMP/readiness-baseline-build.log" "$RUNNER_TEMP/readiness-baseline-native.log"
+      - name: Retain the successful scrubbed proof shard
+        id: bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-http1-readiness-identity-proof-shard-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readiness-identity-proof-evidence/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Retain the scrubbed baseline graph if the shard fails
+        if: ${{ failure() && !cancelled() && steps.graph.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-http1-readiness-identity-diagnostic-graph-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readiness-identity-proof-evidence/graph.json
+          if-no-files-found: error
+          retention-days: 30
+
+  extra_budget_shard:
+    name: extra-budget-shard
+    outputs:
+      receipt_sha256: ${{ steps.receipt.outputs.receipt_sha256 }}
+      artifact_id: ${{ steps.bundle.outputs['artifact-id'] }}
+      artifact_digest: ${{ steps.bundle.outputs['artifact-digest'] }}
+    env:
+      FANG_PROOF_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      FANG_PROOF_BASE: ${{ github.event.pull_request.base.sha || '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - name: Fast finite aggregate envelope controls (synthetic only)
+        run: python3 -I tests/readiness_identity/shard_gate.py fixtures
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check finite exact-graph checker controls
+        run: python3 -I tests/readiness_identity/check_proofs.py --graph-fixtures
+      - name: Build production theorem, its typing and the native protocol harness
+        id: graph
+        env:
+          FANG_PROOF_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          FANG_PROOF_BASE: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          # The internal verdict is not a top-level DefaultInfo file; force
+          # exact verdict/publication materialization even for disk-cache hits.
+          download='--remote_download_regex=^bazel-out/[^/]+/bin/(protocol_test_harness([.]verdict)?|fang[.]tests[.]test-list)$'
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --color=no --curses=no "$download" //:fang //:protocol_test_harness \
+            2>&1 | tee "$RUNNER_TEMP/readiness-baseline-build.log"
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --color=no --curses=no "$download" --nocache_test_results --test_output=all //:protocol_test \
+            2>&1 | tee "$RUNNER_TEMP/readiness-baseline-native.log"
+          # Select the actual configured production and plain harness closure,
+          # including the crate-with-tests and its distinct linked theorem.
+          # The checker ties each producer and consumer by artifact identity,
+          # then compares the actual published harness bytes to its proved verdict.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'deps(//:fang + //:protocol_test_harness)' > "$RUNNER_TEMP/readiness-identity-proof-graph.json"
+          mkdir -p "$RUNNER_TEMP/readiness-identity-proof-evidence"
+          python3 -I tests/readiness_identity/check_proofs.py --proof-graph "$RUNNER_TEMP/readiness-identity-proof-graph.json" \
+            --proof-report "$RUNNER_TEMP/readiness-identity-proof-evidence/graph.json"
+          rm -f "$RUNNER_TEMP/readiness-identity-proof-graph.json"
+          if test -e bazel-bin/protocol_test_harness.verdict.axioms || test -L bazel-bin/protocol_test_harness.verdict.axioms; then
+            test -f bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -L bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -s bazel-bin/protocol_test_harness.verdict.axioms
+          fi
+      - name: Reject each planted extra budget defect and accept both positive controls
+        run: |
+          python3 -I tests/extra_budget/check_proofs.py \
+            --shard-report "$RUNNER_TEMP/readiness-identity-proof-evidence/mutation.json"
+      - name: Bind exact graph, mutation and native publication receipt
+        id: receipt
+        run: |
+          python3 -I tests/readiness_identity/shard_gate.py assemble --role extra-budget \
+            --directory "$RUNNER_TEMP/readiness-identity-proof-evidence" \
+            --build-log "$RUNNER_TEMP/readiness-baseline-build.log" \
+            --native-log "$RUNNER_TEMP/readiness-baseline-native.log"
+          rm -f "$RUNNER_TEMP/readiness-baseline-build.log" "$RUNNER_TEMP/readiness-baseline-native.log"
+      - name: Retain the successful scrubbed proof shard
+        id: bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-http1-extra-budget-proof-shard-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readiness-identity-proof-evidence/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Retain the scrubbed baseline graph if the shard fails
+        if: ${{ failure() && !cancelled() && steps.graph.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-http1-extra-budget-diagnostic-graph-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readiness-identity-proof-evidence/graph.json
+          if-no-files-found: error
+          retention-days: 30
+
+  identity-contracts:
+    # Preserve the former check identity. Neither a skipped nor a failed
+    # dependency may make this aggregate appear successful.
+    name: identity-contracts
+    needs: [readiness_shard, extra_budget_shard]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      FANG_PROOF_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      FANG_PROOF_BASE: ${{ github.event.pull_request.base.sha || '' }}
+      READINESS_RESULT: ${{ needs.readiness_shard.result }}
+      READINESS_ARTIFACT_ID: ${{ needs.readiness_shard.outputs.artifact_id }}
+      READINESS_ARTIFACT_DIGEST: ${{ needs.readiness_shard.outputs.artifact_digest }}
+      READINESS_RECEIPT_SHA256: ${{ needs.readiness_shard.outputs.receipt_sha256 }}
+      EXTRA_RESULT: ${{ needs.extra_budget_shard.result }}
+      EXTRA_ARTIFACT_ID: ${{ needs.extra_budget_shard.outputs.artifact_id }}
+      EXTRA_ARTIFACT_DIGEST: ${{ needs.extra_budget_shard.outputs.artifact_digest }}
+      EXTRA_RECEIPT_SHA256: ${{ needs.extra_budget_shard.outputs.receipt_sha256 }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Refuse missing, skipped or duplicate current-run shards
+        run: python3 -I tests/readiness_identity/shard_gate.py preflight
+      - name: Download exact readiness shard by ID without extraction
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ needs.readiness_shard.outputs.artifact_id }}
+          path: ${{ runner.temp }}/readiness-shard-download
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download exact extra-budget shard by ID without extraction
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ needs.extra_budget_shard.outputs.artifact_id }}
+          path: ${{ runner.temp }}/extra-shard-download
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Verify both exact current-run archives, graph and proof-control identities
+        run: |
+          python3 -I tests/readiness_identity/shard_gate.py aggregate \
+            --readiness "$RUNNER_TEMP/readiness-shard-download" \
+            --extra "$RUNNER_TEMP/extra-shard-download" \
+            --out "$RUNNER_TEMP/readiness-aggregate.json"
+      - name: Retain the scrubbed combined proof acceptance
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-http1-readiness-identity-proof-aggregate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readiness-aggregate.json
+          if-no-files-found: error
+          retention-days: 30

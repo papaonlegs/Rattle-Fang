@@ -1,0 +1,185 @@
+name: Fang optional UUIDv7 provider
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-uuid-random/**'
+      - 'packages/fang-uuid/**'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+      - 'packages/fang-crypto/expected-axioms.txt'
+      - '.github/workflows/fang-uuid-random.yml'
+      - '.bazelversion'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-uuid-random/**'
+      - 'packages/fang-uuid/**'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+      - 'packages/fang-crypto/expected-axioms.txt'
+      - '.github/workflows/fang-uuid-random.yml'
+      - '.bazelversion'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  provider:
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Install pinned independent peer and system-mode reference
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Prove the production projection and run the native provider and rejection fixtures
+        working-directory: packages/fang-uuid-random
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" \
+            --sandbox_default_allow_network=false --strip=never //:fang_uuid_random
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" \
+            --sandbox_default_allow_network=false --strip=never --test_output=all //:uuid_random_test
+          bash ci/check-provider.sh "${{ matrix.provider }}" uuid_random_test_harness
+      - name: Build and verify independent optional-package consumer
+        working-directory: packages/fang-uuid-random/consumer
+        run: bash ../ci/check-provider.sh "${{ matrix.provider }}" consumer
+      - name: Run independent provider success and invalid timestamp fixtures
+        working-directory: packages/fang-uuid-random/consumer
+        run: timeout 60s bazel-bin/consumer
+      - name: Build and verify the CI-only real provider failure consumer
+        working-directory: packages/fang-uuid-random/consumer
+        run: bash ../ci/check-provider.sh "${{ matrix.provider }}" failure_consumer
+      - name: Run real valid-ten-byte provider failure in a disposable process
+        working-directory: packages/fang-uuid-random/consumer
+        env:
+          MODE: ${{ matrix.provider }}
+        run: |
+          set -euo pipefail
+          umask 077
+          evidence="$RUNNER_TEMP/uuid-random-$MODE-failure_consumer"
+          raw=$(mktemp "$RUNNER_TEMP/fang-uuid-fault-raw.XXXXXXXX")
+          expected=$(mktemp "$RUNNER_TEMP/fang-uuid-fault-expected.XXXXXXXX")
+          trap 'rm -f -- "$raw" "$expected"' EXIT
+          printf '%s\n' 'CI real ten-byte DRBG fetch failure and production shim cleanse verified' \
+            'CI public UUIDv7 real provider failure returned EntropyUnavailable with no ID' > "$expected"
+          # The raw output is not logged or uploaded. Retain only the exact
+          # verified static markers from a successful fresh process.
+          if ! timeout 60s bazel-bin/failure_consumer > "$raw" 2>&1 || ! cmp -s "$raw" "$expected"; then
+            echo "Real provider failure fixture did not produce both required static markers" >&2
+            exit 1
+          fi
+          cp "$raw" "$evidence/real-failure-markers.txt"
+          test -s "$evidence/real-failure-markers.txt"
+      - name: Retain the exact selected provider evidence for all three binaries
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: uuid-random-provider-${{ matrix.provider }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/association.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/actual-axioms.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/configured-graph.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/proof-graph.json
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/foreign-link-review.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/uuid_random_test_harness-elf.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/uuid_random_test_harness_image-elf.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/rand-bytes-defined.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/association.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/actual-axioms.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/configured-graph.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/proof-graph.json
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/foreign-link-review.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/consumer-elf.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/consumer_image-elf.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/rand-bytes-defined.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/association.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/actual-axioms.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/configured-graph.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/proof-graph.json
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/foreign-link-review.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/failure_consumer-elf.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/failure_consumer_image-elf.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/rand-bytes-defined.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/fault-init-defined.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/real-failure-markers.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  negative-projection:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Install pinned independent peer and system-mode reference
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Reject planted projection field and boundary defects
+        working-directory: packages/fang-uuid-random
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          python3 -I tests/check_projection_proofs.py

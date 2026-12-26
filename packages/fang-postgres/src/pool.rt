@@ -1,4 +1,4 @@
-use crate::{connection::Deadline, wire, Connection, Error, LoopbackTransport, Parameter, QueryResult, Session, TransactionStatus, Transport};
+use crate::{connection::Deadline, wire, CommandResult, Connection, CountedSessionOperations, DmlPolicy, DmlResult, Error, LoopbackTransport, Parameter, QueryResult, Session, SessionOperations, TransactionStatus, Transport};
 use crate::slots::{Admission, Held, Pending, Slots};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -153,6 +153,27 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
         self.connection()?.query_with_timeout(sql, parameters, timeout)
     }
 
+    /// Borrow the session for one strict command. If the declared exact tag
+    /// is COMMIT and the operation fails (including local validation), close
+    /// the transport, but keep the lease and its slot charge until disposal.
+    /// No implicit rollback, retry or reconnect is performed.
+    pub fn query_command_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        expected_tag: &[u8], expected_status: TransactionStatus, timeout: Duration) -> Result<CommandResult, Error> {
+        let conn = self.connection()?;
+        let result = conn.query_command_with_timeout(sql, parameters, expected_tag, expected_status, timeout);
+        conn.finish_leased_command(crate::protocol::same_command_tag(expected_tag, b"COMMIT"), result.is_ok());
+        result
+    }
+
+    /// Strict counted DML cannot release the lease or replay a statement.
+    /// A malformed acknowledgement closes the underlying transport but the
+    /// lease keeps its real slot until release/drop. Ordinary SQLSTATE is
+    /// preserved for explicit rollback when synchronized.
+    pub fn query_dml_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        policy: DmlPolicy, expected_status: TransactionStatus, timeout: Duration) -> Result<DmlResult, Error> {
+        self.connection()?.query_dml_with_timeout(sql, parameters, policy, expected_status, timeout)
+    }
+
     pub fn begin(&mut self) -> Result<(), Error> { self.connection()?.begin() }
     pub fn commit(&mut self) -> Result<(), Error> { self.connection()?.commit() }
     pub fn rollback(&mut self) -> Result<(), Error> { self.connection()?.rollback() }
@@ -175,6 +196,34 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
         }
         self.pool.room.notify_one();
         Ok(())
+    }
+}
+
+impl<T: Transport + Send + 'static> SessionOperations for SessionLease<'_, T> {
+    fn transaction_status(&self) -> Option<TransactionStatus> { SessionLease::transaction_status(self) }
+
+    fn query(&mut self, sql: &str, parameters: &[Parameter<'_>]) -> Result<QueryResult, Error> {
+        SessionLease::query(self, sql, parameters)
+    }
+
+    fn query_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration)
+        -> Result<QueryResult, Error> {
+        SessionLease::query_with_timeout(self, sql, parameters, timeout)
+    }
+
+    fn query_command_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        expected_tag: &[u8], expected_status: TransactionStatus, timeout: Duration) -> Result<CommandResult, Error> {
+        SessionLease::query_command_with_timeout(self, sql, parameters, expected_tag, expected_status, timeout)
+    }
+
+    fn begin(&mut self) -> Result<(), Error> { SessionLease::begin(self) }
+    fn rollback(&mut self) -> Result<(), Error> { SessionLease::rollback(self) }
+}
+
+impl<T: Transport + Send + 'static> CountedSessionOperations for SessionLease<'_, T> {
+    fn query_dml_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        policy: DmlPolicy, expected_status: TransactionStatus, timeout: Duration) -> Result<DmlResult, Error> {
+        SessionLease::query_dml_with_timeout(self, sql, parameters, policy, expected_status, timeout)
     }
 }
 

@@ -12,6 +12,9 @@ pub const API_TOKEN_BYTES: usize = 37;
 const API_PREFIX: &[u8] = b"fat1_";
 const MAC_DOMAIN: &[u8] = b"fang-api-auth:opaque:v1\0";
 const MAC_MESSAGE_BYTES: usize = 61;
+const LEGACY_MAC_DOMAIN: &[u8] = b"fang-api-auth:legacy-cli:v1\0";
+const LEGACY_MAC_DOMAIN_BYTES: usize = 28;
+const LEGACY_MAC_MESSAGE_BYTES: usize = 60;
 
 /// Redacted errors. No token, key, storage or provider diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +27,11 @@ impl Drop for RandomBytes {
 
 struct MacMessage([u8; MAC_MESSAGE_BYTES]);
 impl Drop for MacMessage {
+    fn drop(&mut self) { cleanse(&mut self.0); }
+}
+
+struct LegacyMacMessage([u8; LEGACY_MAC_MESSAGE_BYTES]);
+impl Drop for LegacyMacMessage {
     fn drop(&mut self) { cleanse(&mut self.0); }
 }
 
@@ -58,7 +66,7 @@ fn valid_symbols(wire: &[u8]) -> bool {
 }
 
 /// The 32-byte URL-safe unpadded spelling used by newly issued Atuin CLI
-/// sessions. This is a generation/spelling type, not a legacy lookup policy.
+/// sessions. This is a generation/spelling type, not a historical lookup policy.
 pub struct LegacyCliToken { wire: [u8; LEGACY_TOKEN_BYTES] }
 
 impl LegacyCliToken {
@@ -153,6 +161,59 @@ impl TokenKey {
     /// binding, lookup and revocation are the caller's responsibility.
     pub fn verify(&self, token: &ApiToken, digest: &[u8]) -> Result<bool, Error> {
         let message = Self::message(token);
+        self.key.verify(&message.0, digest).map_err(|_| Error::Backend)
+    }
+}
+
+/// A full keyed digest of the explicitly canonical CLI issuance profile.
+/// This distinct type is not a recoverable token, an API-token digest, or
+/// a policy for arbitrary credentials from a historical database.
+pub struct LegacyCliTokenDigest([u8; 32]);
+impl LegacyCliTokenDigest {
+    pub fn as_bytes(&self) -> &[u8; 32] { &self.0 }
+}
+
+/// A dedicated stable secret for digest-only lookup of the canonical CLI
+/// issuance profile. Use a separate high-entropy secret, not a TokenKey,
+/// JWT, webhook, or other application key. Never persist raw token bytes.
+pub struct LegacyCliTokenKey { key: HmacSha256Key }
+
+impl LegacyCliTokenKey {
+    /// Import a bounded caller-managed secret, separate from the token store.
+    pub fn import(secret: &[u8]) -> Result<Self, Error> {
+        let key = HmacSha256Key::import(secret).map_err(|_| Error::InvalidKeyLength)?;
+        Ok(Self { key })
+    }
+
+    /// An ephemeral key; import a stable caller-managed secret for persistence.
+    pub fn generate() -> Result<Self, Error> {
+        let key = HmacSha256Key::generate().map_err(|_| Error::Backend)?;
+        Ok(Self { key })
+    }
+
+    fn message(token: &LegacyCliToken) -> Result<LegacyMacMessage, Error> {
+        let mut message = LegacyMacMessage([0; LEGACY_MAC_MESSAGE_BYTES]);
+        message.0[..LEGACY_MAC_DOMAIN_BYTES].copy_from_slice(LEGACY_MAC_DOMAIN);
+        for i in 0..LEGACY_TOKEN_BYTES {
+            let at = policy::legacy_mac_wire_offset(i).ok_or(Error::InvalidToken)?;
+            message.0[at] = token.as_bytes()[i];
+        }
+        Ok(message)
+    }
+
+    /// Full HMAC-SHA-256 of exactly the distinct CLI domain and canonical
+    /// token spelling. This is not a hash of the decoded random bytes.
+    pub fn digest(&self, token: &LegacyCliToken) -> Result<LegacyCliTokenDigest, Error> {
+        let message = Self::message(token)?;
+        let tag = self.key.authenticate(&message.0).map_err(|_| Error::Backend)?;
+        Ok(LegacyCliTokenDigest(*tag.as_bytes()))
+    }
+
+    /// Verify a full digest using the existing provider. A correct digest
+    /// is not authorization. Identity, tenant/scope, expiry, rotation,
+    /// revocation and durable lookup remain application policy.
+    pub fn verify(&self, token: &LegacyCliToken, digest: &[u8]) -> Result<bool, Error> {
+        let message = Self::message(token)?;
         self.key.verify(&message.0, digest).map_err(|_| Error::Backend)
     }
 }

@@ -32,9 +32,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          BASE_REPO_ID: ${{ github.event.pull_request.base.repo.id }}
         run: |
           loader=$(mktemp "$RUNNER_TEMP/ci-classifier-loader.XXXXXX")
-          if git show "$BASE_SHA:scripts/run-ci-classifier.sh" > "$loader" &&
+          if [[ "$BASE_REF" == master && "$BASE_REPO" == hvckfy/Rattle-Fang &&
+                "$GITHUB_REPOSITORY" == hvckfy/Rattle-Fang &&
+                "$BASE_REPO_ID" =~ ^[0-9]+$ && "$BASE_REPO_ID" == "${GITHUB_REPOSITORY_ID:-}" &&
+                "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+             test "$(git --no-replace-objects rev-parse HEAD)" = "$HEAD_SHA" &&
+             git --no-replace-objects show "$BASE_SHA:scripts/run-ci-classifier.sh" > "$loader" &&
              bash "$loader" "$BASE_SHA" "$HEAD_SHA"; then
             exit 0
           fi

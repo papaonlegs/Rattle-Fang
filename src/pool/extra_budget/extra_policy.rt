@@ -1,0 +1,33 @@
+#![dialect(Rattle)]
+
+// Private scalar relations used by the shared HTTP/1 extra-owner ledger.
+// These equations do not prove the concurrent wrapper or destructor.
+pub(super) const MAX_EXTRA: usize = 1024;
+
+/// Admit one selected kind only within the configured aggregate allowance.
+#[total]
+pub(super) fn reserve(selected: usize, other: usize, limit: usize, allow: bool) -> Option<usize>
+    ensures {
+        result ≡ cond allow
+          (cond (leb limit 1024) (cond (ltb (selected + other) limit) (Some (selected + 1)) None) None)
+          None
+    }
+{
+    if !allow || limit > MAX_EXTRA { return None; }
+    let sum = selected as u128 + other as u128;
+    if sum >= limit as u128 { return None; }
+    Some(selected + 1)
+}
+
+/// Refuse an inconsistent or empty selected counter instead of underflowing.
+#[total]
+pub(super) fn refund(selected: usize, other: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb (selected + other) 1024)
+          (cond (ltb 0 selected) (Some (selected - 1)) None) None
+    }
+{
+    let sum = selected as u128 + other as u128;
+    if sum > MAX_EXTRA as u128 || selected == 0 { return None; }
+    Some(selected - 1)
+}

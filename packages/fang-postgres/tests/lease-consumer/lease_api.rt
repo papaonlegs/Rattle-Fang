@@ -1,0 +1,38 @@
+#![dialect(Rust)]
+
+use fang_postgres::{CountedSessionOperations, DmlPolicy, Error, Field, Parameter, Pool, QueryResult, SessionOperations, TransactionStatus};
+use std::time::Duration;
+
+const TIMEOUT: Duration = Duration::from_secs(2);
+
+fn read<S: SessionOperations>(db: &mut S) -> Result<QueryResult, Error> {
+    db.query_with_timeout("SELECT $1::int4", &[Parameter::I32(8)], TIMEOUT)
+}
+
+fn checked(pool: &Pool) -> Result<(), Error> {
+    // BEGIN OWNERSHIP CONTROL
+    let mut lease = pool.checkout(TIMEOUT)?;
+    let result = read(&mut lease)?;
+    lease.release()?;
+    assert_eq!(result.rows, vec![vec![Field::I32(8)]]);
+    // END OWNERSHIP CONTROL
+    Ok(())
+}
+
+fn counted<S: CountedSessionOperations>(db: &mut S) -> Result<u64, Error> {
+    db.query_command_with_timeout("CREATE TEMP TABLE compiled_counted(n int4)", &[],
+        b"CREATE TABLE", TransactionStatus::Idle, TIMEOUT)?;
+    let ack = db.query_dml_with_timeout("INSERT INTO compiled_counted VALUES($1)", &[Parameter::I32(8)],
+        DmlPolicy::InsertOne, TransactionStatus::Idle, TIMEOUT)?;
+    Ok(ack.affected_rows)
+}
+
+fn main() -> Result<(), Error> {
+    let pool = Pool::loopback_trust(15432, "fang", "fang", 1, TIMEOUT)?;
+    checked(&pool)?;
+    let mut lease = pool.checkout(TIMEOUT)?;
+    let rows = counted(&mut lease)?;
+    lease.release()?;
+    assert_eq!(rows, 1);
+    Ok(())
+}

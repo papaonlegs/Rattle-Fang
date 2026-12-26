@@ -29,7 +29,7 @@ pub(super) const BELL: u64 = 0xffff_ffff_ffff_fffe;
 /// or the socket has failed.
 pub(super) const ENDED_TOKEN: u64 = 0x4000_0000;
 /// Marks a lasting registration inside `epoll`. `wait` and `look` take it off again.
-const LASTING_TOKEN: u64 = 0x2000_0000;
+pub(super) const LASTING_TOKEN: u64 = 0x2000_0000;
 
 /// Descriptors that report readability to one waiter at a time.
 ///

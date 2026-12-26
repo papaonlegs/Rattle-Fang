@@ -7,6 +7,10 @@ on:
       - '.github/workflows/rattle-lint-tool.yml'
       - '.github/workflows/lint-trusted-review.yml'
       - 'tools/api/trusted_review.py'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+      - '.github/workflows/proof-cache.yml'
+      - 'scripts/ci-standard-proof-cache.py'
   push:
     branches: [master]
     paths:
@@ -14,6 +18,10 @@ on:
       - '.github/workflows/rattle-lint-tool.yml'
       - '.github/workflows/lint-trusted-review.yml'
       - 'tools/api/trusted_review.py'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+      - '.github/workflows/proof-cache.yml'
+      - 'scripts/ci-standard-proof-cache.py'
 
 permissions:
   contents: read
@@ -36,12 +44,15 @@ jobs:
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+      - name: Finite trusted-cache controls without credentials or compiler setup
+        run: python3 -I scripts/ci-standard-proof-cache.py fixtures
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
+      # Master push remains a cold witness on every listed tool/pin update.
       - name: Restore standard library proofs checked on master
         if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -56,7 +67,11 @@ jobs:
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:rattle_lint //:rattle_lint_cli //:lint_test
+          cache_options=()
+          if test "$GITHUB_EVENT_NAME" = push; then
+            cache_options=(--disk_cache= --remote_cache=)
+          fi
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false "${cache_options[@]}" //:rattle_lint //:rattle_lint_cli //:lint_test
           test ! -s bazel-bin/rattle_lint_cli.verdict.axioms
           test ! -s bazel-bin/lint_test.verdict.axioms
           timeout 45s bazel-bin/lint_test

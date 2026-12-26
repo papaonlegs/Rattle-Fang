@@ -1,0 +1,12 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌%◌
+from std.List use List, [], ◌∷◌
+
+abbrev pub random_a_field : List ℕ → ℕ
+random_a_field (a ∷ b ∷ _) = 256 * (a % 16) + b
+random_a_field _ = 0
+
+abbrev pub random_b_field : List ℕ → ℕ
+random_b_field (_ ∷ _ ∷ a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) =
+    72057594037927936 * (a % 64) + 281474976710656 * b + 1099511627776 * c + 4294967296 * d
+        + 16777216 * e + 65536 * f + 256 * g + h
+random_b_field _ = 0

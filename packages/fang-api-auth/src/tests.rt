@@ -85,3 +85,53 @@ fn provider_generation_and_ephemeral_key() {
     assert!(key.verify(&api, digest.as_bytes()) == Ok(true));
     assert!(key.verify(&next, digest.as_bytes()) == Ok(false));
 }
+
+#[test]
+fn legacy_digest_profile_has_exact_domain_offsets_and_full_tags() {
+    let wire = b"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX";
+    let token = LegacyCliToken::parse_generated(wire).unwrap();
+    let message = LegacyCliTokenKey::message(&token).unwrap();
+    assert!(message.0.len() == 60);
+    assert!(&message.0[..28] == b"fang-api-auth:legacy-cli:v1\0");
+    assert!(&message.0[28..] == wire);
+    for i in 0..=64usize {
+        if i < 32 { assert!(policy::legacy_mac_wire_offset(i) == Some(28 + i)); }
+        else { assert!(policy::legacy_mac_wire_offset(i).is_none()); }
+    }
+    let key = LegacyCliTokenKey::import(&[7; 32]).unwrap();
+    let stable = LegacyCliTokenKey::import(&[7; 32]).unwrap();
+    let wrong_key = LegacyCliTokenKey::import(&[8; 32]).unwrap();
+    let altered_wire = LegacyCliToken::parse_generated(b"AAECAwQFBgcICQoLDA0ODxAREhMUFRYY").unwrap();
+    let case_wire = LegacyCliToken::parse_generated(b"aAECAwQFBgcICQoLDA0ODxAREhMUFRYX").unwrap();
+    let tag = key.digest(&token).unwrap();
+    assert!(stable.verify(&token, tag.as_bytes()) == Ok(true));
+    assert!(wrong_key.verify(&token, tag.as_bytes()) == Ok(false));
+    assert!(key.verify(&altered_wire, tag.as_bytes()) == Ok(false));
+    assert!(key.verify(&case_wire, tag.as_bytes()) == Ok(false));
+    assert!(key.verify(&token, &tag.as_bytes()[..31]) == Ok(false));
+    assert!(key.verify(&token, &[0; 33]) == Ok(false));
+    assert!(key.verify(&token, &[]) == Ok(false));
+    let mut altered = *tag.as_bytes();
+    altered[31] ^= 1;
+    assert!(key.verify(&token, &altered) == Ok(false));
+    assert!(matches!(LegacyCliTokenKey::import(&[0; 31]), Err(Error::InvalidKeyLength)));
+    assert!(matches!(LegacyCliTokenKey::import(&vec![0; 1025]), Err(Error::InvalidKeyLength)));
+
+    // Deliberately reuse a synthetic key only to distinguish the domains.
+    let api_key = TokenKey::import(&[7; 32]).unwrap();
+    let api = ApiToken::parse(b"fat1_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX").unwrap();
+    let api_tag = api_key.digest(&api).unwrap();
+    assert!(tag.as_bytes() != api_tag.as_bytes());
+    assert!(api_key.verify(&api, tag.as_bytes()) == Ok(false));
+    assert!(key.verify(&token, api_tag.as_bytes()) == Ok(false));
+}
+
+#[test]
+fn generated_legacy_digest_uses_the_same_existing_provider() {
+    let token = LegacyCliToken::generate().unwrap();
+    let other = LegacyCliToken::generate().unwrap();
+    let key = LegacyCliTokenKey::generate().unwrap();
+    let tag = key.digest(&token).unwrap();
+    assert!(key.verify(&token, tag.as_bytes()) == Ok(true));
+    assert!(key.verify(&other, tag.as_bytes()) == Ok(false));
+}

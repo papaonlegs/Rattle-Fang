@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "lease_api_test",
+    root = "lease_api.rt",
+    srcs = ["lease_api.rt"],
+    fallback = False,
+    const_eval = True,
+    proofs = [],
+    deps = ["@fang_postgres//:fang_postgres", "@rattle//library/std"],
+)

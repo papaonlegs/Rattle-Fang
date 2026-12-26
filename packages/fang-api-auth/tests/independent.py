@@ -20,14 +20,19 @@ def digest(wire):
     return hmac.digest(bytes([7]) * 32, b"fang-api-auth:opaque:v1\0" + wire, hashlib.sha256)
 
 
+def legacy_digest(wire):
+    return hmac.digest(bytes([7]) * 32, b"fang-api-auth:legacy-cli:v1\0" + wire, hashlib.sha256)
+
+
 def main():
     run = subprocess.run([str(Path(sys.argv[1]).resolve())], stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, timeout=30)
     # Do not echo captured output or include token text in an assertion message.
-    if run.returncode != 0 or len(run.stdout) != 170:
+    if run.returncode != 0 or len(run.stdout) != 234:
         raise AssertionError("independent token consumer failed or returned invalid frame")
-    known, legacy, api, second, tag = (run.stdout[:32], run.stdout[32:64],
-                                       run.stdout[64:101], run.stdout[101:138], run.stdout[138:])
+    known, legacy, api, second, tag, legacy_known, legacy_tag = (
+        run.stdout[:32], run.stdout[32:64], run.stdout[64:101], run.stdout[101:138],
+        run.stdout[138:170], run.stdout[170:202], run.stdout[202:234])
     try:
         canonical(legacy)
         for wire in (api, second):
@@ -43,7 +48,13 @@ def main():
         raise AssertionError("fixed independent profile digest mismatch")
     if not hmac.compare_digest(tag, digest(api)):
         raise AssertionError("generated independent profile digest mismatch")
-    print("Independent fixed/generated URL-safe token and full HMAC ledger fixtures passed")
+    if not hmac.compare_digest(legacy_known, legacy_digest(fixture[5:])):
+        raise AssertionError("fixed independent legacy profile digest mismatch")
+    if not hmac.compare_digest(legacy_tag, legacy_digest(legacy)):
+        raise AssertionError("generated independent legacy profile digest mismatch")
+    if hmac.compare_digest(known, legacy_known):
+        raise AssertionError("independent domains unexpectedly agree")
+    print("Independent fixed/generated URL-safe token and distinct full HMAC profile fixtures passed")
 
 
 if __name__ == "__main__":

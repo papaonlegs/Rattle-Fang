@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+
+use super::{AdmissionError, Endpoint, Health, IpAddress, MAX_ENDPOINTS, StaticEndpoints};
+
+fn endpoint(identifier: u64, last: u8, port: u16) -> Endpoint {
+    Endpoint::new(identifier, IpAddress::V4([192, 0, 2, last]), port).unwrap()
+}
+
+fn selected(set: &mut StaticEndpoints) -> Option<u64> {
+    set.select().map(|value| value.identifier())
+}
+
+#[test]
+fn explicit_capacity_and_identity_bounds() {
+    assert_eq!(MAX_ENDPOINTS, 64);
+    assert!(StaticEndpoints::new(0).is_none());
+    assert!(StaticEndpoints::new(65).is_none());
+    assert!(StaticEndpoints::new(u32::MAX).is_none());
+    let set = StaticEndpoints::new(64).unwrap();
+    assert_eq!(set.capacity(), 64);
+    assert_eq!(set.len(), 0);
+    assert!(set.is_empty());
+    assert!(StaticEndpoints::new(1).is_some());
+    let ip = IpAddress::V4([10, 0, 0, 1]);
+    assert!(Endpoint::new(0, ip, 80).is_none());
+    assert!(Endpoint::new(1, ip, 0).is_none());
+    let value = Endpoint::new(u64::MAX, ip, u16::MAX).unwrap();
+    assert_eq!(value.identifier(), u64::MAX);
+    assert!(value.address() == ip);
+    assert_eq!(value.port(), u16::MAX);
+}
+
+#[test]
+fn ipv4_numerical_policy_boundaries() {
+    for first in [0u8, 224, 239, 240, 255] {
+        assert!(Endpoint::new(1, IpAddress::V4([first, 1, 2, 3]), 1).is_none());
+    }
+    for first in [1u8, 10, 127, 169, 172, 192, 223] {
+        assert!(Endpoint::new(1, IpAddress::V4([first, 1, 2, 3]), 1).is_some());
+    }
+    assert!(Endpoint::new(1, IpAddress::V4([0, 0, 0, 0]), 80).is_none());
+    assert!(Endpoint::new(1, IpAddress::V4([255, 255, 255, 255]), 80).is_none());
+}
+
+#[test]
+fn ipv6_exact_prefix_policy_boundaries() {
+    let unspecified = [0u8; 16];
+    let mut loopback = unspecified;
+    loopback[15] = 1;
+    let mut compatible = unspecified;
+    compatible[12] = 192;
+    compatible[15] = 1;
+    let mut mapped = compatible;
+    mapped[10] = 255;
+    mapped[11] = 255;
+    for bytes in [unspecified, compatible, mapped] {
+        assert!(Endpoint::new(1, IpAddress::V6(bytes), 443).is_none());
+    }
+    assert!(Endpoint::new(1, IpAddress::V6(loopback), 443).is_some());
+    for (first, second) in [(255u8, 0u8), (255, 255), (254, 128), (254, 191)] {
+        let mut bytes = loopback;
+        bytes[0] = first;
+        bytes[1] = second;
+        assert!(Endpoint::new(1, IpAddress::V6(bytes), 443).is_none());
+    }
+    for (first, second) in [(254u8, 127u8), (254, 192), (32, 1), (253, 0)] {
+        let mut bytes = loopback;
+        bytes[0] = first;
+        bytes[1] = second;
+        assert!(Endpoint::new(1, IpAddress::V6(bytes), 443).is_some());
+    }
+    // A nonzero byte inside the first twelve breaks the compatible prefix;
+    // a nonzero byte inside the first ten breaks the mapped prefix.
+    let mut near_compatible = compatible;
+    near_compatible[11] = 1;
+    let mut near_mapped = mapped;
+    near_mapped[9] = 1;
+    assert!(Endpoint::new(1, IpAddress::V6(near_compatible), 443).is_some());
+    assert!(Endpoint::new(1, IpAddress::V6(near_mapped), 443).is_some());
+}
+
+#[test]
+fn exact_duplicate_precedence_and_no_partial_insert() {
+    let mut set = StaticEndpoints::new(3).unwrap();
+    assert!(set.insert(endpoint(1, 1, 80)).is_ok());
+    assert!(set.insert(endpoint(2, 2, 80)).is_ok());
+    assert_eq!(set.insert(endpoint(1, 2, 80)), Err(AdmissionError::DuplicateIdentifier));
+    // The duplicate socket occurs before the duplicate identifier in order.
+    assert_eq!(set.insert(endpoint(2, 1, 80)), Err(AdmissionError::DuplicateIdentifier));
+    assert_eq!(set.insert(endpoint(3, 1, 80)), Err(AdmissionError::DuplicateSocket));
+    assert_eq!(set.len(), 2);
+    assert!(set.insert(endpoint(3, 1, 81)).is_ok());
+    assert_eq!(set.len(), 3);
+    assert_eq!(set.insert(endpoint(4, 3, 80)), Err(AdmissionError::Full));
+    assert_eq!(set.insert(endpoint(2, 3, 80)), Err(AdmissionError::DuplicateIdentifier));
+    assert_eq!(set.insert(endpoint(4, 1, 81)), Err(AdmissionError::DuplicateSocket));
+    assert_eq!(set.len(), 3);
+    assert_eq!(set.health(4), None);
+
+    let mut families = StaticEndpoints::new(3).unwrap();
+    let mut v6 = [0u8; 16];
+    v6[0] = 32;
+    v6[15] = 1;
+    let a = IpAddress::V6(v6);
+    assert!(families.insert(Endpoint::new(1, a, 80).unwrap()).is_ok());
+    assert_eq!(families.insert(Endpoint::new(2, a, 80).unwrap()), Err(AdmissionError::DuplicateSocket));
+    assert!(families.insert(Endpoint::new(2, a, 81).unwrap()).is_ok());
+    assert!(families.insert(endpoint(3, 1, 80)).is_ok());
+    assert_eq!(families.len(), 3);
+}
+
+#[test]
+fn unknown_never_selects_and_updates_only_named_entry() {
+    let mut set = StaticEndpoints::new(3).unwrap();
+    assert_eq!(selected(&mut set), None);
+    assert!(set.insert(endpoint(1, 1, 80)).is_ok());
+    assert!(set.insert(endpoint(2, 2, 80)).is_ok());
+    assert_eq!(set.health(1), Some(Health::Unknown));
+    assert_eq!(set.health(2), Some(Health::Unknown));
+    assert_eq!(set.health(0), None);
+    assert!(!set.set_health(3, Health::Ready));
+    assert_eq!(selected(&mut set), None);
+    assert!(set.set_health(2, Health::Ready));
+    assert_eq!(set.health(1), Some(Health::Unknown));
+    assert_eq!(selected(&mut set), Some(2));
+    assert!(set.set_health(2, Health::Unavailable));
+    assert_eq!(selected(&mut set), None);
+    assert!(set.set_health(2, Health::Unknown));
+    assert_eq!(selected(&mut set), None);
+}
+
+#[test]
+fn ready_round_robin_skips_and_preserves_failed_cursor() {
+    let mut set = StaticEndpoints::new(3).unwrap();
+    for index in 1u8..4 {
+        assert!(set.insert(endpoint(index as u64, index, 80)).is_ok());
+        assert!(set.set_health(index as u64, Health::Ready));
+    }
+    assert_eq!(selected(&mut set), Some(1));
+    assert!(set.set_health(2, Health::Unavailable));
+    assert_eq!(selected(&mut set), Some(3));
+    assert_eq!(selected(&mut set), Some(1));
+    assert!(set.set_health(1, Health::Unavailable));
+    assert!(set.set_health(3, Health::Unknown));
+    for _ in 0..4 {
+        assert_eq!(selected(&mut set), None);
+    }
+    // Saved cursor is still at the second entry, not reset to the first.
+    for index in 1u64..4 {
+        assert!(set.set_health(index, Health::Ready));
+    }
+    assert_eq!(selected(&mut set), Some(2));
+    assert_eq!(selected(&mut set), Some(3));
+    assert_eq!(selected(&mut set), Some(1));
+}
+
+#[test]
+fn append_retains_existing_cursor_and_returns_a_copy() {
+    let mut set = StaticEndpoints::new(3).unwrap();
+    assert!(set.insert(endpoint(7, 7, 90)).is_ok());
+    assert!(set.set_health(7, Health::Ready));
+    let before = set.select().unwrap();
+    assert!(set.insert(endpoint(8, 8, 91)).is_ok());
+    assert!(set.set_health(8, Health::Ready));
+    // The previously single-entry cycle had wrapped to index zero.
+    assert_eq!(selected(&mut set), Some(7));
+    assert!(set.insert(endpoint(9, 9, 92)).is_ok());
+    assert!(set.set_health(9, Health::Ready));
+    assert_eq!(selected(&mut set), Some(8));
+    assert_eq!(selected(&mut set), Some(9));
+    assert!(set.set_health(7, Health::Unavailable));
+    assert_eq!(selected(&mut set), Some(8));
+    assert_eq!(before.identifier(), 7);
+    assert_eq!(before.port(), 90);
+    assert!(before.address() == IpAddress::V4([192, 0, 2, 7]));
+}
+
+#[test]
+fn maximum_membership_all_unready_and_last_ready() {
+    let mut set = StaticEndpoints::new(MAX_ENDPOINTS).unwrap();
+    for index in 1u32..(MAX_ENDPOINTS + 1) {
+        assert!(set.insert(endpoint(index as u64, index as u8, 80)).is_ok());
+    }
+    assert_eq!(set.len(), MAX_ENDPOINTS);
+    assert_eq!(set.insert(endpoint(65, 65, 80)), Err(AdmissionError::Full));
+    assert_eq!(selected(&mut set), None);
+    assert!(set.set_health(64, Health::Ready));
+    for _ in 0..3 {
+        assert_eq!(selected(&mut set), Some(64));
+    }
+    assert!(set.set_health(64, Health::Unavailable));
+    assert_eq!(selected(&mut set), None);
+}

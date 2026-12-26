@@ -1,10 +1,7 @@
 name: Fang Protobuf package
 
 on:
-  pull_request:
-    paths:
-      - 'packages/fang-protobuf/**'
-      - '.github/workflows/fang-protobuf.yml'
+  workflow_call:
   push:
     branches: [master]
     paths:
@@ -16,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: fang-protobuf-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+
+//! Optional UUIDv7 generation using the already-approved provider CSPRNG.
+//! The caller supplies the timestamp; no new clock or entropy source.
+mod entropy_fields;
+
+use fang_uuid::{Uuid, V7_MAX_UNIX_MS};
+use fang_tls_openssl::random_fill;
+use std::io;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { TimestampOutOfRange, EntropyUnavailable, Layout }
+
+/// Generate the random-field UUIDv7 profile for a caller-validated Unix
+/// millisecond timestamp. Each call obtains ten bytes from the provider
+/// and retains 74 disjoint bits. No monotonicity or uniqueness is guaranteed.
+pub fn generate_at(unix_ms: u64) -> Result<Uuid, Error> {
+    generate_with(unix_ms, random_fill)
+}
+
+// The test seam is private. Production supplies only the approved provider.
+fn generate_with(unix_ms: u64, fill: fn(&mut [u8]) -> io::Result<()>) -> Result<Uuid, Error> {
+    if unix_ms > V7_MAX_UNIX_MS { return Err(Error::TimestampOutOfRange); }
+    let mut random = [0u8; 10];
+    fill(&mut random).map_err(|_| Error::EntropyUnavailable)?;
+    let (rand_a, rand_b) = entropy_fields::unpack(random);
+    Uuid::from_v7_parts(unix_ms, rand_a, rand_b).map_err(|_| Error::Layout)
+}
+
+#[test]
+fn actual_provider_smoke() {
+    // Successful provider output is not printed. The RFC field structure is
+    // checked, not a purported statistical or collision-free guarantee.
+    for unix_ms in [0, 1_645_557_742_000, V7_MAX_UNIX_MS] {
+        let value = generate_at(unix_ms).unwrap();
+        assert_eq!(value.version(), Some(7));
+        assert_eq!(value.v7_timestamp_ms(), Some(unix_ms));
+        assert!(Uuid::parse_canonical(&value.format()).unwrap() == value);
+    }
+}
+
+#[test]
+fn explicit_rejection_and_failure_propagation() {
+    fn never(_output: &mut [u8]) -> io::Result<()> { panic!("entropy acquired for invalid timestamp"); }
+    fn partial_failure(output: &mut [u8]) -> io::Result<()> {
+        output[0] = 255;
+        Err(io::ErrorKind::Other.into())
+    }
+    assert_eq!(generate_with(V7_MAX_UNIX_MS + 1, never), Err(Error::TimestampOutOfRange));
+    assert_eq!(generate_with(123, partial_failure), Err(Error::EntropyUnavailable));
+}
+
+#[test]
+fn exact_projection_without_high_bit_leakage() {
+    fn sample(output: &mut [u8]) -> io::Result<()> {
+        // Six high bits are intentionally excluded: four in byte 0 and
+        // two in byte 2. The remaining fields match the RFC A.6 fixture.
+        assert_eq!(output.len(), 10);
+        output.copy_from_slice(&[0xfc, 0xc3, 0xd8, 0xc4, 0xdc, 0x0c, 0x0c, 0x07, 0x39, 0x8f]);
+        Ok(())
+    }
+    let value = generate_with(1_645_557_742_000, sample).unwrap();
+    assert_eq!(value.format(), *b"017f22e2-79b0-7cc3-98c4-dc0c0c07398f");
+}
+
+#[test]
+fn projection_retains_each_of_the_74_bits_in_its_own_field() {
+    assert_eq!(entropy_fields::unpack([0; 10]), (0, 0));
+    assert_eq!(entropy_fields::unpack([255; 10]), (4095, 4_611_686_018_427_387_903));
+    for octet in 0..10usize {
+        for bit in 0..8usize {
+            let mut input = [0u8; 10];
+            input[octet] = 1u8 << bit;
+            let (rand_a, rand_b) = entropy_fields::unpack(input);
+            if octet == 0 && bit < 4 {
+                assert_eq!((rand_a, rand_b), (1u16 << (8 + bit), 0));
+            } else if octet == 1 {
+                assert_eq!((rand_a, rand_b), (1u16 << bit, 0));
+            } else if (octet == 2 && bit >= 6) || octet == 0 {
+                assert_eq!((rand_a, rand_b), (0, 0));
+            } else {
+                assert_eq!((rand_a, rand_b), (0, 1u64 << (8 * (9 - octet) + bit)));
+            }
+        }
+    }
+}

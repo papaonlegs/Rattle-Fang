@@ -1,0 +1,29 @@
+#![dialect(Rattle)]
+
+#[total]
+pub(crate) fn token_size(n: usize) -> Option<usize>
+    ensures { result ≡ cond (ltb n 1) None (cond (leb n 8192) (Some n) None) }
+{
+    if n < 1 || n > 8192 { return None; }
+    Some(n)
+}
+
+#[total]
+pub(crate) fn skew_size(n: u64) -> Option<u64>
+    ensures { result ≡ cond (leb n 300) (Some n) None }
+{
+    if n > 300 { return None; }
+    Some(n)
+}
+
+// After now >= exp, an exact equality at the end of leeway is expired.
+#[total]
+pub(crate) fn expired_grace(delta: u64, skew: u64) -> bool
+    ensures { result ≡ ltb delta skew }
+{ delta < skew }
+
+// Used only for a not-before or issued-at time strictly after now.
+#[total]
+pub(crate) fn future_grace(delta: u64, skew: u64) -> bool
+    ensures { result ≡ leb delta skew }
+{ delta <= skew }

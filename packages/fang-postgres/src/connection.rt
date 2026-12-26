@@ -1,6 +1,6 @@
 use crate::accounting::{self, Budget};
 use crate::protocol::{authentication_ok, ready, Complete, Phase, Startup, StartupAction};
-use crate::{wire, Error, Parameter, QueryResult};
+use crate::{dml, wire, DmlPolicy, Error, Parameter, QueryResult};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -15,6 +15,52 @@ pub enum TransactionStatus { Idle, InTransaction, Failed }
 pub struct CommandResult {
     pub command: Vec<u8>,
     pub status: TransactionStatus,
+}
+
+/// Owned DML acknowledgement, published only after exact CommandComplete
+/// and ReadyForQuery. It is not a transaction commit acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmlResult {
+    pub affected_rows: u64,
+    pub status: TransactionStatus,
+}
+
+/// Synchronous typed operations for a caller-owned session or an exclusive
+/// pool lease. A generic repository borrows its caller's value mutably:
+/// query results own their data, and no method lends or takes a raw Session,
+/// transport, lease, or callback. This is not a trusted authentication trait;
+/// an application must choose its concrete implementation and SQL policy.
+///
+/// Use the strict command method with an explicit COMMIT tag and Idle state
+/// for acknowledged writes. The legacy inherent commit convenience method is
+/// deliberately not included. Session preserves a synchronized SQLSTATE;
+/// SessionLease conservatively closes the transport on any failed declared
+/// COMMIT, keeping the charge until the lease is released or dropped.
+pub trait SessionOperations {
+    fn transaction_status(&self) -> Option<TransactionStatus>;
+    fn query(&mut self, sql: &str, parameters: &[Parameter<'_>]) -> Result<QueryResult, Error>;
+    fn query_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration)
+        -> Result<QueryResult, Error>;
+    fn query_command_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        expected_tag: &[u8], expected_status: TransactionStatus, timeout: Duration) -> Result<CommandResult, Error>;
+    fn begin(&mut self) -> Result<(), Error>;
+    fn rollback(&mut self) -> Result<(), Error>;
+}
+
+/// Additive capability of a concrete method-only session that implements
+/// strict counted DML acknowledgement. Existing SessionOperations
+/// implementations do not implicitly gain this capability.
+pub trait CountedSessionOperations: SessionOperations {
+    fn query_dml_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        policy: DmlPolicy, expected_status: TransactionStatus, timeout: Duration) -> Result<DmlResult, Error>;
+}
+
+// Exact-tag calls retain their original tag check, while counted DML
+// checks the actual tag against its caller-declared grammar and range.
+#[derive(Clone, Copy)]
+enum CommandCheck<'a> {
+    Exact(&'a [u8]),
+    Dml(DmlPolicy),
 }
 
 fn io_error(error: io::Error) -> Error {
@@ -277,13 +323,79 @@ impl<T: Transport> Session<T> {
         }
         if space { return Err(Error::InvalidInput); }
         let deadline = Deadline::new(timeout)?;
-        let (answer, described_rows) = self.query_until(wire::request(sql, parameters), &deadline, Some(expected_tag))?;
+        let (answer, described_rows) = self.query_until(wire::request(sql, parameters), &deadline, Some(CommandCheck::Exact(expected_tag)))?;
         self.require_command(&answer, described_rows, expected_tag, expected_status)?;
         if let Err(reason) = deadline.remaining() {
             self.stream = None;
             return Err(reason);
         }
         Ok(CommandResult { command: answer.command, status: self.status })
+    }
+
+    /// Execute a trusted single INSERT/DELETE command. For INSERT, only
+    /// "INSERT 0 0" and "INSERT 0 1" are admitted. For DELETE, only a
+    /// canonical unsigned decimal count in the declared inclusive range.
+    /// No row descriptor (including zero columns) or row response is accepted.
+    /// A valid ordinary SQLSTATE may leave a synchronized session for explicit
+    /// rollback; a malformed/mismatched acknowledgement closes it.
+    /// Never replay an operation with unknown outcome.
+    pub fn query_dml_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        policy: DmlPolicy, expected_status: TransactionStatus, timeout: Duration) -> Result<DmlResult, Error>
+        ensures { self.new.timeout ≡ self.old.timeout }
+        ensures { specs.dml_valid policy ≡ false → (self.new ≡ self.old) × (result ≡ Err types.Error.InvalidInput) }
+        ensures { expected_status ≡ types.connection-TransactionStatus.Failed → (self.new ≡ self.old) × (result ≡ Err types.Error.InvalidInput) }
+        ensures {
+            elim result [
+                Ok answer ↦ (self.new.stream ≢ None) × (self.new.status ≡ expected_status)
+                    × (answer.status ≡ expected_status) × (answer.status ≢ types.connection-TransactionStatus.Failed)
+                    × (specs.dml_accepts policy answer.affected_rows ≡ true)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        if !dml::valid(policy) || !crate::protocol::command_success_status(expected_status) {
+            return Err(Error::InvalidInput);
+        }
+        let deadline = Deadline::new(timeout)?;
+        let (answer, described_rows) = self.query_until(wire::request(sql, parameters), &deadline, Some(CommandCheck::Dml(policy)))?;
+        let rows = self.require_dml(&answer, described_rows, policy, expected_status)?;
+        if let Err(reason) = deadline.remaining() {
+            self.stream = None;
+            return Err(reason);
+        }
+        Ok(DmlResult { affected_rows: rows, status: self.status })
+    }
+
+    // The typed count cannot outlive a NoData/ReadyForQuery mismatch. Keep
+    // this check separate from the decoder's early CommandComplete validation:
+    // neither phase may turn an incomplete/contradictory response into success.
+    fn require_dml(&mut self, answer: &QueryResult, described_rows: bool, policy: DmlPolicy,
+        expected_status: TransactionStatus) -> Result<u64, Error>
+        ensures { self.new.timeout ≡ self.old.timeout }
+        ensures {
+            elim result [
+                Ok rows ↦ (self.new ≡ self.old) × (self.new.stream ≢ None)
+                    × (self.new.status ≡ expected_status) × (described_rows ≡ false)
+                    × (length answer.now.columns ≡ 0) × (length answer.now.rows ≡ 0)
+                    × (expected_status ≢ types.connection-TransactionStatus.Failed)
+                    × (specs.dml_accepts policy rows ≡ true)
+                    × (specs.dml_parse policy answer.now.command ≡ Some rows)
+              | Err reason ↦ (self.new.stream ≡ None) × (reason ≡ types.Error.Protocol)
+            ]
+        }
+    {
+        if let Some(actual) = self.transaction_status() {
+            if crate::protocol::command_ack(described_rows, actual, expected_status)
+                && crate::protocol::command_success_status(expected_status)
+                && answer.rows.is_empty() && answer.columns.is_empty()
+            {
+                if let Some(rows) = dml::parse(policy, answer.command.as_slice()) {
+                    if dml::accepts(policy, rows) { return Ok(rows); }
+                }
+            }
+        }
+        self.stream = None;
+        Err(Error::Protocol)
     }
 
     // The shared decoder's terminal NoData discriminator is authoritative,
@@ -317,6 +429,20 @@ impl<T: Transport> Session<T> {
         Err(Error::Protocol)
     }
 
+    // A failed declared COMMIT cannot authorize pooled reuse, even if an
+    // ordinary SQLSTATE synchronized back to Idle. Keep the Session object
+    // in the lease (and thus the charge); only close its transport.
+    pub(crate) fn finish_leased_command(&mut self, commit: bool, succeeded: bool)
+        ensures { self.new.timeout ≡ self.old.timeout }
+        ensures { self.new.status ≡ self.old.status }
+        ensures { commit ≡ true → succeeded ≡ false → self.new.stream ≡ None }
+        ensures { (commit ≡ false ⊎ succeeded ≡ true) → self.new ≡ self.old }
+    {
+        if commit && !succeeded {
+            self.stream = None;
+        }
+    }
+
     // A synchronized query alone does not confirm a reset. Require NoData
     // (even a zero-column RowDescription is different) and the exact tag.
     pub(crate) fn discard_all(&mut self, deadline: &Deadline) -> Result<bool, Error> {
@@ -326,7 +452,7 @@ impl<T: Transport> Session<T> {
 
     // Take the transport only after successful local validation. Once taken,
     // an error can return a live session only to report a database error.
-    fn query_until(&mut self, request: Result<Vec<u8>, Error>, deadline: &Deadline, expected_command: Option<&[u8]>)
+    fn query_until(&mut self, request: Result<Vec<u8>, Error>, deadline: &Deadline, expected_command: Option<CommandCheck<'_>>)
         -> Result<(QueryResult, bool), Error>
         ensures { self.new.timeout ≡ self.old.timeout }
         ensures {
@@ -397,7 +523,35 @@ impl<T: Transport> Session<T> {
     }
 }
 
-fn cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8], expected_command: Option<&[u8]>)
+impl<T: Transport> SessionOperations for Session<T> {
+    fn transaction_status(&self) -> Option<TransactionStatus> { Session::transaction_status(self) }
+
+    fn query(&mut self, sql: &str, parameters: &[Parameter<'_>]) -> Result<QueryResult, Error> {
+        Session::query(self, sql, parameters)
+    }
+
+    fn query_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration)
+        -> Result<QueryResult, Error> {
+        Session::query_with_timeout(self, sql, parameters, timeout)
+    }
+
+    fn query_command_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        expected_tag: &[u8], expected_status: TransactionStatus, timeout: Duration) -> Result<CommandResult, Error> {
+        Session::query_command_with_timeout(self, sql, parameters, expected_tag, expected_status, timeout)
+    }
+
+    fn begin(&mut self) -> Result<(), Error> { Session::begin(self) }
+    fn rollback(&mut self) -> Result<(), Error> { Session::rollback(self) }
+}
+
+impl<T: Transport> CountedSessionOperations for Session<T> {
+    fn query_dml_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        policy: DmlPolicy, expected_status: TransactionStatus, timeout: Duration) -> Result<DmlResult, Error> {
+        Session::query_dml_with_timeout(self, sql, parameters, policy, expected_status, timeout)
+    }
+}
+
+fn cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8], expected_command: Option<CommandCheck<'_>>)
     -> Result<(QueryResult, Complete), Error> {
     deadline.write(stream, request)?;
     let mut result = QueryResult::new();
@@ -427,10 +581,18 @@ fn cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8], expe
                     }
                     b'C' => {
                         let command = wire::command(&body)?;
-                        if let Some(expected) = expected_command {
-                            if !crate::protocol::same_command_tag(command.as_slice(), expected) {
-                                return Err(Error::Protocol);
+                        match expected_command {
+                            Some(CommandCheck::Exact(expected)) => {
+                                if !crate::protocol::same_command_tag(command.as_slice(), expected) {
+                                    return Err(Error::Protocol);
+                                }
                             }
+                            Some(CommandCheck::Dml(policy)) => {
+                                if dml::parse(policy, command.as_slice()).is_none() {
+                                    return Err(Error::Protocol);
+                                }
+                            }
+                            None => (),
                         }
                         result.command = command;
                     }

@@ -82,6 +82,21 @@ jobs:
           test -s bazel-bin/secure_backend_test.verdict.axioms
           cat bazel-bin/secure_backend_test.verdict.axioms
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false --test_output=errors //:scram_test
+      - name: Verify the exact conditional scoped-lease proof chain
+        working-directory: packages/fang-postgres-secure
+        env:
+          PROVIDER: ${{ matrix.provider }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/fang-pg-secure-evidence"
+          mkdir "$dir"
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            "--@fang_openssl_backend//:mode=$PROVIDER" --sandbox_default_allow_network=false \
+            --output=jsonproto --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'outputs("(^|.*/)(secure_backend_test[.]verdict|secure_backend_test[.]crate[.](typing|theorem)|fang_postgres_secure[.](typing|theorem)|fang_postgres[.](typing|theorem)|checked_linux_logic|linux_logic[.]hashes|checked_logic|logic[.]hashes)$", deps(//:secure_backend_test))' > "$RUNNER_TEMP/fang-pg-secure-verdict.json"
+          python3 -I ../fang-postgres/tests/check_lease_verdict.py secure \
+            "$RUNNER_TEMP/fang-pg-secure-verdict.json" "$dir/verdict.json" bazel-bin/secure_backend_test.verdict.axioms
+          printf '%s\n' "$(git rev-parse HEAD)" "$RATTLE_COMMIT" "$PROVIDER" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$dir/provenance.txt"
       - name: Start isolated TLS and non-TLS PostgreSQL services
         env:
           POSTGRES_IMAGE: postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3
@@ -133,6 +148,13 @@ jobs:
           # The disposable TLS service alone has room for 128 held leases
           # plus the independent observer and reserved connections.
           timeout 240 ./bazel-bin/secure_backend_test "$dir/password-client" "$dir/ca.pem" "$dir/wrong.pem"
+      - name: Retain scrubbed conditional proof evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-pg-secure-proof-${{ matrix.provider }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fang-pg-secure-evidence
+          if-no-files-found: error
+          retention-days: 7
       - name: Remove disposable services and credentials
         if: always()
         run: |

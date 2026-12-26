@@ -1,6 +1,9 @@
 #![dialect(Rust)]
 
 //! Optional, explicit application-stage counters. No dependency from Fang.
+mod accumulator;
+
+use std::ptr;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -20,7 +23,9 @@ pub struct Meter {
     totals: Mutex<Totals>,
 }
 
-pub struct Sample {
+/// A single-use span bound to its live, nonzero-sized meter.
+pub struct Sample<'a> {
+    owner: &'a Meter,
     selected: bool,
     ticket: usize,
     start: Option<Instant>,
@@ -36,44 +41,158 @@ impl Meter {
 
     /// Select every sixteenth call, starting with the first.
     /// No clock reads happen for non-selected calls.
-    pub fn begin(&self) -> Sample {
-        let (selected, ticket) = {
+    pub fn begin(&self) -> Sample<'_> {
+        self.begin_with_clock(|| Instant::try_now().ok())
+    }
+
+    fn begin_with_clock<F: FnOnce() -> Option<Instant>>(&self, clock: F) -> Sample<'_> {
+        let (ticket, selected) = {
             let mut totals = self.totals.lock().unwrap();
             let ticket = totals.calls;
-            let selected = ticket % 16 == 0;
-            totals.calls = totals.calls.saturating_add(1);
-            if selected { totals.selected = totals.selected.saturating_add(1); }
-            (selected, ticket)
+            let selected = accumulator::admit(&mut *totals, usize::MAX);
+            (ticket, selected)
         };
-        Sample { selected, ticket, start: if selected { Instant::try_now().ok() } else { None } }
+        Sample { owner: self, selected, ticket, start: if selected { clock() } else { None } }
     }
 
-    /// Record the span before acquiring the aggregate lock.
+    /// Consume the sample. A different meter silently rejects it.
     /// Bytes are a caller-supplied logical buffer size, not allocator accounting.
-    pub fn finish(&self, sample: Sample, bytes: usize) {
-        if !sample.selected { return; }
-        self.finish_at(sample, bytes, Instant::try_now().ok());
+    pub fn finish(&self, sample: Sample<'_>, bytes: usize) {
+        self.try_finish(sample, bytes);
     }
 
-    fn finish_at(&self, sample: Sample, bytes: usize, end: Option<Instant>) {
-        if !sample.selected { return; }
-        let elapsed = match (sample.start, end) {
+    /// Like finish, but reports whether this meter accepted its own sample.
+    /// A foreign sample is consumed without reading the clock or changing totals.
+    pub fn try_finish(&self, sample: Sample<'_>, bytes: usize) -> bool {
+        self.finish_with_clock(sample, bytes, || Instant::try_now().ok())
+    }
+
+    // The isolated scope can use its existing endpoint for both meter and timeline.
+    fn finish_at(&self, sample: Sample<'_>, bytes: usize, end: Option<Instant>) -> bool {
+        self.finish_with_clock(sample, bytes, || end)
+    }
+
+    fn finish_with_clock<F: FnOnce() -> Option<Instant>>(
+        &self, sample: Sample<'_>, bytes: usize, clock: F,
+    ) -> bool {
+        if !accumulator::same_meter(ptr::from_ref(sample.owner), ptr::from_ref(self)) {
+            return false;
+        }
+        if !sample.selected { return true; }
+        let elapsed = match (sample.start, clock()) {
             (Some(start), Some(end)) => end.checked_duration_since(start),
             _ => None,
         };
         let mut totals = self.totals.lock().unwrap();
         if let Some(duration) = elapsed {
             let nanos = duration.as_nanos().min(usize::MAX as u128) as usize;
-            totals.measured = totals.measured.saturating_add(1);
-            totals.total_ns = totals.total_ns.saturating_add(nanos);
-            totals.max_ns = totals.max_ns.max(nanos);
-            totals.observed_bytes = totals.observed_bytes.saturating_add(bytes);
+            accumulator::measured(&mut *totals, nanos, bytes, usize::MAX);
         } else {
-            totals.missing_clock = totals.missing_clock.saturating_add(1);
+            accumulator::missing(&mut *totals, usize::MAX);
         }
+        true
     }
 
     pub fn totals(&self) -> Totals { *self.totals.lock().unwrap() }
+}
+
+#[cfg(test)]
+fn counts(t: Totals) -> [usize; 7] {
+    [t.calls, t.selected, t.measured, t.missing_clock, t.total_ns, t.max_ns, t.observed_bytes]
+}
+
+#[test]
+fn abandoned_and_foreign_spans_never_become_finishes() {
+    let source = Meter::new();
+    let other = Meter::new();
+    let source_sample = source.begin_with_clock(|| None);
+    let other_sample = other.begin_with_clock(|| None);
+    // Both first tickets are zero; ticket equality is not meter identity.
+    assert!(!other.finish_with_clock(source_sample, 100, || panic!("foreign clock")));
+    drop(other_sample);
+    assert_eq!(counts(source.totals()), [1, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(counts(other.totals()), [1, 1, 0, 0, 0, 0, 0]);
+}
+
+#[cfg(test)]
+fn finish_unit(meter: &Meter, sample: Sample<'_>) {
+    meter.finish(sample, 99)
+}
+
+#[test]
+fn public_finish_and_try_finish_share_rejection() {
+    let source = Meter::new();
+    let other = Meter::new();
+    finish_unit(&other, source.begin_with_clock(|| None));
+    assert!(!other.try_finish(source.begin_with_clock(|| panic!("unsampled start")), 99));
+    assert!(other.try_finish(other.begin_with_clock(|| None), 99));
+    assert_eq!(counts(source.totals()), [2, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(counts(other.totals()), [1, 1, 0, 1, 0, 0, 0]);
+}
+
+#[test]
+fn skipped_tickets_neither_read_clock_nor_change_finish_totals() {
+    let meter = Meter::new();
+    drop(meter.begin_with_clock(|| None));
+    for _ in 1..16 {
+        let sample = meter.begin_with_clock(|| panic!("unsampled start"));
+        assert!(meter.finish_with_clock(sample, usize::MAX, || panic!("unsampled end")));
+    }
+    let next = meter.begin_with_clock(|| None);
+    assert_eq!(next.ticket, 16);
+    assert!(meter.finish_with_clock(next, 99, || None));
+    assert_eq!(counts(meter.totals()), [17, 2, 0, 1, 0, 0, 0]);
+}
+
+#[test]
+fn measured_and_invalid_readings_have_disjoint_outcomes() {
+    // Derive both endpoints from one origin, not time spent waiting for the host.
+    let origin = Instant::try_now().unwrap();
+    let later = origin.checked_add(std::time::Duration::from_nanos(7)).unwrap();
+    let measured = Meter::new();
+    let sample = measured.begin_with_clock(|| Some(origin));
+    assert!(measured.finish_at(sample, 13, Some(later)));
+    assert_eq!(counts(measured.totals()), [1, 1, 1, 0, 7, 7, 13]);
+
+    let backwards = Meter::new();
+    let sample = backwards.begin_with_clock(|| Some(later));
+    assert!(backwards.finish_at(sample, 13, Some(origin)));
+    assert_eq!(counts(backwards.totals()), [1, 1, 0, 1, 0, 0, 0]);
+
+    let missing_end = Meter::new();
+    let sample = missing_end.begin_with_clock(|| Some(origin));
+    assert!(missing_end.finish_with_clock(sample, 13, || None));
+    assert_eq!(counts(missing_end.totals()), [1, 1, 0, 1, 0, 0, 0]);
+}
+
+#[test]
+fn saturation_never_wraps_or_selects_the_plateau() {
+    let cap = usize::MAX;
+    let meter = Meter::new();
+    {
+        let mut totals = meter.totals.lock().unwrap();
+        totals.calls = cap - 15;
+        totals.selected = cap;
+        totals.measured = cap;
+        totals.total_ns = cap - 2;
+        totals.max_ns = cap - 2;
+        totals.observed_bytes = cap - 1;
+    }
+    let origin = Instant::try_now().unwrap();
+    let sample = meter.begin_with_clock(|| Some(origin));
+    assert!(sample.selected);
+    let end = origin.checked_add(std::time::Duration::from_nanos(7)).unwrap();
+    assert!(meter.finish_with_clock(sample, 2, || Some(end)));
+    for _ in 0..17 {
+        let sample = meter.begin_with_clock(|| panic!("plateau start"));
+        assert!(meter.finish_with_clock(sample, 99, || panic!("plateau end")));
+    }
+    assert_eq!(counts(meter.totals()), [cap, cap, cap, 0, cap, cap - 2, cap]);
+    let missing = Meter::new();
+    missing.totals.lock().unwrap().missing_clock = cap;
+    let sample = missing.begin_with_clock(|| None);
+    assert!(missing.finish_with_clock(sample, 10, || None));
+    assert_eq!(counts(missing.totals()), [1, 1, 0, cap, 0, 0, 0]);
 }
 
 // A profile-local admission generation remains stable even if the kernel

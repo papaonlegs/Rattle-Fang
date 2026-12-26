@@ -11,8 +11,12 @@ from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌
 from Rattle.fang.types use MAX_STREAM_LIMIT
 from RattleGenerated.Prelude use None, Option, Some
 from native.Bool use leb, ltb
+from native.List use length
+from Rattle.fang.types use hpack-Header
 from std.Bool use Bool, cond, false, true
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from Rattle.core.specs.Text.Str use SameButCase
 pub use Rattle.fang.specs.Edges as edges
 pub use Rattle.fang.specs.FieldLines as field_lines
 pub use Rattle.fang.specs.Framing as framing
@@ -44,3 +48,41 @@ declared_length (byte ∷ rest) = capped_decimal (MAX_STREAM_LIMIT + 1) 0 (byte 
 abbrev pub port : List ℕ → Bool
 port [] = false
 port (b ∷ rest) = cond (all_digits (b ∷ rest)) (leb (decimal 0 (b ∷ rest)) 65535) false
+
+-- Charge the actual stored fields in their oldest-first order.
+abbrev pub hpack_sum {ℓ} : {A : Type ℓ} → (A → ℕ) → List A → ℕ
+hpack_sum _ [] = 0
+hpack_sum width (field ∷ rest) = width field + hpack_sum width rest
+
+abbrev pub hpack_width : hpack-Header → ℕ
+hpack_width field = length field.name + length field.value + 32
+
+-- Stop at the first fitting suffix; this rules out evicting an extra entry.
+abbrev pub hpack_trim : (budget used : ℕ) → List hpack-Header → List hpack-Header
+hpack_trim _ _ [] = []
+hpack_trim budget used (oldest ∷ newer) = cond (leb used budget) (oldest ∷ newer)
+    (hpack_trim budget (used - hpack_width oldest) newer)
+
+-- Fold fragments in arrival order, with or without an existing prefix.
+abbrev pub hpack_buffered : List ℕ → List (List ℕ) → List ℕ
+hpack_buffered prefix [] = prefix
+hpack_buffered prefix (piece ∷ rest) = hpack_buffered (prefix ++ piece) rest
+
+abbrev pub hpack_join : List (List ℕ) → List ℕ
+hpack_join [] = []
+hpack_join (piece ∷ rest) = piece ++ hpack_join rest
+
+-- Case-insensitive equality is the pinned byte-slice operation's own relation.
+-- The four wire names are authorization, proxy-authorization, cookie and set-cookie.
+abbrev pub hpack_sensitive : List ℕ → Type 0
+hpack_sensitive name =
+    SameButCase name [ 97, 117, 116, 104, 111, 114, 105, 122, 97, 116, 105, 111, 110 ]
+    ⊎ SameButCase name [ 112, 114, 111, 120, 121, 45, 97, 117, 116, 104, 111, 114, 105, 122, 97, 116, 105, 111, 110 ]
+    ⊎ SameButCase name [ 99, 111, 111, 107, 105, 101 ]
+    ⊎ SameButCase name [ 115, 101, 116, 45, 99, 111, 111, 107, 105, 101 ]
+
+-- Wire prefix followed, when saturated, by one continuation octet.
+abbrev pub hpack_literal_prefix : ℕ → Bool → List ℕ
+hpack_literal_prefix index sensitive =
+    let first = min index 15 + cond sensitive 16 0 in
+    cond (ltb index 15) [ first ] [ first, index - 15 ]

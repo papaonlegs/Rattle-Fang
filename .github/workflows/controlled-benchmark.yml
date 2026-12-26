@@ -65,7 +65,8 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mkdir -p "$RUNNER_TEMP/controlled-output" "$RUNNER_TEMP/controlled-bin"
-          python3 -I -m unittest discover -s benchmarks -p 'test_[cr]*.py'
+          python3 -I -m unittest discover -s benchmarks -p 'test_[cr][ou]*.py'
+          bash scripts/test-rss-diagnostic.sh
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56

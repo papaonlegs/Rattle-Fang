@@ -1,0 +1,70 @@
+#![dialect(Rust)]
+
+// Compact JWS uses unpadded URL-safe encoding. This module is a codec, not
+// a cryptographic primitive. Reject unused tail bits instead of aliasing bytes.
+use crate::Error;
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn sextet(c: u8) -> Result<u8, Error> {
+    match c {
+        b'A'..=b'Z' => Ok(c - b'A'),
+        b'a'..=b'z' => Ok(c - b'a' + 26),
+        b'0'..=b'9' => Ok(c - b'0' + 52),
+        b'-' => Ok(62),
+        b'_' => Ok(63),
+        _ => Err(Error::Encoding),
+    }
+}
+
+pub(crate) fn decode(src: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error> {
+    // All callers establish the overall token bound first.
+    if src.is_empty() || src.len() > crate::MAX_TOKEN_BYTES { return Err(Error::Encoding); }
+    let rest = src.len() % 4;
+    if rest == 1 { return Err(Error::Encoding); }
+    let bytes = (src.len() / 4) * 3 + if rest == 0 { 0 } else { rest - 1 };
+    if bytes > max_bytes { return Err(Error::Limit); }
+    let mut out = Vec::with_capacity(bytes);
+    let mut i = 0;
+    while i + 4 <= src.len() {
+        let a = sextet(src[i])?; let b = sextet(src[i+1])?;
+        let c = sextet(src[i+2])?; let d = sextet(src[i+3])?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+        i += 4;
+    }
+    if rest != 0 {
+        let a = sextet(src[i])?; let b = sextet(src[i+1])?;
+        if rest == 2 && b & 15 != 0 { return Err(Error::Encoding); }
+        out.push((a << 2) | (b >> 4));
+        if rest == 3 {
+            let c = sextet(src[i+2])?;
+            if c & 3 != 0 { return Err(Error::Encoding); }
+            out.push((b << 4) | (c >> 2));
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn append_encoded(src: &[u8], out: &mut Vec<u8>) {
+    let mut i = 0;
+    while i + 3 <= src.len() {
+        let (a,b,c) = (src[i],src[i+1],src[i+2]);
+        out.push(ALPHABET[(a >> 2) as usize]);
+        out.push(ALPHABET[(((a & 3) << 4) | (b >> 4)) as usize]);
+        out.push(ALPHABET[(((b & 15) << 2) | (c >> 6)) as usize]);
+        out.push(ALPHABET[(c & 63) as usize]);
+        i += 3;
+    }
+    if i < src.len() {
+        let a = src[i];
+        out.push(ALPHABET[(a >> 2) as usize]);
+        if i+1 == src.len() {
+            out.push(ALPHABET[((a & 3) << 4) as usize]);
+        } else {
+            let b = src[i+1];
+            out.push(ALPHABET[(((a & 3) << 4) | (b >> 4)) as usize]);
+            out.push(ALPHABET[((b & 15) << 2) as usize]);
+        }
+    }
+}

@@ -1,0 +1,54 @@
+#![dialect(Rattle)]
+
+// HTTP/1 shared owner only. The independent HTTP/2 owner reads raw reports
+// with readiness::wait_for and is not constrained by this allocation.
+pub(super) const MAX_SLOTS: usize = 2048;
+pub(super) const EXHAUSTED: u32 = 4294967295;
+
+/// Advance a live turn without wrapping. The terminal value is absorbing and
+/// cannot be published, claimed, or returned to the free slot list.
+#[total]
+pub(super) fn advance(turn: u32) -> u32
+    ensures next {
+        result ≡ cond (ltb turn 4294967295) (turn + 1) turn
+    }
+{
+    if turn == EXHAUSTED { return turn; }
+    turn + 1
+}
+
+/// Encode a socket or deferred-source registration, in the existing layout.
+/// The two readiness marker bits are clear. A terminal generation is never
+/// encoded, so every emitted token is strictly below the reserved bell.
+#[total]
+pub(super) fn pack(index: usize, turn: u32, deferred: bool) -> Option<u64>
+    ensures encoding {
+        result ≡ cond (ltb index 2048)
+            (cond (ltb turn 4294967295)
+                (Some (turn * 4294967296 + index + cond deferred 2147483648 0)) None)
+            None
+    }
+    ensures bounds {
+        elim result [
+            None ↦ ⊤
+          | Some encoded ↦ encoded ≤ 18446744067267102719
+        ]
+    }
+{
+    if index >= MAX_SLOTS { return None; }
+    if turn == EXHAUSTED { return None; }
+    let source = if deferred { 2147483648u64 } else { 0u64 };
+    Some(((turn as u128) * 4294967296 + index as u128 + source as u128) as u64)
+}
+
+/// Only a live and equal extracted turn can reach the locked lease transfer.
+#[total]
+pub(super) fn same_turn(current: u32, reported: u32) -> bool
+    ensures match_turn {
+        result ≡ cond (ltb current 4294967295)
+            (cond (ltb current reported) false (leb current reported)) false
+    }
+{
+    if current == EXHAUSTED { return false; }
+    current == reported
+}

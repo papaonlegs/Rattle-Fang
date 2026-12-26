@@ -1,0 +1,198 @@
+#![dialect(Rust)]
+
+// Issuer-owned move-only permits for the existing HTTP/1 suspended/upgrade
+// allowance. This lock is used only by the two extra-owner paths.
+use std::sync::{Arc, Mutex};
+mod extra_policy;
+
+pub(super) const MAX_EXTRA: usize = extra_policy::MAX_EXTRA;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind { Deferred, Upgrade }
+
+struct Counts {
+    deferred: usize,
+    upgrades: usize,
+    failed: bool,
+}
+
+impl Counts {
+    fn new() -> Self { Self { deferred: 0, upgrades: 0, failed: false } }
+
+    fn reserve(&mut self, kind: Kind, limit: usize, allow: bool) -> bool {
+        if self.failed { return false; }
+        let next = match kind {
+            Kind::Deferred => extra_policy::reserve(self.deferred, self.upgrades, limit, allow),
+            Kind::Upgrade => extra_policy::reserve(self.upgrades, self.deferred, limit, allow),
+        };
+        let Some(next) = next else { return false; };
+        match kind {
+            Kind::Deferred => self.deferred = next,
+            Kind::Upgrade => self.upgrades = next,
+        }
+        true
+    }
+
+    fn refund(&mut self, kind: Kind) -> bool {
+        if self.failed { return false; }
+        let next = match kind {
+            Kind::Deferred => extra_policy::refund(self.deferred, self.upgrades),
+            Kind::Upgrade => extra_policy::refund(self.upgrades, self.deferred),
+        };
+        let Some(next) = next else {
+            // An impossible mismatch is not repaired by guessing which
+            // owner returned. Close this allowance to further reservation.
+            self.failed = true;
+            return false;
+        };
+        match kind {
+            Kind::Deferred => self.deferred = next,
+            Kind::Upgrade => self.upgrades = next,
+        }
+        true
+    }
+}
+
+/// One issuing ledger for both kinds, shared only by its own permit owners.
+pub(super) struct ExtraBudget { ledger: Arc<Mutex<Counts>> }
+
+impl ExtraBudget {
+    pub(super) fn new() -> Self { Self { ledger: Arc::new(Mutex::new(Counts::new())) } }
+
+    pub(super) fn reserve<F: FnOnce() -> bool>(&self, kind: Kind, limit: usize, allow: F) -> Option<ExtraPermit> {
+        let Ok(mut counts) = self.ledger.lock() else { return None; };
+        if !counts.reserve(kind, limit, allow()) { return None; }
+        Some(ExtraPermit { ledger: Some(self.ledger.clone()), kind })
+    }
+
+    #[cfg(test)]
+    pub(super) fn counts(&self) -> (usize, usize, bool) {
+        let counts = self.ledger.lock().unwrap();
+        (counts.deferred, counts.upgrades, counts.failed)
+    }
+}
+
+/// No Clone or Copy. The original issuer (not a caller-supplied pool) owns
+/// the refund. A forgotten permit remains charged. A failed refund closes
+/// the ledger or leaves an already poisoned mutex inaccessible.
+pub(super) struct ExtraPermit {
+    ledger: Option<Arc<Mutex<Counts>>>,
+    kind: Kind,
+}
+
+impl ExtraPermit {
+    pub(super) fn is_kind(&self, kind: Kind) -> bool { self.kind == kind && self.ledger.is_some() }
+
+    /// Consume the charge at a deliberate lifecycle boundary. Later Drop is
+    /// inert. If this fails, the callback must not run.
+    pub(super) fn return_charge(&mut self) -> bool {
+        let Some(ledger) = self.ledger.take() else { return false; };
+        let Ok(mut counts) = ledger.lock() else { return false; };
+        counts.refund(self.kind)
+    }
+}
+
+impl Drop for ExtraPermit {
+    fn drop(&mut self) {
+        if self.ledger.is_some() { let _ = self.return_charge(); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    #[test]
+    fn scalar_and_mixed_admission_exact_bounds() {
+        for selected in 0..5usize {
+            for other in 0..5usize {
+                for limit in 0..5usize {
+                    for allow in [false, true] {
+                        let expected = if allow && selected + other < limit { Some(selected + 1) } else { None };
+                        assert_eq!(extra_policy::reserve(selected, other, limit, allow), expected);
+                    }
+                }
+                let expected = if selected == 0 { None } else { Some(selected - 1) };
+                assert_eq!(extra_policy::refund(selected, other), expected);
+            }
+        }
+        assert_eq!(extra_policy::reserve(0, 0, 1025, true), None);
+        assert_eq!(extra_policy::reserve(usize::MAX, usize::MAX, 1024, true), None);
+        assert_eq!(extra_policy::reserve(1023, 0, 1024, true), Some(1024));
+        assert_eq!(extra_policy::reserve(512, 512, 1024, true), None);
+        assert_eq!(extra_policy::refund(1, 1024), None);
+        assert_eq!(extra_policy::refund(1024, 0), Some(1023));
+        assert_eq!(extra_policy::refund(0, 1024), None);
+
+        let budget = ExtraBudget::new();
+        let defer = budget.reserve(Kind::Deferred, 2, || true).unwrap();
+        // Different selected caps still constrain the aggregate, not just
+        // one counter. Real fixed server configurations use equal caps.
+        assert!(budget.reserve(Kind::Upgrade, 1, || true).is_none());
+        let upgrade = budget.reserve(Kind::Upgrade, 2, || true).unwrap();
+        assert_eq!(budget.counts(), (1, 1, false));
+        assert!(budget.reserve(Kind::Deferred, 2, || true).is_none());
+        drop(defer);
+        assert_eq!(budget.counts(), (0, 1, false));
+        drop(upgrade);
+        assert_eq!(budget.counts(), (0, 0, false));
+        assert!(budget.reserve(Kind::Deferred, 1, || false).is_none());
+    }
+
+    #[test]
+    fn exact_issuer_move_and_forget_fail_closed() {
+        let a = ExtraBudget::new();
+        let b = ExtraBudget::new();
+        let permit = a.reserve(Kind::Deferred, 1, || true).unwrap();
+        let other = b.reserve(Kind::Deferred, 1, || true).unwrap();
+        let mut moved = permit;
+        assert!(moved.is_kind(Kind::Deferred));
+        assert!(moved.return_charge());
+        assert!(!moved.return_charge());
+        drop(moved);
+        assert_eq!(a.counts(), (0, 0, false));
+        assert_eq!(b.counts(), (1, 0, false));
+        drop(other);
+        let forgotten = a.reserve(Kind::Upgrade, 1, || true).unwrap();
+        // Intentionally leak the charge, not a credential or socket.
+        std::mem::forget(forgotten);
+        assert!(a.reserve(Kind::Deferred, 1, || true).is_none());
+        assert_eq!(a.counts(), (0, 1, false));
+
+        let mut counts = Counts::new();
+        assert!(!counts.refund(Kind::Upgrade));
+        assert!(!counts.reserve(Kind::Deferred, 1, true));
+        assert!(counts.failed);
+    }
+
+    #[test]
+    fn concurrent_mixed_kind_last_allowance_has_one_owner() {
+        let issuer = ExtraBudget::new();
+        let start = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let deferred = scope.spawn(|| {
+                crate::server::wait_for_test_flag(&start);
+                issuer.reserve(Kind::Deferred, 1, || true)
+            });
+            let upgrade = scope.spawn(|| {
+                crate::server::wait_for_test_flag(&start);
+                issuer.reserve(Kind::Upgrade, 1, || true)
+            });
+            start.store(true, Ordering::Release);
+            let one = deferred.join().unwrap();
+            let two = upgrade.join().unwrap();
+            // The first returned permit stays charged while both complete.
+            assert_ne!(one.is_some(), two.is_some());
+            let (deferred, upgraded, failed) = issuer.counts();
+            assert_eq!(deferred + upgraded, 1);
+            assert!(!failed);
+            drop(one);
+            drop(two);
+        });
+        assert_eq!(issuer.counts(), (0, 0, false));
+        assert!(issuer.reserve(Kind::Deferred, 1, || true).is_some());
+        assert!(issuer.reserve(Kind::Upgrade, 1, || true).is_some());
+    }
+}
