@@ -1,14 +1,23 @@
-load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "fang_prof",
     deps = ["@rattle//library/std"],
 )
 
+rattle_test(
+    name = "meter_test",
+    crate = ":fang_prof",
+    fallback = False,
+)
+
 rattle_binary(
     name = "profile_fixture",
     root = "fixture.rt",
     srcs = ["fixture.rt"],
+    # The accumulator proof tactics belong to the library, not the consumer.
+    proofs = [],
     deps = [":fang_prof", "@fang//:fang", "@rattle//library/std"],
     o3 = True,
+    fallback = False,
 )

@@ -1,0 +1,13 @@
+#![dialect(Rust)]
+
+// CI-only process. Its separate native initializer creates a real provider
+// DRBG fetch failure before this public adapter call. No test FFI here.
+use fang_uuid::V7_MAX_UNIX_MS;
+use fang_uuid_random::{Error, generate_at};
+
+fn main() {
+    // Only static assertions: unexpected success must not print an ID.
+    assert!(matches!(generate_at(V7_MAX_UNIX_MS + 1), Err(Error::TimestampOutOfRange)));
+    assert!(matches!(generate_at(123), Err(Error::EntropyUnavailable)));
+    println!("CI public UUIDv7 real provider failure returned EntropyUnavailable with no ID");
+}

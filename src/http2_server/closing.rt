@@ -1,0 +1,13 @@
+#![dialect(Rattle)]
+
+/// How many bytes a closing connection may still drop, after `received` more. None ends it: at the deadline, or when
+/// nothing would be left.
+#[total]
+pub(super) fn rest(left: usize, received: usize, elapsed_millis: u64, limit_millis: u64) -> Option<usize>
+    ensures {
+        result ≡ cond (ltb elapsed_millis limit_millis) (cond (ltb received left) (Some (left - received)) None) None
+    }
+{
+    if elapsed_millis >= limit_millis || received >= left { return None; }
+    Some(left - received)
+}

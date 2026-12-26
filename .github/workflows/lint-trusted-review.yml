@@ -18,6 +18,11 @@ on:
         description: Exact current PR head commit
         required: true
         type: string
+      cold:
+        description: Build without restoring the shared standard proof cache (default for manual full review)
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -49,16 +54,35 @@ jobs:
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
-      - name: Build only the reviewed default-branch native tool
+      - name: Verify the exact trusted standard-cache scope and cold tool witness
+        id: cache_policy
         if: steps.plan.outputs.native == 'true'
-        working-directory: tools/rattle-lint
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_CACHE_KEY: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+          CACHE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.cold && 'cold' || 'warm' }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:rattle_lint_cli
-          test ! -s bazel-bin/rattle_lint_cli.verdict.axioms
+          python3 -I scripts/ci-standard-proof-cache.py select --kind lint --mode "$CACHE_MODE" \
+            --out "$RUNNER_TEMP/lint-trusted/cache-policy.json"
+      - name: Read-only restore of the exact reviewed master standard proof cache
+        id: standard_cache
+        if: steps.plan.outputs.native == 'true' && steps.cache_policy.outputs.use_cache == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Build only the reviewed default-branch native tool
+        if: steps.plan.outputs.native == 'true'
+        env:
+          CACHE_HIT: ${{ steps.standard_cache.outputs.cache-hit }}
+          CACHE_PRIMARY_KEY: ${{ steps.standard_cache.outputs.cache-primary-key }}
+          CACHE_MATCHED_KEY: ${{ steps.standard_cache.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/ci-standard-proof-cache.py lint-build \
+            --policy "$RUNNER_TEMP/lint-trusted/cache-policy.json" \
+            --out "$RUNNER_TEMP/lint-trusted/native-cache-build.json"
       - name: Compare selected inert regular blobs and revalidate the live pair
         env:
           GH_TOKEN: ${{ github.token }}

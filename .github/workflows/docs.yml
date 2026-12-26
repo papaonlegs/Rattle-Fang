@@ -26,6 +26,10 @@ jobs:
         run: python3 -I scripts/test-check-docs.py
       - name: Check CI change classification fixtures
         run: python3 -I scripts/test-classify-ci-changes.py
+      - name: Check exact affected codec and optional dependency fixtures
+        run: python3 -I scripts/test-ci-impact.py
+      - name: Check trusted cache policy and graph fixtures without credentials
+        run: python3 -I scripts/ci-standard-proof-cache.py fixtures
       - name: Check source package version fixtures
         run: python3 -I scripts/test-package-source.py
       - name: Check changelog structure fixtures

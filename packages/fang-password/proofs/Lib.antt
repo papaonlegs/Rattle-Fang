@@ -9,3 +9,12 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as policy-release-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as policy-salt_tail-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as policy-tag_tail-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as policy-base64_digit-default_tactic
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as queue_policy-slot_limit-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as queue_policy-valid_budget-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as queue_policy-queue_room-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as queue_policy-pending_total-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as queue_policy-charge-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as queue_policy-refund-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as queue_policy-next_generation-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as queue_policy-same_generation-default_tactic

@@ -2,6 +2,7 @@
 
 import argparse
 import collections
+import html
 import json
 import os
 import re
@@ -103,6 +104,29 @@ def ledger(report, inventory, mode):
     if observed != set(expected):
         raise ValueError(f"missing cases: {sorted(set(expected) - observed)!r}")
     return sorted(records, key=lambda case: case["id"])
+
+
+def unreadable(report, inventory, error):
+    """Name the cases whose text makes a report unreadable, for the log. h2spec copies frame bytes into its XML
+    unescaped: control characters, which XML doesn't allow, or markup, which the parser's error points to. The report
+    stays as h2spec wrote it, and it fails."""
+    known = {(case["suite"], case["description"]): case["id"] for case in inventory}
+    lines = report.read_bytes().split(b"\n")
+    bad = {number for number, line in enumerate(lines) if re.search(rb"[\0-\x08\x0b\x0c\x0e-\x1f]", line)}
+    bad.add(error.position[0] - 1)
+    found, start, name = [], 0, None
+    for number, line in enumerate(lines):
+        opened = re.search(rb'<testcase package="([^"]*)" classname="([^"]*)"', line)
+        if opened:
+            start, name = number, known.get(tuple(html.unescape(text.decode(errors="replace")) for text in opened.groups()))
+        if name is not None and b"</testcase>" in line:
+            if any(start <= wrong <= number for wrong in bad):
+                found.append({"case": name, "line": start + 1, "text": ascii(b"\n".join(lines[start:number + 1])[:2000])})
+            name = None
+    if not found:
+        line = error.position[0]
+        found.append({"case": None, "line": line, "text": ascii(b"".join(lines[line - 1:line])[:2000])})
+    return found
 
 
 # Independent RFC 9113 controls, no HTTP/2/HPACK client dependency.
@@ -410,6 +434,10 @@ def main():
         except (OSError, ET.ParseError, TypeError, ValueError) as exc:
             result["report_error"] = str(exc)
             print(f"{mode} incomplete report: {exc}", flush=True)
+            if isinstance(exc, ET.ParseError):
+                result["unreadable"] = unreadable(report, inventory, exc)
+                for place in result["unreadable"]:
+                    print(f"{mode} unreadable: {place['case'] or 'no known case'} at line {place['line']}: {place['text']}", flush=True)
             success = False
         success &= result["fixture_exit"] == 0 and result["error"] is None
         all_results.append(result)

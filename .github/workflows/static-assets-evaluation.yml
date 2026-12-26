@@ -1,0 +1,92 @@
+name: Embedded static assets evaluation
+
+on:
+  pull_request:
+    paths:
+      - 'tools/fang-assets/**'
+      - 'tests/static-assets/**'
+      - '.github/workflows/static-assets-evaluation.yml'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+      - 'BUILD.bazel'
+      - 'src/lib.rt'
+      - 'src/app.rt'
+      - 'src/mime.rt'
+      - 'src/protocol.rt'
+      - 'src/protocol/**'
+      - 'src/routing.rt'
+      - 'src/server.rt'
+      - 'proofs/**'
+      - 'specs/**'
+  push:
+    branches: [master]
+    paths:
+      - 'tools/fang-assets/**'
+      - 'tests/static-assets/**'
+      - '.github/workflows/static-assets-evaluation.yml'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+      - 'BUILD.bazel'
+      - 'src/lib.rt'
+      - 'src/app.rt'
+      - 'src/mime.rt'
+      - 'src/protocol.rt'
+      - 'src/protocol/**'
+      - 'src/routing.rt'
+      - 'src/server.rt'
+      - 'proofs/**'
+      - 'specs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: embedded-static-assets-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Generate and verify independent embedded consumer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Finite build-only generation controls
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          python3 -I tools/fang-assets/test_generate.py
+          python3 -I tests/static-assets/ci/observe.py
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard-only master proof cache for dependency prewarm
+        id: standard
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Compare exact proof-enabled application profiles and actual wire behavior
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          STANDARD_CACHE_HIT: ${{ steps.standard.outputs.cache-hit }}
+          STANDARD_CACHE_PRIMARY: ${{ steps.standard.outputs.cache-primary-key }}
+          STANDARD_CACHE_MATCHED: ${{ steps.standard.outputs.cache-matched-key }}
+        run: python3 -I tests/static-assets/ci/experiment.py
+      - name: Retain scoped build, graph, executable and wire measurements
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: embedded-static-assets-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fang-static-assets/evidence/
+          if-no-files-found: error
+          retention-days: 30

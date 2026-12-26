@@ -1,6 +1,6 @@
 #![dialect(Rattle)]
 
-use crate::{LEGACY_TOKEN_BYTES, API_TOKEN_BYTES};
+use crate::{LEGACY_TOKEN_BYTES, API_TOKEN_BYTES, LEGACY_MAC_DOMAIN_BYTES};
 
 #[total]
 pub(crate) fn legacy_size(n: usize) -> Option<usize>
@@ -44,4 +44,14 @@ pub(crate) fn decode_symbol(byte: u8) -> Option<u8>
     if byte == 45 { return Some(62); }
     if byte == 95 { return Some(63); }
     None
+}
+
+#[total]
+pub(crate) fn legacy_mac_wire_offset(i: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (ltb i 32) (Some (28 + i)) None
+    }
+{
+    if i >= LEGACY_TOKEN_BYTES { return None; }
+    Some(LEGACY_MAC_DOMAIN_BYTES + i)
 }

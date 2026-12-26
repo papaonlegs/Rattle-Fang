@@ -1,0 +1,7 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as policy-token_size-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as policy-skew_size-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as policy-expired_grace-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as policy-future_grace-default_tactic

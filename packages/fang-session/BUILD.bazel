@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_session",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(name = "session_test", crate = ":fang_session", fallback = False)

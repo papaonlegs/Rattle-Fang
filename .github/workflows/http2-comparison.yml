@@ -1,0 +1,186 @@
+name: Fang HTTP/2 comparison
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Full commit hash of the base
+        type: string
+        required: true
+      head:
+        description: Full commit hash of the head
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  http2:
+    name: HTTP/2 comparison
+    # The label is an explicit request, and another label does not start this job. The concurrency group
+    # belongs to the job, so that a run that skips it leaves a running comparison alone.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (contains(github.event.pull_request.labels.*.name, 'benchmark-http2') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'benchmark-http2'))
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Only the harness comes from here. On a pull request this is its merge with the base branch, like this
+      # workflow, so the harness is there even if the branch is older. Only the library comes from BASE and CANDIDATE.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the harness checkout and test it
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/h2-output" "$RUNNER_TEMP/h2-bin"
+          python3 -I -m unittest discover -s benchmarks -p 'test_h2*.py'
+      - name: Take the pair of the pull request or the dispatch
+        env:
+          EVENT_BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
+          EVENT_HEAD: ${{ inputs.head || github.event.pull_request.head.sha }}
+          SOURCE: ${{ github.event_name == 'pull_request' && 'pull request' || 'dispatch' }}
+        run: |
+          # Only hashes may reach the environment of the later steps.
+          if ! [[ "$EVENT_BASE" =~ ^[0-9a-f]{40}$ && "$EVENT_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Use full lowercase commit hashes."
+            exit 1
+          fi
+          {
+            echo "BASE=$EVENT_BASE"
+            echo "CANDIDATE=$EVENT_HEAD"
+            echo "PAIR_SOURCE=$SOURCE"
+          } >> "$GITHUB_ENV"
+      - name: Require two different full commit hashes
+        run: |
+          for revision in "$BASE" "$CANDIDATE"; do
+            if ! [[ "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Use full lowercase commit hashes."
+              exit 1
+            fi
+          done
+          if [[ "$BASE" == "$CANDIDATE" ]]; then
+            echo "::error::Base and head must differ."
+            exit 1
+          fi
+          echo "pair source=$PAIR_SOURCE" >> "$RUNNER_TEMP/h2-output/provenance.txt"
+          echo "Base \`$BASE\`, head \`$CANDIDATE\`, from: $PAIR_SOURCE." >> "$GITHUB_STEP_SUMMARY"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore the standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      # Without restored proofs, the second build below still reuses those that the first one checked.
+      - name: Let Bazel reuse checked proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build the proof-enabled O3 server against both commits
+        run: |
+          log="$RUNNER_TEMP/h2-output/fang-build.log"
+          # A failure exits inside the redirected block, so print the log to the step's own output.
+          exec 3>&1
+          trap 'cat "$log" >&3' EXIT
+          {
+            tree="$RUNNER_TEMP/revision"
+            git worktree add --detach "$tree" HEAD
+            for build in base head; do
+              if [[ "$build" == base ]]; then revision="$BASE"; else revision="$CANDIDATE"; fi
+              git fetch --no-tags --depth=1 origin "$revision"
+              test "$(git rev-parse "$revision^{commit}")" = "$revision"
+              echo "$build tree=$(git rev-parse "$revision^{tree}")" | tee -a "$RUNNER_TEMP/h2-output/provenance.txt"
+              git -C "$tree" checkout --detach "$revision"
+              test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
+              test -z "$(git -C "$tree" status --porcelain --untracked-files=all)"
+              (
+                # The server source is the harness's own and the same for both. Only the Fang library comes from the
+                # revision, whose tree is not changed: an older commit does not have this target.
+                cd benchmarks
+                test "$(cat .bazelversion)" = "$(cat "$tree/.bazelversion")"
+                test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+                # Both libraries lie at the same path, one after the other. An output base for each keeps the second
+                # build from seeing outputs of the first. The disk cache finds results by the content of their inputs.
+                bazel=(bazel --batch "--output_base=$RUNNER_TEMP/h2-bazel/$revision")
+                overrides=("--override_module=rattle=$RATTLE_WORKSPACE" "--override_module=fang=$tree")
+                # Stop here if the module file's own path for Fang won, because both servers would be the harness's.
+                "${bazel[@]}" mod show_repo "${overrides[@]}" @fang | tee "$RUNNER_TEMP/h2-output/$revision-fang.txt"
+                grep -qF "\"$tree\"" "$RUNNER_TEMP/h2-output/$revision-fang.txt"
+                options=("${overrides[@]}" --sandbox_default_allow_network=false)
+                echo "$build bazel options=${options[*]}" | tee -a "$RUNNER_TEMP/h2-output/provenance.txt"
+                "${bazel[@]}" build "${options[@]}" //:h2_server
+                # The action that proves and links this server may not fall back to a weaker build or assume an axiom.
+                # Of its graph, one line with the count and digest of its arguments is kept.
+                "${bazel[@]}" aquery "${options[@]}" --output=jsonproto --include_commandline=true \
+                  --include_artifacts=true --include_param_files=true 'mnemonic("RattleVerdict", //:h2_server)' \
+                  > "$RUNNER_TEMP/h2-verdict.json"
+                verdict=$(python3 -I h2_pair.py verdict "$RUNNER_TEMP/h2-verdict.json")
+                rm "$RUNNER_TEMP/h2-verdict.json"
+                echo "$build verdict=$verdict" | tee -a "$RUNNER_TEMP/h2-output/provenance.txt"
+                test ! -e bazel-bin/h2_server.verdict.axioms
+                test ! -L bazel-bin/h2_server.verdict.axioms
+                install -m 755 bazel-bin/h2_server "$RUNNER_TEMP/h2-bin/$revision"
+              )
+            done
+            sha256sum benchmarks/h2_server.rt benchmarks/BUILD.bazel "$RUNNER_TEMP/h2-bin/"*
+          } > "$log" 2>&1
+      - name: Run the balanced samples in an isolated loopback namespace
+        run: |
+          set -o pipefail
+          sudo ip netns add http2
+          sudo ip -n http2 link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/http2 --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/h2_pair.py measure \
+              --base "$BASE" --head "$CANDIDATE" --provenance "$RUNNER_TEMP/h2-output/provenance.txt" \
+              --bin-dir "$RUNNER_TEMP/h2-bin" --output "$RUNNER_TEMP/h2-output" \
+              2>&1 | tee "$RUNNER_TEMP/h2-output/harness.log"
+      - name: Remove the namespace and require that no server is left
+        if: ${{ always() }}
+        run: |
+          left=$(pgrep -af "^$RUNNER_TEMP/h2-bin/" || true)
+          if [[ -e /run/netns/http2 ]]; then
+            for process in $(sudo ip netns pids http2); do
+              left+=$'\n'$(ps -o pid=,args= -p "$process" || true)
+            done
+            sudo ip netns delete http2
+          fi
+          if [[ -n "${left//[[:space:]]/}" ]]; then
+            printf '%s\n' "$left"
+            echo "::error::Processes of the comparison are still running."
+            exit 1
+          fi
+      - name: Publish the step summary
+        if: ${{ always() }}
+        run: |
+          if [[ -f "$RUNNER_TEMP/h2-output/summary.md" ]]; then
+            {
+              cat "$RUNNER_TEMP/h2-output/summary.md"
+              printf '\nSHA-256 of the outputs:\n\n```text\n%s\n```\n' "$(cat "$RUNNER_TEMP/h2-output/hashes.txt")"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'No samples were collected. See the failed step and any build logs.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Retain structured results and raw logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fang-http2-comparison-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/h2-output/
+          retention-days: 30
+          if-no-files-found: ignore

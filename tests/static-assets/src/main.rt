@@ -1,0 +1,40 @@
+#![dialect(Rust)]
+
+mod generated;
+
+use fang::{mime_type_for_name, App, ApplicationError, Request, RequestValues, Response,
+    Server, ServerConfig, Status};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+
+fn asset(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let path = request.path();
+    match generated::lookup(path) {
+        Some(body) => Response::binary(Status::Ok, mime_type_for_name(path), body.to_vec()),
+        None => Response::new(Status::NotFound, b"Not Found\n".to_vec()).ok_or(ApplicationError::Internal),
+    }
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/assets/*name", asset)?;
+    app.head(b"/assets/*name", asset)?;
+    let router = app.into_router()?;
+    let mut config = ServerConfig::default();
+    config.response_body_limit = generated::RESPONSE_BODY_LIMIT;
+    let server = Server::bind("127.0.0.1:0", config)?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_with_router(&router, &stop);
+        control.join().unwrap()?;
+        served
+    })
+}

@@ -1,0 +1,104 @@
+name: Trusted standard proof cache pilot
+
+# Trusted default branch only. Existing required PR upstream smoke is
+# kept cold and unchanged: its direct upstream root has a different
+# action path namespace from the existing external-module cache seed.
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/ci-warm-cache-pilot.yml'
+      - '.github/workflows/proof-cache.yml'
+      - '.github/workflows/lint-trusted-review.yml'
+      - 'scripts/ci-standard-proof-cache.py'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: trusted-standard-cache-pilot
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    if: github.repository == 'hvckfy/Rattle-Fang' && github.ref == 'refs/heads/master'
+    name: ${{ matrix.profile }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: upstream-direct-cold
+            kind: direct-smoke
+            mode: cold
+            action: smoke
+          - profile: upstream-external-cold
+            kind: external-smoke
+            mode: cold
+            action: smoke
+          - profile: upstream-external-warm
+            kind: external-smoke
+            mode: warm
+            action: smoke
+          - profile: trusted-lint-build-cold
+            kind: lint
+            mode: cold
+            action: lint-build
+          - profile: trusted-lint-build-warm
+            kind: lint
+            mode: warm
+            action: lint-build
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Check exact trusted producer namespace and cache eligibility
+        id: cache_policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_CACHE_KEY: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+          PROFILE_KIND: ${{ matrix.kind }}
+          PROFILE_MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/trusted-cache-pilot"
+          python3 -I scripts/ci-standard-proof-cache.py select --kind "$PROFILE_KIND" --mode "$PROFILE_MODE" \
+            --out "$RUNNER_TEMP/trusted-cache-pilot/cache-policy.json"
+      - name: Restore exact reviewed master standard proofs read-only
+        if: steps.cache_policy.outputs.use_cache == 'true'
+        id: standard_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Execute actual pinned smoke or trusted native lint build
+        env:
+          PROFILE_ACTION: ${{ matrix.action }}
+          CACHE_HIT: ${{ steps.standard_cache.outputs.cache-hit }}
+          CACHE_PRIMARY_KEY: ${{ steps.standard_cache.outputs.cache-primary-key }}
+          CACHE_MATCHED_KEY: ${{ steps.standard_cache.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/ci-standard-proof-cache.py "$PROFILE_ACTION" \
+            --policy "$RUNNER_TEMP/trusted-cache-pilot/cache-policy.json" \
+            --out "$RUNNER_TEMP/trusted-cache-pilot/actual.json"
+      - name: Retain scrubbed exact source, cache and actual execution telemetry
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: trusted-standard-cache-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/trusted-cache-pilot/
+          if-no-files-found: error
+          retention-days: 30

@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,11 +15,16 @@ import (
 	"runtime/debug"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const timeout = 8 * time.Second
+
+// heartbeatInterval bounds how long an idle process sleeps while a schedule runs.
+const heartbeatInterval = 100 * time.Microsecond
 
 type workload struct {
 	path        string
@@ -53,6 +60,15 @@ type result struct {
 	LateNS    []int64 `json:"late_ns,omitempty"`    // The worker was free, but woke up late.
 	DialNS    []int64 `json:"dial_ns,omitempty"`    // The worker opened a new connection.
 	CPUNS     int64   `json:"cpu_ns,omitempty"`     // CPU time of this process while the schedule ran.
+
+	// The heartbeat runs only with an offered rate.
+	HeartbeatNS          int64  `json:"heartbeat_ns,omitempty"`          // Its interval.
+	HeartbeatExpirations uint64 `json:"heartbeat_expirations,omitempty"` // Those read while the schedule ran.
+	HeartbeatError       string `json:"heartbeat_error,omitempty"`       // Not a request error, but it fails the sample.
+}
+
+func (out *result) failed() bool {
+	return len(out.Errors) != 0 || out.HeartbeatError != ""
 }
 
 // All offsets use the same monotonic clock origin: batch barrier release.
@@ -273,6 +289,80 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 	return out
 }
 
+// periodicTimer opens a descriptor that becomes readable after each interval. An idle Go process
+// sleeps in epoll with a timeout in whole milliseconds, so a request that is due earlier starts
+// late. An event of this descriptor ends the sleep, and the runtime then starts what is due.
+func periodicTimer(interval time.Duration) (*os.File, error) {
+	const clockMonotonic, closeOnExec, nonblocking = 1, 0x80000, 0x800
+	fd, _, errno := syscall.Syscall(syscall.SYS_TIMERFD_CREATE, clockMonotonic, closeOnExec|nonblocking, 0)
+	if errno != 0 {
+		return nil, os.NewSyscallError("timerfd_create", errno)
+	}
+	timer := os.NewFile(fd, "periodic timer")
+	every := syscall.NsecToTimespec(interval.Nanoseconds())
+	setting := [2]syscall.Timespec{every, every} // The period and the first expiration.
+	_, _, errno = syscall.Syscall6(syscall.SYS_TIMERFD_SETTIME, fd, 0, uintptr(unsafe.Pointer(&setting)), 0, 0, 0)
+	if errno != 0 {
+		timer.Close()
+		return nil, os.NewSyscallError("timerfd_settime", errno)
+	}
+	return timer, nil
+}
+
+// Tests replace the timer to make it fail.
+var openTimer = func() (io.ReadCloser, error) { return periodicTimer(heartbeatInterval) }
+
+// heartbeat reads the expirations of a timer in the background until it is stopped.
+type heartbeat struct {
+	timer       io.ReadCloser
+	expirations atomic.Uint64
+	active      chan struct{} // Closed after the first expiration.
+	stopping    atomic.Bool
+	ended       chan error // Receives the reason why the reader ended, or nil after a stop.
+}
+
+// newHeartbeat returns after the first expiration, so a schedule never starts without a working timer.
+// On an error, the timer is closed and its reader has ended.
+func newHeartbeat(timer io.ReadCloser, limit time.Duration) (*heartbeat, error) {
+	beat := &heartbeat{timer: timer, active: make(chan struct{}), ended: make(chan error, 1)}
+	go func() { beat.ended <- beat.read() }()
+	select {
+	case <-beat.active:
+		return beat, nil
+	case err := <-beat.ended:
+		return nil, errors.Join(err, timer.Close())
+	case <-time.After(limit):
+		return nil, errors.Join(errors.New("the heartbeat timer does not expire"), beat.stop())
+	}
+}
+
+func (beat *heartbeat) read() error {
+	for {
+		var data [8]byte
+		n, err := beat.timer.Read(data[:])
+		if errors.Is(err, os.ErrClosed) && beat.stopping.Load() {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("heartbeat timer: %w", err)
+		}
+		expired := binary.NativeEndian.Uint64(data[:])
+		if n != len(data) || expired == 0 {
+			return fmt.Errorf("heartbeat timer: read %d bytes with %d expirations", n, expired)
+		}
+		if beat.expirations.Add(expired) == expired {
+			close(beat.active)
+		}
+	}
+}
+
+// stop ends the reader, waits for it, and reports whether it failed earlier.
+func (beat *heartbeat) stop() error {
+	beat.stopping.Store(true)
+	closed := beat.timer.Close()
+	return errors.Join(<-beat.ended, closed)
+}
+
 func processCPU() int64 {
 	var usage syscall.Rusage
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
@@ -337,6 +427,18 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 		}()
 	}
 	ready.Wait()
+	var beat *heartbeat
+	var expired uint64
+	if plan != nil {
+		timer, err := openTimer()
+		if err == nil {
+			beat, err = newHeartbeat(timer, timeout)
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		expired = beat.expirations.Load()
+	}
 	cpu := processCPU()
 	begin = time.Now()
 	if plan != nil {
@@ -347,6 +449,18 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 	out := result{ElapsedNS: time.Since(begin).Nanoseconds(), LatencyNS: []int64{}, Errors: []string{}}
 	if plan != nil {
 		out.CPUNS = processCPU() - cpu
+	}
+	if beat != nil {
+		out.HeartbeatNS = heartbeatInterval.Nanoseconds()
+		out.HeartbeatExpirations = beat.expirations.Load() - expired
+		err := beat.stop()
+		if err == nil && 2*int64(out.HeartbeatExpirations)*out.HeartbeatNS < out.ElapsedNS {
+			// The timer counts missed expirations too, so it covers the whole schedule if it runs.
+			err = fmt.Errorf("heartbeat timer: only %d expirations in %d ns", out.HeartbeatExpirations, out.ElapsedNS)
+		}
+		if err != nil {
+			out.HeartbeatError = err.Error()
+		}
 	}
 	out.Workers = traces
 	for _, worker := range results {
@@ -388,7 +502,7 @@ func main() {
 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
 		log.Fatal(err)
 	}
-	if len(out.Errors) != 0 {
+	if out.failed() {
 		os.Exit(1)
 	}
 }

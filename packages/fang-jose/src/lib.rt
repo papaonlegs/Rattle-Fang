@@ -1,0 +1,136 @@
+#![dialect(Rust)]
+
+//! A bounded explicitly configured HS256 compact JWT profile. Authentication,
+//! time validation and application policy precede all trusted claim access.
+mod codec;
+mod json;
+mod policy;
+#[cfg(test)]
+mod tests;
+
+pub use fang_crypto::HmacSha256Key;
+pub const MAX_TOKEN_BYTES: usize = 8192;
+pub const MAX_HEADER_BYTES: usize = 512;
+pub const MAX_CLAIMS_BYTES: usize = 4096;
+pub const MAX_FIELD_BYTES: usize = 256;
+pub const MAX_AUDIENCES: usize = 8;
+pub const MAX_DATE: u64 = 9_223_372_036_854_775_807;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error { Configuration, Limit, Compact, Encoding, Json, Profile, Authentication, Time, Backend }
+
+/// Borrowed untrusted input. No payload, claims or identity accessors.
+pub struct UnverifiedToken<'a> { bytes: &'a [u8] }
+impl<'a> UnverifiedToken<'a> {
+    pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, Error> {
+        policy::token_size(bytes.len()).ok_or(Error::Limit)?;
+        Ok(Self { bytes })
+    }
+}
+
+/// Only returned after a successful full-tag MAC and profile/time validation.
+pub struct VerifiedClaims { fields: json::Parsed }
+impl VerifiedClaims {
+    pub fn issuer(&self) -> &str { self.fields.issuer.as_str() }
+    pub fn audiences(&self) -> &[String] { &self.fields.audiences }
+    pub fn expires_at(&self) -> u64 { self.fields.expiration }
+    pub fn not_before(&self) -> Option<u64> { self.fields.not_before }
+    pub fn issued_at(&self) -> Option<u64> { self.fields.issued_at }
+    pub fn subject(&self) -> Option<&str> { self.fields.subject.as_deref() }
+    pub fn token_id(&self) -> Option<&str> { self.fields.token_id.as_deref() }
+}
+
+pub(crate) fn valid_value(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_FIELD_BYTES && !s.chars().any(|c| c.is_control())
+}
+
+fn valid_type(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.as_bytes().iter().all(|c|
+        c.is_ascii_alphanumeric() || matches!(*c, b'+' | b'-' | b'.' | b'/' | b'_'))
+}
+
+struct Compact<'a> {
+    header: &'a [u8], payload: &'a [u8], tag: &'a [u8], signing_input: &'a [u8],
+}
+fn split(src: &[u8]) -> Result<Compact<'_>, Error> {
+    let a = src.iter().position(|c| *c == b'.').ok_or(Error::Compact)?;
+    let b = a + 1 + src[a+1..].iter().position(|c| *c == b'.').ok_or(Error::Compact)?;
+    if a == 0 || b == a+1 || b+1 == src.len() || src[b+1..].contains(&b'.') { return Err(Error::Compact); }
+    // ceil(n * 4 / 3), with no padding, and exactly 32 tag bytes.
+    if a > (MAX_HEADER_BYTES * 4 + 2) / 3 || b-a-1 > (MAX_CLAIMS_BYTES * 4 + 2) / 3 || src.len()-b-1 != 43 {
+        return Err(Error::Limit);
+    }
+    Ok(Compact { header: &src[..a], payload: &src[a+1..b], tag: &src[b+1..], signing_input: &src[..b] })
+}
+
+fn authenticate(key: &HmacSha256Key, compact: &Compact<'_>) -> Result<(), Error> {
+    let tag = codec::decode(compact.tag, 32)?;
+    if tag.len() != 32 { return Err(Error::Encoding); }
+    match key.verify(compact.signing_input, &tag) {
+        Ok(true) => Ok(()), Ok(false) => Err(Error::Authentication), Err(_) => Err(Error::Backend),
+    }
+}
+
+/// One configured key, algorithm, token type, issuer and intended audience.
+/// No implicit key selection, token-directed lookup, network access or clock.
+pub struct Hs256Profile {
+    key: HmacSha256Key, typ: String, issuer: String, audience: String,
+    skew: u64, encoded_header: Vec<u8>,
+}
+impl Hs256Profile {
+    pub fn new(key: HmacSha256Key, typ: &str, issuer: &str, audience: &str, skew_seconds: u64) -> Result<Self, Error> {
+        if !valid_type(typ) || !valid_value(issuer) || !valid_value(audience) { return Err(Error::Configuration); }
+        let skew = policy::skew_size(skew_seconds).ok_or(Error::Configuration)?;
+        let mut header = b"{\"alg\":\"HS256\",\"typ\":\"".to_vec();
+        // Token type has been restricted to the literal-safe ASCII grammar above.
+        header.extend_from_slice(typ.as_bytes()); header.extend_from_slice(b"\"}");
+        let mut encoded_header = Vec::new();
+        codec::append_encoded(&header, &mut encoded_header);
+        Ok(Self { key, typ: String::from(typ), issuer: String::from(issuer),
+            audience: String::from(audience), skew, encoded_header })
+    }
+
+    fn validate(&self, claims: &json::Parsed, now: u64) -> Result<(), Error> {
+        if now > MAX_DATE { return Err(Error::Time); }
+        if claims.issuer != self.issuer || !claims.audiences.iter().any(|v| v == &self.audience) {
+            return Err(Error::Profile);
+        }
+        let exp = claims.expiration;
+        if now >= exp && !policy::expired_grace(now - exp, self.skew) { return Err(Error::Time); }
+        for time in [claims.not_before, claims.issued_at] {
+            if let Some(t) = time {
+                if t >= exp || (t > now && !policy::future_grace(t - now, self.skew)) { return Err(Error::Time); }
+            }
+        }
+        Ok(())
+    }
+
+    /// The caller supplies authoritative Unix seconds. A token never chooses
+    /// its algorithm or key. Claims JSON is decoded only after authentication.
+    pub fn verify(&self, token: UnverifiedToken<'_>, now: u64) -> Result<VerifiedClaims, Error> {
+        let compact = split(token.bytes)?;
+        let header = codec::decode(compact.header, MAX_HEADER_BYTES)?;
+        json::header(&header, self.typ.as_str())?;
+        authenticate(&self.key, &compact)?;
+        let payload = codec::decode(compact.payload, MAX_CLAIMS_BYTES)?;
+        let fields = json::claims(&payload)?;
+        self.validate(&fields, now)?;
+        Ok(VerifiedClaims { fields })
+    }
+
+    /// Sign a validated claims object, preserving its original JSON bytes.
+    /// The protected header is generated from trusted profile configuration.
+    pub fn sign(&self, claims_json: &[u8], now: u64) -> Result<Vec<u8>, Error> {
+        if claims_json.len() > MAX_CLAIMS_BYTES { return Err(Error::Limit); }
+        let fields = json::claims(claims_json)?;
+        self.validate(&fields, now)?;
+        let total = self.encoded_header.len() + 1 + (claims_json.len()*4 + 2)/3 + 1 + 43;
+        policy::token_size(total).ok_or(Error::Limit)?;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&self.encoded_header); out.push(b'.');
+        codec::append_encoded(claims_json, &mut out);
+        let tag = self.key.authenticate(&out).map_err(|_| Error::Backend)?;
+        out.push(b'.'); codec::append_encoded(tag.as_bytes(), &mut out);
+        Ok(out)
+    }
+}

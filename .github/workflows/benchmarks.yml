@@ -84,6 +84,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          BASE_REPO_ID: ${{ github.event.pull_request.base.repo.id }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           # A rerun keeps its original event, so read the current labels.
@@ -143,7 +146,12 @@ jobs:
             exit 0
           fi
           loader=$(mktemp "$RUNNER_TEMP/ci-classifier-loader.XXXXXX")
-          if git show "$BASE_SHA:scripts/run-ci-classifier.sh" > "$loader" &&
+          if [[ "$BASE_REF" == master && "$BASE_REPO" == hvckfy/Rattle-Fang &&
+                "$GITHUB_REPOSITORY" == hvckfy/Rattle-Fang &&
+                "$BASE_REPO_ID" =~ ^[0-9]+$ && "$BASE_REPO_ID" == "${GITHUB_REPOSITORY_ID:-}" &&
+                "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+             test "$(git --no-replace-objects rev-parse HEAD)" = "$HEAD_SHA" &&
+             git --no-replace-objects show "$BASE_SHA:scripts/run-ci-classifier.sh" > "$loader" &&
              bash "$loader" "$BASE_SHA" "$HEAD_SHA"; then
             exit 0
           fi
@@ -222,7 +230,10 @@ jobs:
           cache: false
       - name: Test the harness
         # One pattern for both files. A pull request branch that is older than one of them still passes.
-        run: python3 -I -m unittest discover -s benchmarks -p 'test_[cr]*.py'
+        # The RSS diagnostic accepts only the helpers of its pinned commit, so it has its own step.
+        run: python3 -I -m unittest discover -s benchmarks -p 'test_[cr][ou]*.py'
+      - name: Test the RSS diagnostic with its pinned helpers
+        run: bash scripts/test-rss-diagnostic.sh
       - name: Test and build the Go request generator
         run: |
           log="$RUNNER_TEMP/benchmark-output/go-build.log"

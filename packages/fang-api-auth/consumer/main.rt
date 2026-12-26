@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang_api_auth::{ApiToken, LegacyCliToken, TokenKey};
+use fang_api_auth::{ApiToken, LegacyCliToken, LegacyCliTokenKey, TokenKey};
 use std::io::{self, Write};
 
 fn main() -> io::Result<()> {
@@ -9,7 +9,14 @@ fn main() -> io::Result<()> {
     let fixture = ApiToken::parse(b"fat1_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX").unwrap();
     let known = key.digest(&fixture).unwrap();
     assert!(key.verify(&fixture, known.as_bytes()) == Ok(true));
+    let legacy_key = LegacyCliTokenKey::import(&[7; 32]).unwrap();
+    let legacy_fixture = LegacyCliToken::parse_generated(b"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX").unwrap();
+    let legacy_known = legacy_key.digest(&legacy_fixture).unwrap();
     let legacy = LegacyCliToken::generate().unwrap();
+    let legacy_tag = legacy_key.digest(&legacy).unwrap();
+    assert!(legacy_key.verify(&legacy, legacy_tag.as_bytes()) == Ok(true));
+    assert!(legacy_key.verify(&legacy_fixture, known.as_bytes()) == Ok(false));
+    assert!(key.verify(&fixture, legacy_known.as_bytes()) == Ok(false));
     let generated = ApiToken::generate().unwrap();
     let second = ApiToken::generate().unwrap();
     let digest = key.digest(&generated).unwrap();
@@ -23,5 +30,7 @@ fn main() -> io::Result<()> {
     stdout.write_all(generated.as_bytes())?;
     stdout.write_all(second.as_bytes())?;
     stdout.write_all(digest.as_bytes())?;
+    stdout.write_all(legacy_known.as_bytes())?;
+    stdout.write_all(legacy_tag.as_bytes())?;
     stdout.flush()
 }

@@ -1,0 +1,184 @@
+#![dialect(Rattle)]
+
+/// Explicit acceptance policy for a trusted single DML statement. This is
+/// a command-tag policy, not SQL parsing or permission to execute a statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmlPolicy {
+    /// Only PostgreSQL's one-row INSERT / ON CONFLICT DO NOTHING tags.
+    InsertOne,
+    /// Canonical DELETE count in the inclusive caller-declared range.
+    Delete { minimum: u64, maximum: u64 },
+}
+
+#[total]
+pub(crate) fn ordered_range(minimum: u64, maximum: u64) -> bool
+    ensures { result ≡ leb minimum maximum }
+{
+    minimum <= maximum
+}
+
+#[total]
+pub(crate) fn affected_range(rows: u64, minimum: u64, maximum: u64) -> bool
+    ensures { result ≡ (leb minimum rows && leb rows maximum) }
+{
+    minimum <= rows && rows <= maximum
+}
+
+#[total]
+fn decimal_width(size: usize) -> bool
+    ensures { result ≡ (leb 1 size && leb size 20) }
+{
+    size >= 1 && size <= 20
+}
+
+#[total]
+fn canonical_lead(first: u8, size: usize) -> bool
+    ensures { cond result ((first ≢ 48) ⊎ (size ≡ 1)) ((first ≡ 48) × (size ≢ 1)) }
+{
+    first != b'0' || size == 1
+}
+
+#[total]
+fn decimal_digit(byte: u8) -> Option<u8>
+    ensures {
+        result ≡ cond (leb 48 byte && leb byte 57) (Some (byte - 48)) None
+    }
+{
+    if byte < b'0' || byte > b'9' { return None; }
+    Some(byte - b'0')
+}
+
+#[total]
+fn decimal_step(value: u64, digit: u8) -> Option<u64>
+    ensures {
+        result ≡ cond (leb digit 9 && leb (value * 10 + digit) 18446744073709551615)
+            (Some (value * 10 + digit)) None
+    }
+{
+    if digit > 9 { return None; }
+    let next = value as u128 * 10 + digit as u128;
+    if next > u64::MAX as u128 { return None; }
+    Some(next as u64)
+}
+
+#[total]
+fn insert_rows(tag: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.insert_dml_rows tag.now }
+{
+    if tag == b"INSERT 0 0".as_slice() { return Some(0); }
+    if tag == b"INSERT 0 1".as_slice() { return Some(1); }
+    None
+}
+
+#[total]
+fn delete_prefix(tag: &[u8]) -> bool
+    ensures { result ≡ specs.delete_dml_prefix tag.now }
+{
+    tag.starts_with(b"DELETE ")
+}
+
+#[total]
+fn decimal_count(digits: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.dml_decimal_count digits.now }
+{
+    if !decimal_width(digits.len()) { return None; }
+    let Some((&first, _)) = digits.split_first() else { return None; };
+    if !canonical_lead(first, digits.len()) { return None; }
+    let mut value = 0u64;
+    for byte in digits {
+        value = decimal_step(value, decimal_digit(*byte)?)?;
+    }
+    Some(value)
+}
+
+#[total]
+pub(crate) fn valid(policy: DmlPolicy) -> bool
+    ensures { result ≡ specs.dml_valid policy }
+{
+    match policy {
+        DmlPolicy::InsertOne => true,
+        DmlPolicy::Delete { minimum, maximum } => ordered_range(minimum, maximum),
+    }
+}
+
+#[total]
+pub(crate) fn accepts(policy: DmlPolicy, rows: u64) -> bool
+    ensures { result ≡ specs.dml_accepts policy rows }
+{
+    match policy {
+        DmlPolicy::InsertOne => rows <= 1,
+        DmlPolicy::Delete { minimum, maximum } => affected_range(rows, minimum, maximum),
+    }
+}
+
+// Exact semantic command-tag grammar over the bounded C-string payload.
+// This pure parser does not claim a wire decoder, database, or transaction theorem.
+#[total]
+pub(crate) fn parse(policy: DmlPolicy, tag: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.dml_parse policy tag.now }
+{
+    if !crate::protocol::command_tag_size(tag.len()) { return None; }
+    let rows = match policy {
+        DmlPolicy::InsertOne => insert_rows(tag)?,
+        DmlPolicy::Delete { .. } => {
+            if !delete_prefix(tag) { return None; }
+            if tag.len() < 7 { return None; }
+            decimal_count(&tag[7..])?
+        }
+    };
+    if !accepts(policy, rows) { return None; }
+    Some(rows)
+}
+
+#[test]
+fn dml_scalar_edges() {
+    assert!(ordered_range(0, 0));
+    assert!(!ordered_range(1, 0));
+    assert!(affected_range(0, 0, 0));
+    assert!(affected_range(u64::MAX, 0, u64::MAX));
+    assert!(!affected_range(1, 2, 4));
+    assert!(!affected_range(5, 2, 4));
+    for size in [0, 21, usize::MAX] { assert!(!decimal_width(size)); }
+    assert!(decimal_width(1));
+    assert!(decimal_width(20));
+    assert!(canonical_lead(b'0', 1));
+    assert!(!canonical_lead(b'0', 2));
+    assert!(canonical_lead(b'1', 20));
+    for byte in 0u8..=255 {
+        assert_eq!(decimal_digit(byte), if byte >= b'0' && byte <= b'9' { Some(byte-b'0') } else { None });
+    }
+    assert_eq!(decimal_step(0, 0), Some(0));
+    assert_eq!(decimal_step(1, 10), None);
+    assert_eq!(decimal_step(u64::MAX/10, 5), Some(u64::MAX));
+    assert_eq!(decimal_step(u64::MAX/10, 6), None);
+    assert_eq!(decimal_step(u64::MAX, 0), None);
+    assert!(valid(DmlPolicy::InsertOne));
+    assert!(!valid(DmlPolicy::Delete { minimum: 1, maximum: 0 }));
+    assert!(accepts(DmlPolicy::InsertOne, 1));
+    assert!(!accepts(DmlPolicy::InsertOne, 2));
+}
+
+#[test]
+fn strict_dml_tag_grammar() {
+    let insert = DmlPolicy::InsertOne;
+    let delete = DmlPolicy::Delete { minimum: 0, maximum: u64::MAX };
+    assert_eq!(parse(insert, b"INSERT 0 0"), Some(0));
+    assert_eq!(parse(insert, b"INSERT 0 1"), Some(1));
+    for tag in [b"INSERT 0 2".as_slice(), b"INSERT 1 1", b"INSERT 0 01", b"INSERT  0 1",
+                b"insert 0 1", b"INSERT 0 1 ", b"INSERT 0 1\0", b"DELETE 1", b"INSERT 0 +1"] {
+        assert_eq!(parse(insert, tag), None);
+    }
+    assert_eq!(parse(delete, b"DELETE 0"), Some(0));
+    assert_eq!(parse(delete, b"DELETE 18446744073709551615"), Some(u64::MAX));
+    assert_eq!(parse(delete, b"DELETE 10"), Some(10));
+    for tag in [b"DELETE ".as_slice(), b"DELETE 00", b"DELETE 01", b"DELETE -1", b"DELETE +1",
+                b"DELETE  1", b"delete 1", b"DELETE 1 ", b"DELETE 1\0", b"DELETE 1\xff",
+                b"DELETE 18446744073709551616", b"DELETE 100000000000000000000", b"UPDATE 1", b"INSERT 0 1"] {
+        assert_eq!(parse(delete, tag), None);
+    }
+    let bounded = DmlPolicy::Delete { minimum: 2, maximum: 5 };
+    assert_eq!(parse(bounded, b"DELETE 1"), None);
+    assert_eq!(parse(bounded, b"DELETE 2"), Some(2));
+    assert_eq!(parse(bounded, b"DELETE 5"), Some(5));
+    assert_eq!(parse(bounded, b"DELETE 6"), None);
+}

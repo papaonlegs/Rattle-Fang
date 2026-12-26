@@ -1,0 +1,56 @@
+#![dialect(Rattle)]
+
+// Pure production-called scalar rules. These do not resolve, authorize,
+// authenticate, dial or prove the caller's endpoint observations.
+#[total]
+pub(super) fn valid_capacity(capacity: u32) -> bool
+    ensures { result ≡ (ltb 0 capacity && leb capacity 64) }
+{
+    capacity != 0 && capacity <= 64
+}
+
+#[total]
+pub(super) fn reserve_slot(count: u32, capacity: u32) -> Option<u32>
+    ensures { result ≡ cond (ltb count capacity && leb capacity 64) (Some (count + 1)) None }
+{
+    if capacity > 64 || count >= capacity { return None; }
+    prove! { count + 1 ≤ capacity };
+    Some(count + 1)
+}
+
+#[total]
+pub(super) fn advance(position: u32, length: u32) -> Option<u32>
+    ensures {
+        result ≡ cond (ltb position length && leb length 64)
+            (Some (cond (eqb (position + 1) length) 0 (position + 1))) None
+    }
+{
+    if length > 64 || position >= length { return None; }
+    prove! { position + 1 ≤ length };
+    let next = position + 1;
+    if next == length { Some(0) } else { Some(next) }
+}
+
+#[total]
+pub(super) fn valid_identity(identifier: u64, port: u16) -> bool
+    ensures { result ≡ (ltb 0 identifier && ltb 0 port) }
+{
+    identifier != 0 && port != 0
+}
+
+#[total]
+pub(super) fn ipv4_first_octet(first: u8) -> bool
+    ensures { result ≡ (ltb 0 first && ltb first 224) }
+{
+    first != 0 && first < 224
+}
+
+#[total]
+pub(super) fn ipv6_scope(first: u8, second: u8, compatible: bool, mapped: bool) -> bool
+    ensures {
+        result ≡ cond (compatible || mapped || eqb first 255
+            || (eqb first 254 && leb 128 second && ltb second 192)) false true
+    }
+{
+    !(compatible || mapped || first == 255 || (first == 254 && second >= 128 && second < 192))
+}

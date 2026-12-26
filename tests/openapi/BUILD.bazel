@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Only this independent evaluation consumer; no root or serving dependency.
+rattle_binary(
+    name = "openapi_fixture",
+    root = "fixture.rt",
+    srcs = ["fixture.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    fallback = False,
+)

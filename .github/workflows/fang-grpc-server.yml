@@ -1,22 +1,7 @@
 name: Fang unary gRPC server pilot
 
 on:
-  pull_request:
-    paths:
-      - 'packages/fang-grpc/**'
-      - 'packages/fang-protobuf/**'
-      - 'src/**'
-      - 'proofs/**'
-      - 'specs/**'
-      - 'tests/http2_*'
-      - 'tests/BUILD.bazel'
-      - 'tests/consumer/http2_fixture.rt'
-      - 'tests/consumer/BUILD.bazel'
-      - 'tests/consumer/MODULE.bazel*'
-      - 'BUILD.bazel'
-      - 'MODULE.bazel*'
-      - '.bazelversion'
-      - '.github/workflows/fang-grpc-server.yml'
+  workflow_call:
   push:
     branches: [master]
     paths:
@@ -40,7 +25,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: fang-grpc-server-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

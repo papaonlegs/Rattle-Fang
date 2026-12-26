@@ -1,5 +1,7 @@
 #![dialect(Rust)]
 
+use crate::hpack_context::{self, Address, FieldList, Table};
+pub(crate) use crate::hpack_context::Decoder;
 use crate::hpack_integer::step;
 use crate::hpack_table::{HUFFMAN, STATIC};
 
@@ -8,7 +10,6 @@ pub(crate) const MAX_BLOCK_BYTES: usize = 32768;
 pub(crate) const MAX_LIST_BYTES: usize = 16384;
 pub(crate) const MAX_FIELD_BYTES: usize = 8192;
 pub(crate) const MAX_FIELDS: usize = 64;
-const FIELD_OVERHEAD: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Error {
@@ -31,9 +32,7 @@ pub(crate) struct Header {
 
 impl Header {
     fn cost(&self) -> Result<usize, Error> {
-        let bytes = self.name.len().checked_add(self.value.len()).ok_or(Error::Limit)?;
-        if bytes > MAX_FIELD_BYTES { return Err(Error::Limit); }
-        bytes.checked_add(FIELD_OVERHEAD).ok_or(Error::Limit)
+        hpack_context::field_cost(self.name.len(), self.value.len()).ok_or(Error::Limit)
     }
 }
 
@@ -109,131 +108,55 @@ fn huffman(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     Ok(output)
 }
 
-/// One connection's inbound compression context. A rejected header block
-/// permanently poisons this context; the transport must close with a
-/// connection compression error rather than reuse partially changed state.
-pub(crate) struct Decoder {
-    entries: Vec<Header>,
-    bytes: usize,
-    max: usize,
-    allowed: usize,
-    block: Vec<u8>,
-    poisoned: bool,
+fn lookup(table: &Table, index: u32) -> Result<Header, Error> {
+    match hpack_context::address(index as usize, STATIC.len()).ok_or(Error::Index)? {
+        Address::Static(position) => {
+            let (name, value) = STATIC[position];
+            Ok(Header { name: name.to_vec(), value: value.to_vec(), sensitive: false })
+        }
+        Address::Dynamic(offset) => table.dynamic(offset).cloned().ok_or(Error::Index),
+    }
 }
 
-impl Decoder {
-    /// Initialize with the agreed decoder table limit. The current transport
-    /// design advertises the RFC default 4096-byte maximum for its lifetime.
-    pub(crate) fn new(allowed: usize) -> Result<Self, Error> {
-        if allowed > MAX_TABLE_BYTES { return Err(Error::Limit); }
-        Ok(Self {
-            entries: Vec::new(), bytes: 0, max: allowed, allowed,
-            block: Vec::new(), poisoned: false,
-        })
-    }
-
-    fn evict_to(&mut self, max: usize) {
-        while self.bytes > max {
-            // Every inserted entry costs at least FIELD_OVERHEAD.
-            let entry = self.entries.remove(0);
-            self.bytes -= entry.name.len()+entry.value.len()+FIELD_OVERHEAD;
-        }
-    }
-
-    fn insert(&mut self, field: &Header, cost: usize) {
-        if cost > self.max {
-            self.evict_to(0);
-            return;
-        }
-        self.evict_to(self.max-cost);
-        self.entries.push(field.clone());
-        self.bytes += cost;
-    }
-
-    fn lookup(&self, index: u32) -> Result<Header, Error> {
-        if index == 0 { return Err(Error::Index); }
-        if index <= STATIC.len() as u32 {
-            let (name, value) = STATIC[(index-1) as usize];
-            return Ok(Header { name: name.to_vec(), value: value.to_vec(), sensitive: false });
-        }
-        let offset = index as usize-STATIC.len()-1;
-        if offset >= self.entries.len() { return Err(Error::Index); }
-        Ok(self.entries[self.entries.len()-1-offset].clone())
-    }
-
-    fn decode_block(&mut self, block: &[u8]) -> Result<Vec<Header>, Error> {
-        let mut cursor = Cursor { input: block, pos: 0 };
-        let mut fields = Vec::new();
-        let mut total = 0usize;
-        let mut updates = 0usize;
-        while cursor.pos < block.len() {
-            let first = cursor.next()?;
-            if first & 0xe0 == 0x20 {
-                if !fields.is_empty() || updates == 2 { return Err(Error::TableUpdate); }
-                let size = cursor.integer(first, 31)? as usize;
-                if size > self.allowed || (updates == 1 && size < self.max) { return Err(Error::TableUpdate); }
-                updates += 1;
-                self.max = size;
-                self.evict_to(size);
-                continue;
+pub(crate) fn decode_block(table: &mut Table, block: &[u8]) -> Result<Vec<Header>, Error> {
+    let mut cursor = Cursor { input: block, pos: 0 };
+    let mut fields = FieldList::new();
+    let mut updates = 0usize;
+    while cursor.pos < block.len() {
+        let first = cursor.next()?;
+        if first & 0xe0 == 0x20 {
+            if !hpack_context::update_prefix(updates, fields.count()) { return Err(Error::TableUpdate); }
+            let size = cursor.integer(first, 31)? as usize;
+            if !hpack_context::update_size(updates, table.max(), table.allowed(), size) {
+                return Err(Error::TableUpdate);
             }
-            if fields.len() == MAX_FIELDS || total > MAX_LIST_BYTES-FIELD_OVERHEAD {
-                return Err(Error::Limit);
-            }
-            let remaining = (MAX_LIST_BYTES-total-FIELD_OVERHEAD).min(MAX_FIELD_BYTES);
-            let indexed = first & 0x80 != 0;
-            let insert = first & 0xc0 == 0x40;
-            let sensitive = first & 0xf0 == 0x10;
-            let field = if indexed {
-                self.lookup(cursor.integer(first, 127)?)?
+            updates += 1;
+            table.evict_to(size);
+            if !table.set_max(size) { return Err(Error::TableUpdate); }
+            continue;
+        }
+        let remaining = fields.room().ok_or(Error::Limit)?;
+        let indexed = first & 0x80 != 0;
+        let insert = first & 0xc0 == 0x40;
+        let sensitive = first & 0xf0 == 0x10;
+        let field = if indexed {
+            lookup(table, cursor.integer(first, 127)?)?
+        } else {
+            let mask = if insert { 63 } else { 15 };
+            let index = cursor.integer(first, mask)?;
+            let name = if index == 0 {
+                cursor.string(remaining)?
             } else {
-                let mask = if insert { 63 } else { 15 };
-                let index = cursor.integer(first, mask)?;
-                let name = if index == 0 {
-                    cursor.string(remaining)?
-                } else {
-                    self.lookup(index)?.name
-                };
-                if name.len() > remaining { return Err(Error::Limit); }
-                let value = cursor.string(remaining-name.len())?;
-                Header { name, value, sensitive }
+                lookup(table, index)?.name
             };
-            let cost = field.cost()?;
-            if cost > MAX_LIST_BYTES-total { return Err(Error::Limit); }
-            total += cost;
-            if insert { self.insert(&field, cost); }
-            fields.push(field);
-        }
-        Ok(fields)
+            if name.len() > remaining { return Err(Error::Limit); }
+            let value = cursor.string(remaining-name.len())?;
+            Header { name, value, sensitive }
+        };
+        let admitted = fields.admit(field).ok_or(Error::Limit)?;
+        if insert && !table.insert(admitted) { return Err(Error::Limit); }
     }
-
-    /// Input fragments are in wire order and belong to one header block.
-    /// No decoding or table mutation occurs before END_HEADERS. Empty
-    /// fragments are allowed; the frame layer separately limits their count.
-    pub(crate) fn push(&mut self, fragment: &[u8], end_headers: bool) -> Result<Option<Vec<Header>>, Error> {
-        if self.poisoned { return Err(Error::Poisoned); }
-        if fragment.len() > MAX_BLOCK_BYTES-self.block.len() {
-            self.poison();
-            return Err(Error::Limit);
-        }
-        self.block.extend_from_slice(fragment);
-        if !end_headers { return Ok(None); }
-        let block = std::mem::take(&mut self.block);
-        match self.decode_block(&block) {
-            Ok(fields) => Ok(Some(fields)),
-            Err(error) => {
-                self.poison();
-                Err(error)
-            }
-        }
-    }
-
-    fn poison(&mut self) {
-        self.poisoned = true;
-        self.block.clear();
-        self.entries.clear();
-        self.bytes = 0;
-    }
+    Ok(fields.finish())
 }
 
 fn write_integer(out: &mut Vec<u8>, value: usize, mask: u8, flags: u8) {
@@ -242,7 +165,10 @@ fn write_integer(out: &mut Vec<u8>, value: usize, mask: u8, flags: u8) {
         return;
     }
     out.push(flags | mask);
-    let mut value = value-mask as usize;
+    write_remainder(out, value-mask as usize);
+}
+
+fn write_remainder(out: &mut Vec<u8>, mut value: usize) {
     while value >= 128 {
         out.push(((value & 127) as u8) | 128);
         value >>= 7;
@@ -255,23 +181,6 @@ fn write_string(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-fn ascii_eq(name: &[u8], lower: &[u8]) -> bool {
-    if name.len() != lower.len() { return false; }
-    for i in 0..name.len() {
-        let b = name[i];
-        let b = if b >= b'A' && b <= b'Z' { b+32 } else { b };
-        if b != lower[i] { return false; }
-    }
-    true
-}
-
-fn sensitive_name(name: &[u8]) -> bool {
-    ascii_eq(name, b"authorization")
-        || ascii_eq(name, b"proxy-authorization")
-        || ascii_eq(name, b"cookie")
-        || ascii_eq(name, b"set-cookie")
-}
-
 /// Stateless encoder; all fields use literal representations. Sensitive
 /// fields, including forwarded never-indexed fields, are never indexed.
 pub(crate) fn encode(fields: &[Header]) -> Result<Vec<u8>, Error> {
@@ -279,12 +188,10 @@ pub(crate) fn encode(fields: &[Header]) -> Result<Vec<u8>, Error> {
     let mut total = 0usize;
     for field in fields {
         let cost = field.cost()?;
-        if cost > MAX_LIST_BYTES-total { return Err(Error::Limit); }
-        total += cost;
+        total = hpack_context::add_cost(total, cost).ok_or(Error::Limit)?;
     }
     let mut output = Vec::new();
     for field in fields {
-        let flags = if field.sensitive || sensitive_name(&field.name) { 0x10 } else { 0 };
         let mut index = 0usize;
         for i in 0..STATIC.len() {
             if STATIC[i].0 == field.name.as_slice() {
@@ -292,10 +199,10 @@ pub(crate) fn encode(fields: &[Header]) -> Result<Vec<u8>, Error> {
                 break;
             }
         }
-        write_integer(&mut output, index, 15, flags);
+        hpack_context::append_literal_prefix(&mut output, &field.name, field.sensitive, index)?;
         if index == 0 { write_string(&mut output, &field.name); }
         write_string(&mut output, &field.value);
-        // Each raw string uses fewer than FIELD_OVERHEAD framing bytes,
+        // Each raw string uses fewer than 32 framing bytes,
         // hence the list budget also bounds this non-Huffman encoding.
         if output.len() > MAX_BLOCK_BYTES { return Err(Error::Limit); }
     }
@@ -466,18 +373,18 @@ mod tests {
 
         let mut decoder = Decoder::new(4096).unwrap();
         decoder.push(&hex("4001610162"), true).unwrap();
-        assert_eq!(decoder.bytes, 34);
+        assert_eq!(decoder.table_for_test().used(), 34);
         // Evict old table state, then grow without restoring it.
         decoder.push(&[0x20, 0x3f, 0x61], true).unwrap();
-        assert_eq!(decoder.bytes, 0);
-        assert!(decoder.entries.is_empty());
+        assert_eq!(decoder.table_for_test().used(), 0);
+        assert!(decoder.table_for_test().dynamic(0).is_none());
         assert_eq!(decoder.push(&[0xbe], true), Err(Error::Index));
         // A single entry above table capacity evicts existing entries and
         // does not insert the new entry.
         let mut decoder = Decoder::new(40).unwrap();
         decoder.push(&hex("4001610162"), true).unwrap();
         decoder.push(&hex("400161083132333435363738"), true).unwrap();
-        assert!(decoder.entries.is_empty());
+        assert!(decoder.table_for_test().dynamic(0).is_none());
     }
 
     #[test]
@@ -498,6 +405,128 @@ mod tests {
     }
 
     #[test]
+    fn exact_table_charge_order_and_fragment_boundary() {
+        // Each entry costs one name byte + one value byte + 32. Exactly
+        // two fit; the third insertion must evict a, not the newer b.
+        let first = hex("40016101314001620132");
+        let third = hex("4001630133");
+        for cut in 0..=third.len() {
+            let mut decoder = Decoder::new(68).unwrap();
+            decoder.push(&first, true).unwrap();
+            assert_eq!(decoder.table_for_test().used(), 68);
+            assert!(decoder.push(&third[..cut], false).unwrap().is_none());
+            assert_eq!(decoder.table_for_test().used(), 68);
+            assert_eq!(lookup(decoder.table_for_test(), 62).unwrap(), header(b"b", b"2"));
+            assert_eq!(lookup(decoder.table_for_test(), 63).unwrap(), header(b"a", b"1"));
+            assert_eq!(decoder.push(&third[cut..], true).unwrap().unwrap(), vec![header(b"c", b"3")]);
+            assert_eq!(decoder.table_for_test().used(), 68);
+            assert_eq!(lookup(decoder.table_for_test(), 62).unwrap(), header(b"c", b"3"));
+            assert_eq!(lookup(decoder.table_for_test(), 63).unwrap(), header(b"b", b"2"));
+            assert_eq!(lookup(decoder.table_for_test(), 64), Err(Error::Index));
+        }
+
+        // At one byte below the exact two-field charge, only b survives.
+        let mut decoder = Decoder::new(67).unwrap();
+        decoder.push(&first, true).unwrap();
+        assert_eq!(decoder.table_for_test().used(), 34);
+        assert_eq!(lookup(decoder.table_for_test(), 62).unwrap(), header(b"b", b"2"));
+        assert_eq!(lookup(decoder.table_for_test(), 63), Err(Error::Index));
+    }
+
+    #[test]
+    fn complete_and_partitioned_transitions_agree() {
+        let initial = hex("40016101314001620132");
+        for block in [hex("4001630133be"), hex("400163013380")] {
+            let mut whole = Decoder::new(68).unwrap();
+            whole.push(&initial, true).unwrap();
+            let expected = whole.push(&block, true);
+            for first in 0..=block.len() {
+                for second in first..=block.len() {
+                    let mut split = Decoder::new(68).unwrap();
+                    split.push(&initial, true).unwrap();
+                    assert!(split.push(&block[..first], false).unwrap().is_none());
+                    assert!(split.push(&block[first..second], false).unwrap().is_none());
+                    assert_eq!(split.table_for_test().used(), 68);
+                    assert_eq!(lookup(split.table_for_test(), 62).unwrap(), header(b"b", b"2"));
+                    assert_eq!(lookup(split.table_for_test(), 63).unwrap(), header(b"a", b"1"));
+                    assert_eq!(split.push(&block[second..], true), expected);
+                    assert_eq!(split.table_for_test().used(), whole.table_for_test().used());
+                    assert_eq!(split.table_for_test().max(), whole.table_for_test().max());
+                    for offset in 0..=2 {
+                        assert_eq!(split.table_for_test().dynamic(offset), whole.table_for_test().dynamic(offset));
+                    }
+                    assert!(split.buffer_for_test().is_empty());
+                    if expected.is_err() {
+                        assert_eq!(split.push(&[0x82], true), Err(Error::Poisoned));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_decoded_list_limits() {
+        let mut decoder = Decoder::new(0).unwrap();
+        let fields = decoder.push(&vec![0x82; MAX_FIELDS], true).unwrap().unwrap();
+        assert_eq!(fields.len(), MAX_FIELDS);
+
+        // Two charges of 1 + 8159 + 32 = 8192 reach the list cap.
+        // Generate wire strings directly, not through the encoder's list check.
+        for extra in 0..=1 {
+            let mut wire = vec![0x00, 0x01, b'x'];
+            write_string(&mut wire, &vec![b'a'; 8159]);
+            wire.extend_from_slice(&[0x00, 0x01, b'y']);
+            write_string(&mut wire, &vec![b'b'; 8159 + extra]);
+            if extra == 0 {
+                let found = decoder.push(&wire, true).unwrap().unwrap();
+                assert_eq!(found.len(), 2);
+                assert_eq!(found[1].value.len(), 8159);
+            } else {
+                assert_eq!(decoder.push(&wire, true), Err(Error::Limit));
+            }
+        }
+    }
+
+    #[test]
+    fn partial_block_failure_discards_context_and_stays_poisoned() {
+        let mut decoder = Decoder::new(68).unwrap();
+        decoder.push(&hex("4001610131"), true).unwrap();
+        assert!(decoder.push(&hex("4001620132"), false).unwrap().is_none());
+        assert_eq!(decoder.table_for_test().used(), 34);
+        // Final zero index follows a valid insertion in the same block.
+        assert_eq!(decoder.push(&[0x80], true), Err(Error::Index));
+        assert_eq!(decoder.table_for_test().used(), 0);
+        assert!(decoder.table_for_test().dynamic(0).is_none());
+        assert!(decoder.buffer_for_test().is_empty());
+        assert_eq!(decoder.push(b"", false), Err(Error::Poisoned));
+        assert_eq!(decoder.push(&[0x82], true), Err(Error::Poisoned));
+        assert!(decoder.buffer_for_test().is_empty());
+    }
+
+    #[test]
+    fn literal_wire_prefix_uses_whole_case_insensitive_names() {
+        let mut decoder = Decoder::new(MAX_TABLE_BYTES).unwrap();
+        let cases: &[(&[u8], bool, bool)] = &[
+            (b"AuThOrIzAtIoN", false, true), (b"PROXY-AUTHORIZATION", false, true),
+            (b"cOoKiE", false, true), (b"SeT-CoOkIe", false, true),
+            (b"set-cookie", false, true), (b"x-private", true, true),
+            (b"x-cookie", false, false), (b"authorization-extra", false, false),
+            (b"accept-encoding", false, false),
+        ];
+        for &(name, explicit, expected) in cases {
+            let mut field = header(name, b"v");
+            field.sensitive = explicit;
+            let block = encode(&[field]).unwrap();
+            assert_eq!(block[0] & 0xf0, if expected { 0x10 } else { 0x00 });
+            let fields = decoder.push(&block, true).unwrap().unwrap();
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0].sensitive, expected);
+            assert_eq!(fields[0].name.as_slice(), name);
+            assert_eq!(decoder.table_for_test().used(), 0);
+        }
+    }
+
+    #[test]
     fn outbound_never_indexes_sensitive_fields() {
         let mut custom = header(b"x-secret", b"opaque");
         custom.sensitive = true;
@@ -513,8 +542,8 @@ mod tests {
             assert_eq!(actual[i].value, fields[i].value);
             assert_eq!(actual[i].sensitive, i != 0);
         }
-        assert!(decoder.entries.is_empty());
-        assert_eq!(decoder.bytes, 0);
+        assert!(decoder.table_for_test().dynamic(0).is_none());
+        assert_eq!(decoder.table_for_test().used(), 0);
         assert!(encode(&vec![header(b"x", b"y"); MAX_FIELDS+1]).is_err());
     }
 }

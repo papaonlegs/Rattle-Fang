@@ -3,6 +3,22 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.fang_postgres.crate.given use slots-Slots-is_parametric-goal
 from native.List use length-map
+from Rattle.fang_postgres.crate.given use dml-decimal_count-given
+from Rattle.fang_postgres.specs use dml_decimal_fold, dml_decimal_count
+from std.Path use ◌≡◌
 
 pub slots-Slots-is_parametric {𝓁} : slots-Slots-is_parametric-goal {𝓁}
 slots-Slots-is_parametric = grind length-map
+
+-- The remaining iterator continues the checked fold from the accumulated
+-- prefix value; its result is exactly the original fold from zero. The
+-- validated nonempty, width and canonical-leading checks identify that
+-- original fold with the public decimal-count specification.
+abbrev pub dml-decimal_count {𝓁} : dml-decimal_count-given {𝓁, _}
+dml-decimal_count = record {
+  loop-byte = λ now.
+      (dml_decimal_fold now.value now.byte-iterator
+          ≡ dml_decimal_fold 0 now.args.digits.now)
+      × (dml_decimal_fold 0 now.args.digits.now
+          ≡ dml_decimal_count now.args.digits.now);
+}

@@ -141,6 +141,8 @@ jobs:
           go version -m "$RUNNER_TEMP/h2spec" > "$report/build-info.txt"
           "$RUNNER_TEMP/h2spec" --version | tee "$report/h2spec-version.txt"
           grep -Fx "Version: 2.6.0 ($H2SPEC_COMMIT)" "$report/h2spec-version.txt"
+      - name: Check how the runner reads reports
+        run: python3 -I tests/h2spec/test_run.py
       - name: Run complete historical suites and modern targeted controls
         run: |
           timeout 900s python3 -I tests/h2spec/run.py \

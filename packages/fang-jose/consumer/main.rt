@@ -1,0 +1,51 @@
+#![dialect(Rust)]
+
+// Test-only independent application. The arguments contain public fixed-key
+// fixtures produced by Python's stdlib; production keys/tokens never go on
+// command lines and must not be logged.
+use fang::{testing::exchange, App, ApplicationError, Response, Status};
+use fang_jose::{HmacSha256Key, Hs256Profile, UnverifiedToken};
+use std::io;
+
+fn challenge() -> Result<Response, ApplicationError> {
+    let mut r = Response::new(Status::Unauthorized, Vec::new()).ok_or(ApplicationError::Internal)?;
+    r.add_header(b"WWW-Authenticate", b"Bearer").map_err(|_| ApplicationError::Internal)?;
+    Ok(r)
+}
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::try_args().unwrap(); args.next();
+    let alternate = args.next().expect("public interoperability token");
+    let canonical = args.next().expect("public expected signing result");
+    assert!(args.next().is_none());
+    let p = Hs256Profile::new(HmacSha256Key::import(&[0x5a;32]).unwrap(), "at+jwt",
+        "test-issuer", "orders", 0).unwrap();
+    let fields = p.verify(UnverifiedToken::from_bytes(alternate.as_bytes()).unwrap(),120).unwrap();
+    assert_eq!(fields.subject(), Some("alice"));
+    let claims = br#"{"iss":"test-issuer","aud":"orders","sub":"alice","exp":200}"#;
+    assert_eq!(p.sign(claims,120).unwrap().as_slice(), canonical.as_bytes());
+    let mut app = App::new();
+    app.get(b"/whoami", move |request, _| {
+        let v = request.header_values(b"Authorization");
+        if v.len()!=1 { return challenge(); }
+        let Some(token) = v[0].strip_prefix(b"Bearer ") else { return challenge(); };
+        let Ok(input) = UnverifiedToken::from_bytes(token) else { return challenge(); };
+        let Ok(claims) = p.verify(input,120) else { return challenge(); };
+        let Some(subject) = claims.subject() else { return challenge(); };
+        Response::new(Status::Ok,subject.as_bytes().to_vec()).ok_or(ApplicationError::Internal)
+    })?;
+    let router = app.into_router()?;
+    let mut head = b"GET /whoami HTTP/1.1\r\nHost:x\r\nAuthorization: Bearer ".to_vec();
+    head.extend_from_slice(alternate.as_bytes()); head.extend_from_slice(b"\r\n\r\n");
+    let ok = exchange(&router,&head).unwrap();
+    assert!(ok.starts_with(b"HTTP/1.1 200 OK\r\n") && ok.ends_with(b"\r\n\r\nalice"));
+    for input in [
+        b"GET /whoami HTTP/1.1\r\nHost:x\r\n\r\n".as_slice(),
+        b"GET /whoami HTTP/1.1\r\nHost:x\r\nAuthorization: Bearer nope\r\n\r\n",
+    ] {
+        let no = exchange(&router,input).unwrap();
+        assert!(no.starts_with(b"HTTP/1.1 401 Unauthorized\r\n"));
+    }
+    println!("HS256 interoperability and verified Fang application route passed");
+    Ok(())
+}

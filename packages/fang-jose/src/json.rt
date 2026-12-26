@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+
+// Decoder for this profile's two known object grammars, not a general JSON
+// parser. No recursion. Quoted member names are compared AFTER decoding.
+// Unknown and duplicate fields, trailing commas/bytes, unsupported values,
+// malformed UTF-8/escapes/surrogates, and non-integral dates fail closed.
+use crate::{Error, MAX_AUDIENCES, MAX_FIELD_BYTES};
+
+struct Reader<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(src: &'a [u8]) -> Result<Self, Error> {
+        std::str::from_utf8(src).map_err(|_| Error::Json)?;
+        Ok(Self { src, pos: 0 })
+    }
+    fn peek(&self) -> Option<u8> { self.src.get(self.pos).copied() }
+    fn take(&mut self) -> Result<u8, Error> {
+        let c = self.peek().ok_or(Error::Json)?;
+        self.pos += 1;
+        Ok(c)
+    }
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) { self.pos += 1; }
+    }
+    fn expect(&mut self, byte: u8) -> Result<(), Error> {
+        self.ws();
+        if self.take()? != byte { return Err(Error::Json); }
+        Ok(())
+    }
+    fn at(&mut self, byte: u8) -> bool { self.ws(); self.peek() == Some(byte) }
+    fn finished(&mut self) -> Result<(), Error> {
+        self.ws(); if self.pos == self.src.len() { Ok(()) } else { Err(Error::Json) }
+    }
+    fn hex4(&mut self) -> Result<u32, Error> {
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let digit = match self.take()? {
+                c @ b'0'..=b'9' => c - b'0',
+                c @ b'a'..=b'f' => c - b'a' + 10,
+                c @ b'A'..=b'F' => c - b'A' + 10,
+                _ => return Err(Error::Json),
+            };
+            value = (value << 4) | u32::from(digit);
+        }
+        Ok(value)
+    }
+    fn string(&mut self) -> Result<String, Error> {
+        self.expect(b'"')?;
+        let mut out = Vec::new();
+        loop {
+            let c = self.take()?;
+            if c == b'"' { break; }
+            if c < 32 { return Err(Error::Json); }
+            if c != b'\\' {
+                if out.len() >= MAX_FIELD_BYTES { return Err(Error::Limit); }
+                out.push(c); continue;
+            }
+            let escaped = self.take()?;
+            if escaped == b'u' {
+                let mut value = self.hex4()?;
+                if (0xd800..=0xdbff).contains(&value) {
+                    if self.take()? != b'\\' || self.take()? != b'u' { return Err(Error::Json); }
+                    let low = self.hex4()?;
+                    if !(0xdc00..=0xdfff).contains(&low) { return Err(Error::Json); }
+                    value = 0x10000 + ((value - 0xd800) << 10) + (low - 0xdc00);
+                }
+                let ch = char::from_u32(value).ok_or(Error::Json)?;
+                let mut buf = [0u8; 4];
+                let encoded = ch.encode_utf8(&mut buf);
+                if encoded.len() > MAX_FIELD_BYTES - out.len() { return Err(Error::Limit); }
+                out.extend_from_slice(encoded.as_bytes());
+            } else {
+                let byte = match escaped {
+                    b'"' | b'\\' | b'/' => escaped, b'b' => 8, b'f' => 12,
+                    b'n' => b'\n', b'r' => b'\r', b't' => b'\t',
+                    _ => return Err(Error::Json),
+                };
+                if out.len() >= MAX_FIELD_BYTES { return Err(Error::Limit); }
+                out.push(byte);
+            }
+        }
+        let value = String::from_utf8(out).map_err(|_| Error::Json)?;
+        if !crate::valid_value(&value) { return Err(Error::Profile); }
+        Ok(value)
+    }
+    fn date(&mut self) -> Result<u64, Error> {
+        self.ws();
+        let c = self.take()?;
+        if !c.is_ascii_digit() { return Err(Error::Json); }
+        if c == b'0' && matches!(self.peek(), Some(d) if d.is_ascii_digit()) {
+            return Err(Error::Json);
+        }
+        let mut value = u64::from(c - b'0');
+        while let Some(d) = self.peek() {
+            if !d.is_ascii_digit() { break; }
+            self.pos += 1;
+            value = value.checked_mul(10).and_then(|v| v.checked_add(u64::from(d - b'0'))).ok_or(Error::Limit)?;
+        }
+        if value > crate::MAX_DATE { return Err(Error::Limit); }
+        Ok(value)
+    }
+    fn audiences(&mut self) -> Result<Vec<String>, Error> {
+        if self.at(b'"') { return Ok(vec![self.string()?]); }
+        self.expect(b'[')?;
+        let mut out = Vec::new();
+        loop {
+            if out.len() >= MAX_AUDIENCES { return Err(Error::Limit); }
+            let aud = self.string()?;
+            if out.iter().any(|a| a == &aud) { return Err(Error::Profile); }
+            out.push(aud);
+            if self.at(b']') { self.pos += 1; break; }
+            self.expect(b',')?;
+        }
+        Ok(out)
+    }
+}
+
+// Parse all header members and reject anything except a single alg and typ.
+// This function performs no negotiation or key lookup.
+pub(super) fn header(src: &[u8], typ: &str) -> Result<(), Error> {
+    let mut r = Reader::new(src)?;
+    r.expect(b'{')?;
+    let mut alg_seen = false; let mut typ_seen = false;
+    loop {
+        let name = r.string()?; r.expect(b':')?;
+        match name.as_str() {
+            "alg" if !alg_seen => { alg_seen = true; if r.string()? != "HS256" { return Err(Error::Profile); } }
+            "typ" if !typ_seen => { typ_seen = true; if r.string()? != typ { return Err(Error::Profile); } }
+            _ => return Err(Error::Profile),
+        }
+        if r.at(b'}') { r.pos += 1; break; }
+        r.expect(b',')?;
+    }
+    r.finished()?;
+    if alg_seen && typ_seen { Ok(()) } else { Err(Error::Profile) }
+}
+
+pub(super) struct Parsed {
+    pub(super) issuer: String, pub(super) audiences: Vec<String>,
+    pub(super) expiration: u64, pub(super) not_before: Option<u64>,
+    pub(super) issued_at: Option<u64>, pub(super) subject: Option<String>,
+    pub(super) token_id: Option<String>,
+}
+
+pub(super) fn claims(src: &[u8]) -> Result<Parsed, Error> {
+    let mut r = Reader::new(src)?;
+    r.expect(b'{')?;
+    let (mut iss, mut aud, mut exp, mut nbf, mut iat, mut sub, mut jti) =
+        (None, None, None, None, None, None, None);
+    loop {
+        let name = r.string()?; r.expect(b':')?;
+        match name.as_str() {
+            "iss" if iss.is_none() => iss = Some(r.string()?),
+            "aud" if aud.is_none() => aud = Some(r.audiences()?),
+            "exp" if exp.is_none() => exp = Some(r.date()?),
+            "nbf" if nbf.is_none() => nbf = Some(r.date()?),
+            "iat" if iat.is_none() => iat = Some(r.date()?),
+            "sub" if sub.is_none() => sub = Some(r.string()?),
+            "jti" if jti.is_none() => jti = Some(r.string()?),
+            _ => return Err(Error::Profile),
+        }
+        if r.at(b'}') { r.pos += 1; break; }
+        r.expect(b',')?;
+    }
+    r.finished()?;
+    Ok(Parsed { issuer: iss.ok_or(Error::Profile)?, audiences: aud.ok_or(Error::Profile)?,
+        expiration: exp.ok_or(Error::Profile)?, not_before: nbf, issued_at: iat, subject: sub, token_id: jti })
+}

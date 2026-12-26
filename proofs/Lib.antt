@@ -11,23 +11,29 @@ pub mod Transfer
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
-from std.List use List, [], ◌++◌, ◌∷◌
-from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use drop, drop-drop, get_elem?-eq-none, length-take_of_le, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
-from Rattle.fang.specs use decimal
+from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
+from Rattle.fang.types use hpack-Header
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Lemmas.Auto use with_lists
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-delimiter-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-closing-rest-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-host-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-line_bytes-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as pool-identity-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as pool-extra_budget-extra_policy-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
 
 pub ruleset protocol-transfer-default_tactic = (auto, get_elem?-eq-none)
@@ -43,6 +49,48 @@ protocol-head_lines-impl-Lines-run-returns known =
     grind (run_is_its_bytes known.args.self.old known.args.line.old
             (take known.loop-count.count known.args.bytes.now),
         length-take_of_le known.loop-count.count known.args.bytes.now, byte_copy)
+
+-- Insertion appends a newest field while the compressed indices count
+-- backwards. This lemma is about the same vector that the decoder stores.
+pub hpack_sum_snoc {ℓ} : {A : Type ℓ} (width : A → ℕ) (entries : List A) (field : A)
+    → hpack_sum width (entries ++ [ field ]) ≡ hpack_sum width entries + width field
+hpack_sum_snoc _ [] _ = omega
+hpack_sum_snoc width (_ ∷ rest) field = omega only (hpack_sum_snoc width rest field)
+
+-- Vec::remove(0) reports HasAt at zero and the remaining suffix. Relate
+-- its result to the original list before debiting the header width.
+pub hpack_oldest : {A : Type 0} (entries : List A) (field : A)
+    → HasAt entries 0 field → entries ≡ field ∷ drop 1 entries
+hpack_oldest [] _ at = grind only at
+hpack_oldest (_ ∷ _) _ at = grind only at
+
+pub hpack_trim_fits : (budget used : ℕ) (entries : List hpack-Header)
+    → used ≤ budget → hpack_trim budget used entries ≡ entries
+hpack_trim_fits _ _ [] _ = refl
+hpack_trim_fits _ _ (_ ∷ _) fits = grind only fits
+
+pub hpack_trim_step : (budget used : ℕ) (oldest : hpack-Header) (newer : List hpack-Header)
+    → budget < used → hpack_trim budget used (oldest ∷ newer) ≡ hpack_trim budget (used - hpack_width oldest) newer
+hpack_trim_step _ _ _ _ over = grind only over
+
+-- The transition used by Decoder::prepare gives precisely the unpartitioned
+-- input to decode_block, for any sequence of accepted fragments.
+pub hpack_fragment_partition : (prefix : List ℕ) (pieces : List (List ℕ))
+    → hpack_buffered prefix pieces ≡ prefix ++ hpack_join pieces
+hpack_fragment_partition prefix [] = sym (append-nil prefix)
+hpack_fragment_partition prefix (part ∷ rest) =
+    hpack_fragment_partition (prefix ++ part) rest ∙ append_assoc prefix part (hpack_join rest)
+
+-- Congruence for any functional final transition, including one whose value
+-- contains both the result and the final table. Instantiation with an actual
+-- parser requires its own functional relation, not merely a typing proof.
+pub hpack_final_partition {ℓ} : {S R : Type ℓ} (decode : S → List ℕ → R)
+    (initial : S) (prefix : List ℕ) (pieces : List (List ℕ))
+    → decode initial (hpack_buffered prefix pieces) ≡ decode initial (prefix ++ hpack_join pieces)
+hpack_final_partition decode initial prefix pieces =
+    ap (decode initial) (hpack_fragment_partition prefix pieces)
+
+pub ruleset hpack_context-default_tactic = (with_lists, hpack_sum_snoc, hpack_oldest, hpack_trim_fits, hpack_trim_step, append_assoc)
 
 pub buffered_partition {ℓ} : {A : Type ℓ} (start count : ℕ) (buf : List A)
     → take count (drop start buf) ++ drop (start + count) buf ≡ drop start buf

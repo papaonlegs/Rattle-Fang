@@ -15,6 +15,7 @@ mod http2_session;
 mod http2_server;
 mod input_error;
 mod hpack;
+mod hpack_context;
 mod hpack_integer;
 mod hpack_table;
 mod json;

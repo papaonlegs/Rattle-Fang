@@ -1,0 +1,163 @@
+#![dialect(Rust)]
+
+//! Optional bounded selection of trusted static numerical endpoint configuration.
+//! No DNS, sockets, clock, authorization, retries or implicit core behavior.
+mod policy;
+#[cfg(test)]
+mod tests;
+
+/// Absolute static membership cap; choose a smaller positive limit explicitly.
+pub const MAX_ENDPOINTS: u32 = 64;
+
+/// Network-order numerical address bytes, not a hostname, URL or authority.
+/// Constructing this enum does not admit it to a selector.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IpAddress {
+    V4([u8; 4]),
+    V6([u8; 16]),
+}
+
+impl IpAddress {
+    fn admissible(self) -> bool {
+        match self {
+            Self::V4(bytes) => policy::ipv4_first_octet(bytes[0]),
+            Self::V6(bytes) => {
+                // A fixed-size prefix scan: refuse deprecated IPv4-compatible
+                // forms and unspecified, except explicit IPv6 loopback.
+                // Refuse mapped IPv4 rather than admit a second spelling.
+                let mut zero_prefix = 0usize;
+                while zero_prefix < 16 && bytes[zero_prefix] == 0 {
+                    zero_prefix += 1;
+                }
+                let compatible = zero_prefix >= 12 && !(zero_prefix == 15 && bytes[15] == 1);
+                let mapped = zero_prefix == 10 && bytes[10] == 255 && bytes[11] == 255;
+                policy::ipv6_scope(bytes[0], bytes[1], compatible, mapped)
+            }
+        }
+    }
+}
+
+/// A previously validated static numerical endpoint. This is not permission
+/// to connect, a verified peer, a trusted TLS name or a discovered identity.
+/// Supply only operator/application-approved configuration, never request data.
+#[derive(Clone, Copy)]
+pub struct Endpoint {
+    identifier: u64,
+    address: IpAddress,
+    port: u16,
+}
+
+impl Endpoint {
+    /// Nonzero stable local identity/port and the supported numerical forms.
+    /// Explicit private/loopback addresses are allowed for internal services.
+    /// The caller still enforces the real destination and egress/TLS policy.
+    pub fn new(identifier: u64, address: IpAddress, port: u16) -> Option<Self> {
+        if !policy::valid_identity(identifier, port) || !address.admissible() { return None; }
+        Some(Self { identifier, address, port })
+    }
+
+    pub fn identifier(&self) -> u64 { self.identifier }
+    pub fn address(&self) -> IpAddress { self.address }
+    pub fn port(&self) -> u16 { self.port }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Health {
+    Unknown,
+    Ready,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionError {
+    DuplicateIdentifier,
+    DuplicateSocket,
+    Full,
+}
+
+struct Slot {
+    endpoint: Endpoint,
+    health: Health,
+}
+
+/// An independently owned, bounded append-only set of approved static endpoints.
+/// Health updates and selection require exclusive mutable access. No background
+/// checks or shared locks, and no removal/replacement or automatic retries.
+pub struct StaticEndpoints {
+    capacity: u32,
+    slots: Vec<Slot>,
+    next: u32,
+}
+
+impl StaticEndpoints {
+    pub fn new(capacity: u32) -> Option<Self> {
+        if !policy::valid_capacity(capacity) { return None; }
+        Some(Self { capacity, slots: Vec::with_capacity(capacity as usize), next: 0 })
+    }
+
+    pub fn capacity(&self) -> u32 { self.capacity }
+    pub fn len(&self) -> u32 { self.slots.len() as u32 }
+    pub fn is_empty(&self) -> bool { self.slots.is_empty() }
+
+    /// Check duplicates before the absolute membership bound, with stable
+    /// precedence: an existing identifier wins over a duplicate socket.
+    /// Nothing changes on refusal. All new entries begin Unknown.
+    pub fn insert(&mut self, endpoint: Endpoint) -> Result<(), AdmissionError> {
+        let mut duplicate_socket = false;
+        for slot in &self.slots {
+            if slot.endpoint.identifier == endpoint.identifier {
+                return Err(AdmissionError::DuplicateIdentifier);
+            }
+            if slot.endpoint.address == endpoint.address && slot.endpoint.port == endpoint.port {
+                duplicate_socket = true;
+            }
+        }
+        if duplicate_socket { return Err(AdmissionError::DuplicateSocket); }
+        if policy::reserve_slot(self.len(), self.capacity).is_none() {
+            return Err(AdmissionError::Full);
+        }
+        self.slots.push(Slot { endpoint, health: Health::Unknown });
+        Ok(())
+    }
+
+    pub fn health(&self, identifier: u64) -> Option<Health> {
+        for slot in &self.slots {
+            if slot.endpoint.identifier == identifier { return Some(slot.health); }
+        }
+        None
+    }
+
+    /// Record a caller's classification, not actual network health evidence.
+    /// The caller owns observation freshness, identity and synchronization.
+    pub fn set_health(&mut self, identifier: u64, health: Health) -> bool {
+        for slot in &mut self.slots {
+            if slot.endpoint.identifier == identifier {
+                slot.health = health;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Deterministic insertion-order round robin among explicitly Ready
+    /// entries. Inspect at most the current membership size. Only a
+    /// successful selection advances the saved cursor; no eligible endpoint
+    /// means None and no movement. The result is a copy, not a live lease.
+    pub fn select(&mut self) -> Option<Endpoint> {
+        let length = self.len();
+        let mut position = self.next;
+        let mut inspected = 0u32;
+        while let Some(checked) = policy::reserve_slot(inspected, length) {
+            let after = policy::advance(position, length)?;
+            let slot = self.slots.get(position as usize)?;
+            if slot.health == Health::Ready {
+                let endpoint = slot.endpoint;
+                self.next = after;
+                return Some(endpoint);
+            }
+            position = after;
+            inspected = checked;
+        }
+        None
+    }
+}

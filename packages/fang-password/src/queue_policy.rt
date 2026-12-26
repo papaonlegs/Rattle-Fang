@@ -1,0 +1,67 @@
+#![dialect(Rattle)]
+
+use crate::workers::{MAX_QUEUED, MAX_CREDENTIAL_BYTES};
+
+#[total]
+pub(super) fn slot_limit(workers:u32,queued:usize)->Option<usize>
+    ensures {
+        result ≡ cond ((leb 1 workers && leb workers 8) && (leb 1 queued && leb queued 64))
+            (Some (workers + queued)) None
+    }
+{
+    if workers < 1 || workers > 8 { return None; }
+    if queued < 1 || queued > MAX_QUEUED { return None; }
+    Some(workers as usize + queued)
+}
+
+#[total]
+pub(super) fn valid_budget(bytes:usize)->bool
+    ensures { result ≡ (leb 1 bytes && leb bytes 80712) }
+{ 1 <= bytes && bytes <= MAX_CREDENTIAL_BYTES }
+
+#[total]
+pub(super) fn queue_room(queued:usize,maximum:usize)->bool
+    ensures { result ≡ ltb queued maximum }
+{ queued < maximum }
+
+// Prepared owners reserve their future queue position as well as a slot.
+#[total]
+pub(super) fn pending_total(queued: usize, preparing: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb (queued + preparing) 64) (Some (queued + preparing)) None
+    }
+{
+    let sum = queued as u128 + preparing as u128;
+    if sum > MAX_QUEUED as u128 { return None; }
+    Some(sum as usize)
+}
+
+#[total]
+pub(super) fn charge(used:usize,offered:usize,limit:usize)->Option<usize>
+    ensures { result ≡ cond (leb (used + offered) limit) (Some (used + offered)) None }
+{
+    let sum = used as u128 + offered as u128;
+    if sum > limit as u128 { return None; }
+    Some(sum as usize)
+}
+
+#[total]
+pub(super) fn refund(used:usize,amount:usize)->Option<usize>
+    ensures { result ≡ cond (leb amount used) (Some (used - amount)) None }
+{
+    if amount > used { return None; }
+    Some(used - amount)
+}
+
+#[total]
+pub(super) fn next_generation(current:u64)->Option<u64>
+    ensures { result ≡ cond (ltb current 18446744073709551615) (Some (current + 1)) None }
+{
+    if current == u64::MAX { return None; }
+    Some(current + 1)
+}
+
+#[total]
+pub(super) fn same_generation(current:u64,requested:u64)->bool
+    ensures { result ≡ eqb current requested }
+{ current == requested }

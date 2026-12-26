@@ -1,0 +1,88 @@
+name: Fang OpenAPI description evaluation
+
+on:
+  pull_request:
+    paths:
+      - 'tests/openapi/**'
+      - 'tests/check_proof_graph.py'
+      - 'src/**'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'lemmas/**'
+      - 'bazel/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazelversion'
+      - 'docs/OPENAPI_EVALUATION.md'
+      - '.github/workflows/openapi-evaluation.yml'
+      - '.github/workflows/proof-cache.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  description-evaluation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Require exact candidate and check finite description controls
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(cat .bazelversion)" = 9.3.1
+          cmp .bazelversion tests/openapi/.bazelversion
+          python3 -I tests/openapi/check.py fixtures
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build and verify the actual independent evaluation consumer
+        working-directory: tests/openapi
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          test "$(git -C "$RATTLE_WORKSPACE" rev-parse HEAD)" = "$RATTLE_COMMIT"
+          test "$(git -C "$RATTLE_WORKSPACE" rev-parse 'HEAD^{tree}')" = "9493ee9075eac51400db09d3dbdb5c37357a0a0f"
+          flags=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false
+            --color=no --curses=no
+            '--remote_download_regex=^bazel-out/[^/]+/bin/(openapi_fixture([.]verdict|[.]theorem)?|external/rattle[+]/rattle)$')
+          bazel build "${flags[@]}" //:openapi_fixture
+          bazel aquery "${flags[@]}" --output=jsonproto --include_commandline=true \
+            --include_artifacts=true --include_param_files=true \
+            'mnemonic("RattleTheorem|RattleVerdict|RattlePublish|RattleLogic|Genrule|Action", deps(//:openapi_fixture))' \
+            > "$RUNNER_TEMP/openapi-fixture-graph.json"
+          python3 -I check.py native --graph "$RUNNER_TEMP/openapi-fixture-graph.json" \
+            --out "$RUNNER_TEMP/openapi-evaluation" --head "$HEAD_SHA" --base "$BASE_SHA"
+      - name: Retain finite route and description evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: openapi-evaluation-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/openapi-evaluation/
+          if-no-files-found: error
+          retention-days: 30
