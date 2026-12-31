@@ -48,7 +48,8 @@ INJECTIONS = {
          "DISPATCH", "0"),
         ("posts: &mut Vec<ContextPostMiddleware>) -> Result<Option<Response>, ErrorClass> {",
          "PRE_MIDDLEWARE", "0"),
-        ("        while let Some(post) = posts.pop() {", "POST_MIDDLEWARE", "0"),
+        # The start of a binary route has such a loop too, for an early response.
+        ("        };\n        while let Some(post) = posts.pop() {", "POST_MIDDLEWARE", "0"),
         ("Handler::Context(f, pre) => {\n            for &callback in pre {",
          "CONTEXT_PRE", "0"),
     ],
