@@ -142,7 +142,8 @@ def check_observed(observed, target):
         refused = counters["budget_refuse"]
         if refused["before_bytes_sum"] != 0 or refused["after_bytes_sum"] != 0:
             raise RuntimeError("refusal did not observe exhausted budget")
-    exact("budget_release", 5 + probes, TOTAL)
+    # Only a reservation that holds bytes is released: not the refused one, nor those of the probes.
+    exact("budget_release", 4, TOTAL)
     exact("budget_noop", probes, 0)
     for name in ("unbudgeted_noop", "unbudgeted_grow", "unbudgeted_drop"):
         exact(name, 0, 0)

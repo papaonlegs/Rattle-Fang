@@ -134,7 +134,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_logical_target_checks_complete_rows_even_with_other_loss(self):
         counters = {name: {"complete": False} for name in exercise.LOGICAL_NAMES}
-        counters["budget_release"] = {"complete": True, "calls": 6, "logical_bytes": 1}
+        counters["budget_release"] = {"complete": True, "calls": 4, "logical_bytes": 1}
         target = {"complete": False, "counters": counters}
         observed = {"probes": 1, "wire_bytes": 100, "response_body_bytes": 16}
         with self.assertRaisesRegex(RuntimeError, "unexpected complete logical operation: budget_release"):

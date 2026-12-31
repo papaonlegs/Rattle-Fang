@@ -54,6 +54,8 @@ impl<'a> Reservation<'a> {
 
 impl<'a> Drop for Reservation<'a> {
     fn drop(&mut self) {
+        // Nothing to return, so the other connections are not made to wait.
+        if self.bytes == 0 { return; }
         if let Some(budget) = self.budget {
             let mut left = budget.left.lock().unwrap();
             ledger::release(budget.capacity, &mut *left, &mut self.bytes);
@@ -192,6 +194,42 @@ fn a_reservation_takes_exactly_what_is_left_and_a_refusal_takes_nothing() {
     assert_eq!(budget.left(), 0);
     drop(first);
     assert_eq!(budget.left(), 100);
+}
+
+#[test]
+fn an_empty_reservation_is_dropped_without_the_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let budget = BodyBudget::new(10);
+    let unused = Reservation::new(Some(&budget));
+    let mut refused = Reservation::new(Some(&budget));
+    assert!(!refused.hold(11));
+    let mut full = Reservation::new(Some(&budget));
+    assert!(full.hold(10));
+    let (empty, all) = (AtomicBool::new(false), AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let left = budget.left.lock().unwrap();
+        let (empty, all) = (&empty, &all);
+        scope.spawn(move || {
+            drop(unused);
+            drop(refused);
+            empty.store(true, Ordering::SeqCst);
+            // This one has bytes to return and must wait for the lock.
+            drop(full);
+            all.store(true, Ordering::SeqCst);
+        });
+        // A drop that waits for the lock can only end after it is released below, so the test fails and does
+        // not hang.
+        for _ in 0..500 {
+            if empty.load(Ordering::SeqCst) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let seen = (empty.load(Ordering::SeqCst), all.load(Ordering::SeqCst));
+        assert_eq!(*left, 0);
+        drop(left);
+        assert_eq!(seen, (true, false));
+    });
+    assert!(all.load(Ordering::SeqCst));
+    assert_eq!(budget.left(), 10);
 }
 
 #[test]

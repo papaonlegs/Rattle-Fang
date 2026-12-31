@@ -82,6 +82,7 @@ NATIVE_NAMES = (
     "fang::body_budget::a_growing_reservation_doubles_up_to_the_body_limit",
     "fang::body_budget::a_reservation_takes_exactly_what_is_left_and_a_refusal_takes_nothing",
     "fang::body_budget::a_step_never_passes_the_limit_or_the_largest_number",
+    "fang::body_budget::an_empty_reservation_is_dropped_without_the_lock",
     "fang::body_budget::every_short_history_keeps_the_ledger",
     "fang::body_budget::reservations_share_one_budget_and_return_it_once",
     "fang::body_budget::threads_never_hold_more_than_the_budget_together",
