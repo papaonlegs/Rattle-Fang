@@ -244,9 +244,10 @@ enum Admission {
 
 /// Prepare a request for a body of the declared length: the limit comes first, then the shared budget.
 fn admit(head: &Head, request: &mut Request, held: &mut Reservation, limit: usize) -> Admission {
-    if !head.reserve(request, limit) { return Admission::TooLarge; }
-    // Refuse now rather than after the client has sent a part.
+    if head.length() > limit { return Admission::TooLarge; }
+    // Refuse now rather than after the client has sent a part, and before the body takes any memory.
     if !held.hold(head.length()) { return Admission::Busy; }
+    head.size_body(request);
     Admission::Admitted
 }
 
@@ -871,6 +872,33 @@ fn body_budget_refuses_a_body_that_does_not_fit_and_recovers() {
     assert_eq!(budget.left(), 4096);
 }
 
+#[test]
+fn refusals_of_a_declared_body_come_in_order_on_the_wire() {
+    let budget = BodyBudget::new(4096);
+    let mut other = Reservation::new(Some(&budget));
+    assert!(other.hold(4094));
+    // The configured limit is 4,096 bytes, and 2 bytes of the budget are left.
+    let cases: &[(&[u8], &[u8])] = &[
+        // Malformed, over the limit and over the budget: the head answers.
+        (b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 4097x\r\n\r\n", b"HTTP/1.0 400 "),
+        // An unsupported coding comes before the budget too.
+        (b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", b"HTTP/1.0 501 "),
+        // Over the limit and over the budget: the limit answers.
+        (b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 4097\r\n\r\n", b"HTTP/1.0 413 "),
+        // Exactly the limit, and one byte more than is left: the budget answers.
+        (b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 4096\r\n\r\n", b"HTTP/1.0 503 "),
+        (b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\n", b"HTTP/1.0 503 "),
+        // Exactly what is left is served.
+        (b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 2\r\n\r\nab", b"HTTP/1.1 200 "),
+    ];
+    for &(request, status) in cases {
+        let (_, wire) = exchange_under(&budget, request);
+        assert!(wire.starts_with(status));
+        // No refusal keeps a byte, and a served request returns its own.
+        assert_eq!(budget.left(), 2);
+    }
+}
+
 /// The head of a POST request that declares a body of `length` bytes, and the request that it starts.
 #[cfg(test)]
 fn declared(length: usize) -> (Head, Request) {
@@ -889,11 +917,10 @@ fn a_declared_body_meets_its_limit_before_the_budget() {
     let (head, mut request) = declared(4097);
     assert!(matches!(admit(&head, &mut request, &mut held, 4096), Admission::TooLarge));
     assert_eq!((request.body.len(), budget.left()), (0, 10));
-    // Within the limit and over the budget: refused, and nothing is taken. The body was sized before the
-    // budget was asked.
+    // Within the limit and over the budget: refused before the body is sized, and nothing is taken.
     let (head, mut request) = declared(11);
     assert!(matches!(admit(&head, &mut request, &mut held, 4096), Admission::Busy));
-    assert_eq!((request.body.len(), budget.left()), (11, 10));
+    assert_eq!((request.body.len(), request.body.capacity(), budget.left()), (0, 0, 10));
     // Exactly what is left is admitted.
     let (head, mut request) = declared(10);
     assert!(matches!(admit(&head, &mut request, &mut held, 4096), Admission::Admitted));
@@ -1471,9 +1498,10 @@ pub mod testing {
             match head.push(byte) {
                 Progress::More => (),
                 Progress::Complete(version, mut request) => {
-                    if !head.reserve(&mut request, BODY_LIMIT) {
+                    if head.length() > BODY_LIMIT {
                         return Some(Progress::TooLarge(request.method() == b"HEAD"));
                     }
+                    head.size_body(&mut request);
                     let rest = &bytes[index + 1..];
                     if head.chunked() {
                         let mut chunks = Chunks::new(BODY_LIMIT);

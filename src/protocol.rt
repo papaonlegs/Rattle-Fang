@@ -1628,14 +1628,12 @@ impl Head {
 
     pub(super) fn has_body(&self) -> bool { self.chunked() || self.length() != 0 }
 
-    /// Prepare the request for a body that is read completely. False means that its
-    /// declared length exceeds the limit.
-    pub(super) fn reserve(&self, request: &mut Request, limit: usize) -> bool {
+    /// Prepare the request for a body that is read completely. The caller has checked the declared length
+    /// against its limit and reserved it.
+    pub(super) fn size_body(&self, request: &mut Request) {
         let length = self.length();
-        if length > limit { return false; }
         // A declared length costs the client nothing, so a longer body gets its memory as it arrives.
         request.body.resize(length.min(BODY_LIMIT), 0);
-        true
     }
 
     pub(super) fn new(routed: bool) -> Self {
@@ -1893,7 +1891,8 @@ fn parse_with_limit(input: &[u8], limit: usize) -> Progress {
         match head.push(byte) {
             Progress::More => (),
             Progress::Complete(version, mut request) => {
-                if !head.reserve(&mut request, limit) { return Progress::TooLarge(request.method() == b"HEAD"); }
+                if head.length() > limit { return Progress::TooLarge(request.method() == b"HEAD"); }
+                head.size_body(&mut request);
                 return Progress::Complete(version, request);
             }
             decision => return decision,
