@@ -1,0 +1,22 @@
+#![dialect(Rattle)]
+
+/// Keep everything on each side of the first delimiter, including empty slices.
+#[total]
+pub(super) fn split_once(bytes: &[u8], delimiter: u8) -> Option<(&[u8], &[u8])>
+    ensures {
+        elim result [
+            None ↦ specs.edges.NoDelimiter bytes.now delimiter (length bytes.now)
+          | Some pair ↦ specs.edges.Cut bytes.now delimiter pair.0.now pair.1.now
+        ]
+    }
+{
+    let len = bytes.len();
+    let mut index = 0;
+    while index < len {
+        if bytes[index] == delimiter {
+            return Some((bytes.split_at(index).0, bytes.split_at(index + 1).1));
+        }
+        index += 1;
+    }
+    None
+}

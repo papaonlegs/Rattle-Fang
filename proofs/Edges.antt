@@ -1,0 +1,58 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.fang.specs.Edges use Cut, NoDelimiter
+from native.Bool use eqb
+from native.List use drop, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub put_back_byte : (bytes : List ℕ) (i byte : ℕ)
+    → HasAt bytes i byte
+    → bytes ≡ take i bytes ++ (byte ∷ drop (suc i) bytes)
+put_back_byte [] i byte found = grind
+put_back_byte (first ∷ rest) zero byte found = grind
+put_back_byte (first ∷ rest) (suc i) byte found =
+    ap (λ part. first ∷ part) (put_back_byte rest i byte found)
+
+pub cut_rejoins : (bytes : List ℕ) (delimiter : ℕ) (front back : List ℕ)
+    → Cut bytes delimiter front back
+    → bytes ≡ front ++ (delimiter ∷ back)
+cut_rejoins bytes delimiter front back cut =
+    grind (put_back_byte bytes cut.0 delimiter cut.3)
+
+pub request_words_rejoin : (line method rest target version : List ℕ)
+    → Cut line 32 method rest → Cut rest 32 target version
+    → line ≡ method ++ (32 ∷ (target ++ (32 ∷ version)))
+request_words_rejoin line method rest target version first second =
+    cut_rejoins line 32 method rest first
+    ∙ ap (λ tail. method ++ (32 ∷ tail)) (cut_rejoins rest 32 target version second)
+
+-- The converse of `cut_rejoins`: two parts with the delimiter between them are cut there, when the first part
+-- has no delimiter of its own.
+
+-- No byte is the delimiter.
+abbrev pub free_of : ℕ → List ℕ → Bool
+free_of delimiter [] = true
+free_of delimiter (b ∷ rest) = cond (eqb b delimiter) false (free_of delimiter rest)
+
+no_delimiter_after_a_byte : (delimiter b : ℕ) (bytes : List ℕ) (i : ℕ) → eqb b delimiter ≡ false
+    → NoDelimiter bytes delimiter i
+    → (j x : ℕ) → j < suc i → HasAt (b ∷ bytes) j x → eqb x delimiter ≡ false
+no_delimiter_after_a_byte delimiter b bytes i other before zero x less found = grind (other, found)
+no_delimiter_after_a_byte delimiter b bytes i other before (suc j) x less found =
+    before j x (grind only less) found
+
+pub cut_of_parts : (delimiter : ℕ) (front back : List ℕ) → free_of delimiter front ≡ true
+    → Cut (front ++ (delimiter ∷ back)) delimiter front back
+cut_of_parts delimiter [] back free =
+    (0, grind, (λ j x less found. absurd (omega only less)), refl, grind, grind)
+cut_of_parts delimiter (b ∷ front) back free =
+    extend (cut_of_parts delimiter front back (grind (free)))
+  where
+    extend : Cut (front ++ (delimiter ∷ back)) delimiter front back
+        → Cut ((b ∷ front) ++ (delimiter ∷ back)) delimiter (b ∷ front) back
+    extend (i, inside, before, here, first, second) =
+        (suc i, grind (inside),
+         no_delimiter_after_a_byte delimiter b (front ++ (delimiter ∷ back)) i (grind (free)) before,
+         here, ap (λ part. b ∷ part) first, grind (second))

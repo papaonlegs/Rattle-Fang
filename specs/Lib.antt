@@ -1,6 +1,8 @@
 pub mod ContextSlots
 pub mod Cors
+pub mod Edges
 pub mod Framing
+pub mod LineBytes
 pub mod HeadLines
 pub mod Html
 pub mod InputErrors
@@ -24,7 +26,9 @@ from std.Logic use ◌⊎◌
 from Rattle.core.specs.Text.Str use SameButCase
 pub use Rattle.fang.specs.ContextSlots as context_slots
 pub use Rattle.fang.specs.Cors as cors
+pub use Rattle.fang.specs.Edges as edges
 pub use Rattle.fang.specs.Framing as framing
+pub use Rattle.fang.specs.LineBytes as line_bytes
 pub use Rattle.fang.specs.HeadLines as head_lines
 pub use Rattle.fang.specs.Html as html
 pub use Rattle.fang.specs.InputErrors as input_errors

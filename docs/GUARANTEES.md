@@ -252,6 +252,26 @@ Not proved: that the pairs are the ones in the request ([#331](https://github.co
 
 The [text input workflow](../.github/workflows/text-input.yml) follows these sources through the action graph to the production and test verdicts, and [check_text_input_proofs.py](../tests/check_text_input_proofs.py) plants mistakes that the named contract or theorem must refuse. Acceptance requires that workflow on the exact head.
 
+### Request-line and field bytes
+
+The [byte predicates](../src/protocol/line_bytes.rt) and [split at a delimiter](../src/protocol/edges.rt) have total contracts for borrowed byte slices. The [scan invariants](../proofs/Invariants.antt) apply to the remainder of the input on each iteration.
+
+| Production helper | Contract |
+| --- | --- |
+| `token`, `method_token`, `routed_method` | An ASCII token byte, a nonempty sequence of those bytes, and the same sequence excluding the exact method `CONNECT`. Field names use the nonempty token rule. |
+| `field_value` | Every byte is HT or lies between space and tilde inclusive. The empty value is valid. |
+| `target` | Starts with slash. Each percent sign introduces exactly two ASCII hexadecimal digits. The remaining literals are the unreserved characters, sub-delimiters, colon, at sign, slash and question mark. No decoding, case folding or normalization. |
+| `split_once` | Returns the exact slices on either side of the first delimiter, or reports that it is absent. No other delimiter is removed. |
+| `words` | Returns the original routed method and target and a flag for `HTTP/1.1` or `HTTP/1.0`. Rejection requires a missing space, a refused method or target, or an invalid version suffix. |
+
+[LineBytes.antt](../specs/LineBytes.antt) specifies the byte alphabets and a scanner that counts missing hex digits. The [target lemmas](../proofs/LineBytes.antt) relate it in both directions to a slash followed by literals and whole escapes. [Edges.antt](../specs/Edges.antt) says where a line is cut. The [reconstruction lemmas](../proofs/Edges.antt) put the original bytes back together after splitting. The `exact_request_line` lemma reconstructs the entire accepted line from the returned method, target and version flag. The two cuts are at the first spaces and the suffix must match a complete version word, so extra spaces and fourth words fail. In the other direction, `valid_parts_are_words` shows that a routed method, a target and a version word with one space between them are such a line, and `cut_of_parts` that two parts with the delimiter between them are cut there when the first part has none. The byte alphabets themselves are not restated by a theorem; the tests check each of the 256 bytes.
+
+The [caller](../src/protocol.rt) copies the method and target, maps the version flag to the enum and appends each admitted field once. These caller decisions and copies have finite test coverage, including all 256 bytes in a method and field name, all 65,536 candidate escape pairs in both a path and a query, malformed words, a `CONNECT` field, a missing colon and duplicate mixed-case field names with different padding. The Host and transfer-coding grammars, allocator and transport remain outside these contracts.
+
+[check_line_bytes_proofs.py](../tests/check_line_bytes_proofs.py) plants named mistakes in a copy of the committed byte predicates and the split and sends each through the proof-enabled build, where the theorem of the library and the theorem of the library with its tests must both refuse it: at the contract of the changed function, or at a named lemma when the code and the specification are wrong alike. The build must accept an equivalent rewrite of both modules and the unchanged ones. The [request-line and field bytes workflow](../.github/workflows/line-bytes.yml) runs it after checking that the verdicts of the protocol tests and of the exchange program were made without fallback and without axioms.
+
+Verification requires a proof-enabled build and protocol and exchange tests at the proposed revision. No earlier run establishes these contracts.
+
 ### JSON strings that nobody reads
 
 The parser passes the names and strings that a caller does not ask for without decoding them. [json_scan.rt](../src/json_scan.rt) finds the end of each run of bytes that stand for themselves, and its contract against [JsonStrings](../specs/JsonStrings.antt) holds for every sequence of bytes and every start. [proofs/JsonStrings.antt](../proofs/JsonStrings.antt) proves that
@@ -341,7 +361,7 @@ The root [Bazel targets](../BUILD.bazel), [loopback test](../tests/exchange.rt) 
 
 | Area | Evidence and tested scope | Stronger property not claimed |
 | --- | --- | --- |
-| HTTP/1 parsing and exchange | [protocol](../src/protocol.rt), [lib](../src/lib.rt), [loopback](../tests/exchange.rt): bounded request line/fields, Host, fixed and chunked framing, malformed/oversize input, splits, suffix reuse, read/write deadlines and pipelining. Narrow contracts and the framing selection and line discipline theorems above only. | Full grammar equivalence, all-input framing/suffix theorem, protocol conformance or peer progress. |
+| HTTP/1 parsing and exchange | [protocol](../src/protocol.rt), [lib](../src/lib.rt), [loopback](../tests/exchange.rt): bounded request line/fields, Host, fixed and chunked framing, malformed/oversize input, splits, suffix reuse, read/write deadlines and pipelining. The contracts and theorems above cover framing selection, line discipline, byte predicates, target syntax, request-line recognition and slice reconstruction only. | Full grammar equivalence, all-input framing/suffix theorem, protocol conformance or peer progress. |
 | Borrowed request headers | [HTTP/1 and mapped HTTP/2 fixtures](../src/protocol/header_tests.rt) compare first, unique, presence and ordered vector lookups for absent, empty, mixed-case, comma-containing and repeated fields. [Singleton example](../tests/consumer/input_example.rt) distinguishes absence and duplicates. [Allocation measurements](../benchmarks/request-input/README.md) cover the lookup itself on prepared requests. | Upstream preservation of duplicate fields, header-specific syntax or authorization. HTTP/2 mapping precedes lookup. Allocation observations exclude request construction and application callbacks. |
 | Basic extraction in optional fang-auth | [Parser tests](../packages/fang-auth/src/tests.rt) exercise both bounded profiles, duplicate rejection and clearing caller storage on normal return. The [Git fixture](../packages/fang-git-http/tests/fixture.rt) repeats the grant check after upload. | Authentication, transport confidentiality, revocation policy or erasure of the original request header, temporary copies and registers. |
 | Owned lookup in optional fang-git-http | [Unit tests](../packages/fang-git-http/src/ready.rt) check the exact size limit. The [readiness client](../packages/fang-git-http/ready-tests/lookup.py) checks revocation during an upload, refused scheduling, disconnect and shutdown on both transports. | Heap memory that the application does not report, digest derivation, storage policy or erasure of the original header. |

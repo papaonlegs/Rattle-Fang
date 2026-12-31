@@ -2139,9 +2139,11 @@ FANG_SOURCE_PATHS = [
     "src/protocol.rt",
     "src/protocol/binary_headers.rt",
     "src/protocol/chunk_data.rt",
+    "src/protocol/edges.rt",
     "src/protocol/framing.rt",
     "src/protocol/head_lines.rt",
     "src/protocol/header_tests.rt",
+    "src/protocol/line_bytes.rt",
     "src/protocol/multipart.rt",
     "src/protocol/multipart/stream.rt",
     "src/protocol/multipart/stream_tests.rt",
@@ -3055,13 +3057,13 @@ def verify(value, provider, target, ledger, head):
         # proof/spec inventory, without claiming its whole runtime proved.
         fang_owner, fang_root = external_root("fang", "fang")
         fang_specs = tuple(fang_root + "specs/" + name for name in
-                           ("ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
-                            "InputErrors.antt", "Lib.antt", "Mime.antt", "RecordErrors.antt", "TextInput.antt",
-                            "TrustedProxies.antt", "Whitespace.antt"))
+                           ("ContextSlots.antt", "Cors.antt", "Edges.antt", "Framing.antt", "HeadLines.antt",
+                            "Html.antt", "InputErrors.antt", "Lib.antt", "LineBytes.antt", "Mime.antt",
+                            "RecordErrors.antt", "TextInput.antt", "TrustedProxies.antt", "Whitespace.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
-                            ("ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
-                             "InputErrors.antt", "Invariants.antt", "Lib.antt", "Mime.antt", "TextInput.antt",
-                             "TrustedProxies.antt", "Whitespace.antt"))
+                            ("ContextSlots.antt", "Cors.antt", "Edges.antt", "Framing.antt", "HeadLines.antt",
+                             "Html.antt", "InputErrors.antt", "Invariants.antt", "Lib.antt", "LineBytes.antt",
+                             "Mime.antt", "TextInput.antt", "TrustedProxies.antt", "Whitespace.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS
                                   if name != "src/lib.rt")
         fang_c, fang_t, fang_y = shared("fang", "fang", fang_owner, fang_root + "src/lib.rt",

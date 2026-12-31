@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌^◌, ◌<◌, ◌≤◌
 from Rattle.fang.crate.given use content_length-decode-given, context-slots-place-given,
     cors-field_list-impl-FieldList-contains_all-given, cors-field_list-impl-FieldList-contains_members-given,
     cors-lists-member_length-given, hpack_context-impl-Table-evict_to-given,
@@ -11,6 +11,10 @@ from Rattle.fang.crate.given use content_length-decode-given, context-slots-plac
     trusted_proxies-policy-impl-Networks-client_ip-given, trusted_proxies-policy-impl-Networks-contains-given
 from Rattle.fang.specs use capped_decimal, capped_number, hpack_trim
 from Rattle.fang.specs.ContextSlots use Refuses
+from Rattle.fang.crate.given use protocol-edges-split_once-given, protocol-line_bytes-field_value-given,
+    protocol-line_bytes-method_token-given, protocol-line_bytes-target-given
+from Rattle.fang.specs.Edges use NoDelimiter
+from Rattle.fang.specs.LineBytes use field_value, scan, target, token_bytes
 from Rattle.fang.specs.Cors use member_length, members, permits, permits_all
 from Rattle.fang.specs.HeadLines use plain
 from Rattle.fang.specs.Html use escaped
@@ -34,6 +38,30 @@ content_length-decode = record {
   loop-byte = λ now.
       capped_decimal (MAX_STREAM_LIMIT + 1) now.size now.byte-iterator
       ≡ capped_decimal (MAX_STREAM_LIMIT + 1) 0 now.field.now;
+}
+
+abbrev pub protocol-edges-split_once {𝓁} : protocol-edges-split_once-given {𝓁, _}
+protocol-edges-split_once = record {
+  loop-index = λ now.
+      now.index ≤ now.len × NoDelimiter now.bytes.now now.delimiter now.index;
+  loop-index-measure = λ now. now.len - now.index;
+}
+
+abbrev pub protocol-line_bytes-method_token {𝓁} : protocol-line_bytes-method_token-given {𝓁, _}
+protocol-line_bytes-method_token = record {
+  loop-byte = λ now.
+      (0 < length now.method.now) × (token_bytes now.byte-iterator ≡ token_bytes now.method.now);
+}
+
+abbrev pub protocol-line_bytes-field_value {𝓁} : protocol-line_bytes-field_value-given {𝓁, _}
+protocol-line_bytes-field_value = record {
+  loop-byte = λ now. field_value now.byte-iterator ≡ field_value now.value.now;
+}
+
+abbrev pub protocol-line_bytes-target {𝓁} : protocol-line_bytes-target-given {𝓁, _}
+protocol-line_bytes-target = record {
+  loop-byte = λ now.
+      (now.digits ≤ 2) × (scan now.digits now.byte-iterator ≡ target now.raw.now);
 }
 
 abbrev pub protocol-head_lines-impl-Lines-run {𝓁} : protocol-head_lines-impl-Lines-run-given {𝓁, _}

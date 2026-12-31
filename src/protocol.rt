@@ -1,10 +1,12 @@
 mod binary_headers;
 pub use self::binary_headers::BinaryHeaders;
 mod chunk_data;
+mod edges;
 mod framing;
 mod head_lines;
 #[cfg(test)]
 mod header_tests;
+mod line_bytes;
 mod multipart;
 mod ranges;
 mod unsigned;
@@ -15,10 +17,10 @@ pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 pub use self::multipart::{MultipartEvent, MultipartStream, MultipartStreamError};
 pub use self::ranges::ByteRange;
 
+use self::edges::split_once;
 use self::framing::{Coding, Field, Fields, Name, Verdict};
 use self::head_lines::{Lines, Step};
-use self::whitespace::ows;
-pub(crate) use self::whitespace::trim_ows;
+use self::line_bytes::{field_value, token};
 use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonLimits, JsonObject, JsonRecordError,
     JsonIndexError, JsonText, JsonTree, RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
@@ -29,8 +31,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use self::whitespace::ows;
+pub(crate) use self::whitespace::trim_ows;
 pub(super) use self::head_lines::LINE_LIMIT;
 pub(crate) use self::unsigned::parse_u64;
+pub(super) use self::line_bytes::{method_token, routed_method, target};
 const PAIR_LIMIT: usize = 32;
 const COOKIE_LIMIT: usize = 64;
 const METADATA_LINES: usize = 32;
@@ -1302,60 +1307,9 @@ pub(super) enum Version {
     V11,
 }
 
-fn token(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-
-pub(super) fn method_token(method: &[u8]) -> bool {
-    !method.is_empty() && method.iter().all(|b| token(*b))
-}
-
-pub(super) fn routed_method(method: &[u8]) -> bool {
-    method_token(method) && method != b"CONNECT"
-}
-
-pub(super) fn target(raw: &[u8]) -> bool {
-    if !raw.starts_with(b"/") {
-        return false;
-    }
-    let mut i = 0;
-    while i < raw.len() {
-        let b = raw[i];
-        if b == b'%' {
-            if raw.len() - i < 3 || !raw[i + 1].is_ascii_hexdigit() || !raw[i + 2].is_ascii_hexdigit() {
-                return false;
-            }
-            i += 3;
-        } else if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?".contains(&b) {
-            i += 1;
-        } else {
-            return false;
-        }
-    }
-    true
-}
-
 fn request_line(line: &[u8]) -> Option<(Version, Request)> {
-    let mut words = line.split(|b| *b == b' ');
-    let method = words.next()?;
-    if !routed_method(method) {
-        return None;
-    }
-    let raw = words.next()?;
-    if !target(raw) {
-        return None;
-    }
-    let word = words.next()?;
-    if words.next().is_some() {
-        return None;
-    }
-    let version = if word == b"HTTP/1.1" {
-        Version::V11
-    } else if word == b"HTTP/1.0" {
-        Version::V10
-    } else {
-        return None;
-    };
+    let (method, raw, http11) = line_bytes::words(line)?;
+    let version = if http11 { Version::V11 } else { Version::V10 };
     Some((version, Request::from_line(method, raw)))
 }
 
@@ -1562,13 +1516,8 @@ pub(super) fn valid_host(value: &[u8]) -> bool {
 impl Fields {
     fn accept(&mut self, line: &[u8], headers: &mut Vec<(Vec<u8>, Vec<u8>)>, routed: bool, version: Version,
         allow_upgrade: bool, expectation: &mut Expectation) -> bool {
-        let Some(colon) = line.iter().position(|b| *b == b':') else { return false };
-        let name = &line[..colon];
-        let value = &line[colon + 1..];
-        if name.is_empty() || !name.iter().all(|b| token(*b))
-            || !value.iter().all(|b| *b == b'\t' || (*b >= b' ' && *b <= b'~')) {
-            return false;
-        }
+        let Some((name, value)) = split_once(line, b':') else { return false };
+        if !method_token(name) || !field_value(value) { return false; }
         let field = match framing::classify(name) {
             Name::Host => Field::Host(valid_host(value)),
             Name::ContentLength => framing::content_length(trim_ows(value)),
@@ -2091,6 +2040,124 @@ fn raw_target_is_not_decoded_or_normalized() {
     let result = parse(b"GET /a/../%2F?x=/?%20 HTTP/1.1\r\nHost:test\r\n\r\n");
     let Progress::Complete(Version::V11, raw) = result else { panic!("expected a request") };
     assert_eq!(raw.target(), b"/a/../%2F?x=/?%20");
+}
+
+#[test]
+fn methods_and_field_names_accept_the_same_token_bytes() {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~";
+    for byte in 0..=u8::MAX {
+        let allowed = alphabet.contains(&byte);
+        let mut wire = vec![b'M', byte, b't'];
+        wire.extend_from_slice(b" / HTTP/1.0\r\n\r\n");
+        match parse_head(&wire, true, false).0 {
+            Progress::Complete(Version::V10, request) if allowed => {
+                assert_eq!(request.method(), &[b'M', byte, b't']);
+            }
+            Progress::Reject(false) if !allowed => {}
+            _ => panic!("unexpected method decision for {:?}", wire),
+        }
+
+        let mut wire = b"GET / HTTP/1.0\r\n".to_vec();
+        wire.push(byte);
+        wire.extend_from_slice(b"-T: ok\r\n\r\n");
+        match parse_head(&wire, true, false).0 {
+            Progress::Complete(Version::V10, request) if allowed => {
+                assert_eq!(request.headers.len(), 1);
+                assert_eq!(request.headers[0].0.as_slice(), &[byte, b'-', b'T']);
+            }
+            Progress::Reject(false) if !allowed => {}
+            _ => panic!("unexpected field name decision for {:?}", wire),
+        }
+    }
+}
+
+#[test]
+fn connect_is_a_field_name_and_a_field_needs_a_colon() {
+    let valid = b"GET / HTTP/1.0\r\nCONNECT: ok\r\n\r\n";
+    let Progress::Complete(Version::V10, request) = parse_head(valid, true, false).0 else {
+        panic!("CONNECT is a valid field name")
+    };
+    assert_eq!(request.headers.len(), 1);
+    assert_eq!(request.headers[0].0.as_slice(), b"CONNECT");
+    assert_eq!(request.headers[0].1.as_slice(), b"ok");
+
+    let (before, mut head) = parse_head(b"GET / HTTP/1.0\r\nX-Test\r", true, false);
+    assert!(matches!(before, Progress::More));
+    assert!(matches!(head.push(b'\n'), Progress::Reject(false)));
+}
+
+#[test]
+fn percent_escapes_require_both_hex_digits_in_paths_and_queries() {
+    let digits = b"0123456789ABCDEFabcdef";
+    let prefixes: &[&[u8]] = &[b"/p%2F%", b"/p%3f?q=%26%"];
+    for &prefix in prefixes {
+        let mut line = b"GET ".to_vec();
+        let start = line.len();
+        line.extend_from_slice(prefix);
+        let high = line.len();
+        line.extend_from_slice(b"00 HTTP/1.0");
+        for a in 0..=u8::MAX {
+            line[high] = a;
+            for b in 0..=u8::MAX {
+                line[high + 1] = b;
+                let valid = digits.contains(&a) && digits.contains(&b);
+                match request_line(&line) {
+                    Some((Version::V10, request)) if valid => {
+                        assert_eq!(request.target(), &line[start..high + 2]);
+                    }
+                    None if !valid => {}
+                    _ => panic!("unexpected escape decision for {:?}", line),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_words_and_truncated_escapes_fail_at_the_request_line() {
+    let lines: &[&[u8]] = &[b" / HTTP/1.1", b"GET", b"GET /", b"GET  HTTP/1.1", b"GET / ",
+        b"GET / HTTP/1.1 extra", b"GET /\tHTTP/1.1", b"GET / HTTP/1.1\x00",
+        b"GET /%2f%a HTTP/1.1", b"GET /%a?b HTTP/1.1", b"GET /?q=% HTTP/1.1",
+        b"GET /?q=%Af%0 HTTP/1.1", b"GET /%2f# HTTP/1.1"];
+    for &line in lines {
+        let mut wire = line.to_vec();
+        wire.push(b'\r');
+        assert!(matches!(parse_head(&wire, true, false).0, Progress::More), "{:?}", line);
+        wire.push(b'\n');
+        assert!(matches!(parse_head(&wire, true, false).0, Progress::Reject(false)), "{:?}", line);
+    }
+}
+
+#[test]
+fn duplicate_fields_keep_spelling_order_and_only_trim_outer_spaces_and_tabs() {
+    let padding: &[&[u8]] = &[b"", b" ", b"\t", b" \t\t ", b"\t  \t"];
+    for &left in padding {
+        for &right in padding {
+            let mut wire = b"Connect /a%3Fb?c=%2F?d HTTP/1.1\r\nX-a:".to_vec();
+            wire.extend_from_slice(left);
+            wire.extend_from_slice(b":a, \t b:");
+            wire.extend_from_slice(right);
+            wire.extend_from_slice(b"\r\nHost:x\r\nx-A: \t \t\r\nX-a: last\r\n\r\n");
+            let Progress::Complete(Version::V11, request) = parse_head(&wire, true, false).0 else {
+                panic!("expected a complete request for {:?}", wire)
+            };
+            assert_eq!(request.method(), b"Connect");
+            assert_eq!(request.path(), b"/a%3Fb");
+            assert_eq!(request.raw_query().unwrap(), b"c=%2F?d");
+            let fields: &[(&[u8], &[u8])] = &[(b"X-a", b":a, \t b:"), (b"Host", b"x"),
+                (b"x-A", b""), (b"X-a", b"last")];
+            assert_eq!(request.headers.len(), fields.len());
+            for i in 0..fields.len() {
+                assert_eq!(request.headers[i].0.as_slice(), fields[i].0);
+                assert_eq!(request.headers[i].1.as_slice(), fields[i].1);
+            }
+            let values = request.header_values(b"X-A");
+            assert_eq!(values.len(), 3);
+            assert_eq!(values[0], b":a, \t b:");
+            assert_eq!(values[1], b"");
+            assert_eq!(values[2], b"last");
+        }
+    }
 }
 
 #[test]
