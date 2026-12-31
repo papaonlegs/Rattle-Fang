@@ -23,11 +23,8 @@ INPUTS = (".bazelversion", "BUILD.bazel", "MODULE.bazel", "src", "proofs", "spec
 # A wrong decision in one function, with the specification unchanged. The
 # contract of that function must reject it, and nothing else may fail.
 CONTRACTS = (
-    ("edges", "ows", "byte == b'\\t'", "byte == b'\\r'", "carriage return is padding and tab is not"),
-    ("edges", "trim_start", "while start < len &&", "while start + 1 < len &&",
-     "last byte never trimmed from the start"),
-    ("edges", "trim_end", "while end > 0 &&", "while end > 1 &&", "first byte never trimmed from the end"),
-    ("edges", "trim_ows", "trim_end(trim_start(bytes))", "trim_start(bytes)", "padding stays at the end"),
+    ("edges", "split_once", "bytes.split_at(index).0", "bytes.split_at(index + 1).0",
+     "delimiter stays in the first part"),
     ("edges", "split_once", "bytes.split_at(index + 1).1", "bytes.split_at(index).1",
      "delimiter stays in the second part"),
     ("edges", "split_once", "while index < len {", "while index + 1 < len {", "delimiter in the last byte not found"),
@@ -53,10 +50,6 @@ PAIRS = (
      ("bytes.split_at(index + 1).1", "bytes.split_at(index).1"),
      ("(back ≡ drop (i + 1) bytes)", "(back ≡ drop i bytes)"),
      "delimiter stays in the second part"),
-    ("edges", "trim_rejoins",
-     ("trim_end(trim_start(bytes))", "trim_end(trim_end(bytes))"),
-     ("× Leading bytes middle × Trailing middle kept", "× Trailing bytes middle × Trailing middle kept"),
-     "end trimmed twice and the start never"),
     ("line_bytes", "scan_consumes_units",
      ("digits = 2;", "digits = 1;"),
      ("(scan 2 rest)", "(scan 1 rest)"),
@@ -76,7 +69,7 @@ PAIRS = (
 
 # One rewrite of each module that changes nothing observable.
 EQUIVALENT = {
-    "edges": ("byte == b' ' || byte == b'\\t'", "byte == b'\\t' || byte == b' '"),
+    "edges": ("bytes[index] == delimiter", "delimiter == bytes[index]"),
     "line_bytes": ("(byte < b' ' || byte > b'~')", "(byte > b'~' || byte < b' ')"),
 }
 

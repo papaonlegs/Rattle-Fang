@@ -1,42 +1,5 @@
 #![dialect(Rattle)]
 
-#[total]
-pub(super) fn ows(byte: u8) -> bool
-    ensures { result ≡ specs.edges.ows byte }
-{
-    byte == b' ' || byte == b'\t'
-}
-
-#[total]
-fn trim_start(bytes: &[u8]) -> &[u8]
-    ensures { specs.edges.Leading bytes.now result.now }
-{
-    let len = bytes.len();
-    let mut start = 0;
-    while start < len && ows(bytes[start]) {
-        start += 1;
-    }
-    bytes.split_at(start).1
-}
-
-#[total]
-fn trim_end(bytes: &[u8]) -> &[u8]
-    ensures { specs.edges.Trailing bytes.now result.now }
-{
-    let mut end = bytes.len();
-    while end > 0 && ows(bytes[end - 1]) {
-        end -= 1;
-    }
-    bytes.split_at(end).0
-}
-
-#[total]
-pub(crate) fn trim_ows(bytes: &[u8]) -> &[u8]
-    ensures { specs.edges.Trimmed bytes.now result.now }
-{
-    trim_end(trim_start(bytes))
-}
-
 /// Keep everything on each side of the first delimiter, including empty slices.
 #[total]
 pub(super) fn split_once(bytes: &[u8], delimiter: u8) -> Option<(&[u8], &[u8])>

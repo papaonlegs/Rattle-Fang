@@ -1,23 +1,11 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
-from Rattle.core.specs.Sequences.Search use AllBefore, DropsLeading, DropsTrailing
+from Rattle.core.specs.Sequences.Search use AllBefore
 from Rattle.core.specs.Sequences.Slice use HasAt
 from native.Bool use eqb
 from native.List use drop, length, take
-from std.Bool use Bool, false, ◌||◌
+from std.Bool use false
 from std.List use List
 from std.Path use ◌≡◌
-
-abbrev pub ows : ℕ → Bool
-ows byte = eqb byte 32 || eqb byte 9
-
-abbrev pub Leading : List ℕ → List ℕ → Type 0
-Leading bytes rest = DropsLeading ows bytes rest
-
-abbrev pub Trailing : List ℕ → List ℕ → Type 0
-Trailing bytes rest = DropsTrailing ows bytes rest
-
-abbrev pub Trimmed : List ℕ → List ℕ → Type 0
-Trimmed bytes kept = (middle : List ℕ) × Leading bytes middle × Trailing middle kept
 
 abbrev pub NoDelimiter : List ℕ → ℕ → ℕ → Type 0
 NoDelimiter bytes delimiter end =

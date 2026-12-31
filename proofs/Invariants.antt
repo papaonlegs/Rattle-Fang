@@ -11,10 +11,9 @@ from Rattle.fang.crate.given use content_length-decode-given, context-slots-plac
     trusted_proxies-policy-impl-Networks-client_ip-given, trusted_proxies-policy-impl-Networks-contains-given
 from Rattle.fang.specs use capped_decimal, capped_number, hpack_trim
 from Rattle.fang.specs.ContextSlots use Refuses
-from Rattle.core.specs.Sequences.Search use AllBefore, AllFrom
-from Rattle.fang.crate.given use protocol-edges-split_once-given, protocol-edges-trim_end-given, protocol-edges-trim_start-given,
-    protocol-line_bytes-field_value-given, protocol-line_bytes-method_token-given, protocol-line_bytes-target-given
-from Rattle.fang.specs.Edges use NoDelimiter, ows
+from Rattle.fang.crate.given use protocol-edges-split_once-given, protocol-line_bytes-field_value-given,
+    protocol-line_bytes-method_token-given, protocol-line_bytes-target-given
+from Rattle.fang.specs.Edges use NoDelimiter
 from Rattle.fang.specs.LineBytes use field_value, scan, target, token_bytes
 from Rattle.fang.specs.Cors use member_length, members, permits, permits_all
 from Rattle.fang.specs.HeadLines use plain
@@ -39,20 +38,6 @@ content_length-decode = record {
   loop-byte = λ now.
       capped_decimal (MAX_STREAM_LIMIT + 1) now.size now.byte-iterator
       ≡ capped_decimal (MAX_STREAM_LIMIT + 1) 0 now.field.now;
-}
-
-abbrev pub protocol-edges-trim_start {𝓁} : protocol-edges-trim_start-given {𝓁, _}
-protocol-edges-trim_start = record {
-  loop-start = λ now.
-      now.start ≤ now.len × AllBefore now.bytes.now now.start λ byte. ows byte ≡ true;
-  loop-start-measure = λ now. now.len - now.start;
-}
-
-abbrev pub protocol-edges-trim_end {𝓁} : protocol-edges-trim_end-given {𝓁, _}
-protocol-edges-trim_end = record {
-  loop-end = λ now.
-      now.end ≤ length now.bytes.now × AllFrom now.bytes.now now.end λ byte. ows byte ≡ true;
-  loop-end-measure = λ now. now.end;
 }
 
 abbrev pub protocol-edges-split_once {𝓁} : protocol-edges-split_once-given {𝓁, _}
