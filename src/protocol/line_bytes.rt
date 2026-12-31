@@ -1,0 +1,10 @@
+#![dialect(Rattle)]
+
+#[total]
+pub(super) fn token(byte: u8) -> bool
+    ensures { result ≡ specs.line_bytes.token byte }
+{
+    byte.is_ascii_alphanumeric()
+        || matches!(byte, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+'
+            | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+}

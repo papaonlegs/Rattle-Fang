@@ -1,0 +1,128 @@
+-- Payload that is taken in runs gives what single bytes give.
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌-◌, ◌≤◌
+from Rattle.fang.crate.proofs.Chunks use body_is_within_its_limit
+from Rattle.fang.specs.Chunks use Ended, Next, Outcome, Refused, Waiting, added, adds, after_bytes, after_run, complete,
+    in_runs, outcome, payload_of, push, run_length, start, with_payload
+from Rattle.fang.types use protocol-ChunkState as State, protocol-Chunks as Chunks
+from RattleGenerated.Prelude use Err, None, Ok, Some
+from native.Bool use eqb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- One byte of payload is a run of one byte.
+one_byte : (c : Chunks) (n b left : ℕ) → c.state ≡ State.Data (suc n)
+    → (push c b left ≡ Ok (after_run c 1, false)) × (added c b ≡ b ∷ [])
+one_byte c n b left here = grind
+
+-- Two runs, the first of one byte, are one run.
+runs_join : (c : Chunks) (n more : ℕ) → c.state ≡ State.Data (suc (suc n)) → suc more ≤ suc n
+    → (after_run (after_run c 1) (suc more) ≡ after_run c (suc (suc more)))
+        × ((after_run c 1).state ≡ State.Data (suc n))
+runs_join c n more here within = grind
+
+-- A run of payload gives what its bytes give one at a time.
+run_is_its_bytes : (count n : ℕ) (wire : List ℕ) (c : Chunks) (left : ℕ)
+    → c.state ≡ State.Data n → count ≤ n → count ≤ length wire
+    → outcome c left wire ≡ adds (take count wire) (outcome (after_run c count) (left - count) (drop count wire))
+run_is_its_bytes zero n wire c left here within there = grind
+run_is_its_bytes (suc count) n [] c left here within there = absurd (omega only there)
+run_is_its_bytes (suc count) zero (b ∷ wire) c left here within there = absurd (omega only within)
+run_is_its_bytes (suc zero) (suc n) (b ∷ wire) c left here within there = grind (one_byte c n b left here)
+run_is_its_bytes (suc (suc more)) (suc zero) (b ∷ wire) c left here within there = absurd (omega only within)
+run_is_its_bytes (suc (suc more)) (suc (suc n)) (b ∷ wire) c left here within there =
+    grind (one_byte c (suc n) b left here, runs_join c n more here (omega only within),
+        run_is_its_bytes (suc more) (suc n) wire (after_run c 1) (left - 1)
+            (runs_join c n more here (omega only within)).1 (omega only within) (omega only there))
+
+abbrev Same : List ℕ → Type 0
+Same allowed = (c : Chunks) (left : ℕ) (wire : List ℕ) → in_runs c left allowed wire ≡ outcome c left wire
+
+byte_same : (c : Chunks) (left b : ℕ) (wire later : List ℕ) (taken : Next) → Same later
+    → elim taken [
+            Err error ↦ ([], Refused error)
+          | Ok next ↦ adds (added c b)
+                (cond next.1 ([], Ended wire) (in_runs next.0 (left - length (added c b)) later wire))
+        ]
+    ≡ elim taken [
+            Err error ↦ ([], Refused error)
+          | Ok next ↦ adds (added c b)
+                (cond next.1 ([], Ended wire) (outcome next.0 (left - length (added c b)) wire))
+        ]
+byte_same c left b wire later (Err error) same = refl
+byte_same c left b wire later (Ok (next, true)) same = refl
+byte_same c left b wire later (Ok (next, false)) same = grind (same next (left - length (added c b)) wire)
+
+-- The run that the decoder takes is payload, and it is there.
+run_fits : (s : State) (c : Chunks) (allowed there count : ℕ) → c.state ≡ s
+    → run_length c (min allowed there) ≡ count → eqb count 0 ≡ false
+    → (n : ℕ) × (c.state ≡ State.Data n) × (count ≤ n) × (count ≤ there)
+run_fits State.Size c allowed there count here long some = absurd (grind)
+run_fits (State.Data n) c allowed there count here long some = (n, here, grind, grind)
+run_fits State.DataCr c allowed there count here long some = absurd (grind)
+run_fits State.DataLf c allowed there count here long some = absurd (grind)
+run_fits State.FinalCr c allowed there count here long some = absurd (grind)
+run_fits State.FinalLf c allowed there count here long some = absurd (grind)
+
+step_same : (c : Chunks) (left allowed b : ℕ) (later wire : List ℕ) (count : ℕ) (none : Bool)
+    → run_length c (min allowed (length (b ∷ wire))) ≡ count → eqb count 0 ≡ none → Same later
+    → in_runs c left (allowed ∷ later) (b ∷ wire) ≡ outcome c left (b ∷ wire)
+step_same c left allowed b later wire count true long empty same =
+    grind (long, empty, byte_same c left b wire later (push c b left) same)
+step_same c left allowed b later wire count false long some same =
+    let (n, here, within, there) = run_fits c.state c allowed (length (b ∷ wire)) count refl long some in
+    grind (long, some, same (after_run c count) (left - count) (drop count (b ∷ wire)),
+        run_is_its_bytes count n (b ∷ wire) c left here within there)
+
+-- However a caller divides the payload into runs, it stores the same payload, refuses for the same reason, and
+-- ends the body at the same byte as one byte at a time. A run that isn't allowed is a single byte. The statement
+-- does not name the refused byte.
+pub runs_give_what_bytes_give : (allowed : List ℕ) → Same allowed
+runs_give_what_bytes_give [] c left wire = refl
+runs_give_what_bytes_give (first ∷ later) c left [] = refl
+runs_give_what_bytes_give (first ∷ later) c left (b ∷ wire) =
+    step_same c left first b later wire (run_length c (min first (length (b ∷ wire))))
+        (eqb (run_length c (min first (length (b ∷ wire)))) 0) refl refl (runs_give_what_bytes_give later)
+
+-- The outcome is what the theorems about single bytes speak of: the payload, the end of the body and the decoder
+-- of a body that goes on.
+abbrev Told : Chunks → ℕ → List ℕ → Outcome → Type 0
+Told c left wire seen =
+    (payload_of c left wire ≡ seen.0)
+        × (complete c left wire ≡ elim seen.1 [ Ended rest ↦ Some (seen.0, rest) | _ ↦ None ])
+        × (after_bytes c left wire ≡ elim seen.1 [ Waiting last ↦ Some last | _ ↦ None ])
+
+told_step : (c : Chunks) (left b : ℕ) (wire : List ℕ) (taken : Next) (later : Outcome) → push c b left ≡ taken
+    → ((next : Chunks) → taken ≡ Ok (next, false)
+        → (outcome next (left - length (added c b)) wire ≡ later)
+            × Told next (left - length (added c b)) wire later)
+    → Told c left (b ∷ wire) (outcome c left (b ∷ wire))
+told_step c left b wire (Err error) later taken told = grind (taken)
+told_step c left b wire (Ok (next, true)) later taken told = grind (taken)
+told_step c left b wire (Ok (next, false)) (payload, Refused error) taken told = grind (taken, told next refl)
+told_step c left b wire (Ok (next, false)) (payload, Ended rest) taken told = grind (taken, told next refl)
+told_step c left b wire (Ok (next, false)) (payload, Waiting last) taken told = grind (taken, told next refl)
+
+told_next : (c : Chunks) (left b : ℕ) (wire : List ℕ) (taken : Next) → push c b left ≡ taken
+    → ((next : Chunks) (room : ℕ) → Told next room wire (outcome next room wire))
+    → Told c left (b ∷ wire) (outcome c left (b ∷ wire))
+told_next c left b wire (Err error) taken told =
+    told_step c left b wire (Err error) ([], Refused error) taken (λ next impossible. absurd (grind only impossible))
+told_next c left b wire (Ok (next, true)) taken told =
+    told_step c left b wire (Ok (next, true)) ([], Ended wire) taken
+        (λ other impossible. absurd (grind only impossible))
+told_next c left b wire (Ok (next, false)) taken told =
+    told_step c left b wire (Ok (next, false)) (outcome next (left - length (added c b)) wire) taken
+        (λ other same. grind (same, told next (left - length (added c b))))
+
+pub outcome_tells : (wire : List ℕ) (c : Chunks) (left : ℕ) → Told c left wire (outcome c left wire)
+outcome_tells [] c left = grind
+outcome_tells (b ∷ wire) c left = told_next c left b wire (push c b left) refl (outcome_tells wire)
+
+-- So a body that is read in runs never stores more payload than its limit either.
+pub runs_stay_within_the_limit : (limit : ℕ) (allowed wire : List ℕ)
+    → length (in_runs (start limit) limit allowed wire).0 ≤ limit
+runs_stay_within_the_limit limit allowed wire =
+    grind (runs_give_what_bytes_give allowed (start limit) limit wire, outcome_tells wire (start limit) limit,
+        body_is_within_its_limit limit wire)

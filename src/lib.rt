@@ -75,6 +75,7 @@ pub use crate::websocket::{WebSocketError, WebSocketEvent, WebSocketMessage, Web
 pub use crate::trusted_proxies::TrustedProxies;
 
 use crate::body_budget::{BodyBudget, Reservation};
+pub(crate) use crate::chunk_size::hex;
 use crate::protocol::{Head, Progress};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -91,15 +92,6 @@ const MAX_BODY_LIMIT: usize = 67108864;
 const MAX_STREAM_LIMIT: usize = 1099511627776;
 const CLOSE_DRAIN_BYTES: usize = 65536;
 const CLOSE_DRAIN_MILLIS: u64 = 100;
-
-fn hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
 
 fn remaining(start: Instant, total: Duration, per_call: Duration) -> Option<Duration> {
     let elapsed = Instant::try_now().ok()?.checked_duration_since(start)?;

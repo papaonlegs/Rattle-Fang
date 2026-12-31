@@ -1,0 +1,10 @@
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Text.Char use is_ascii_alphanumeric, is_within
+from native.Bool use eqb
+from std.Bool use Bool, ◌||◌
+
+-- The punctuation ranges are # through apostrophe, * through +, - through .
+-- and ^ through grave accent. The remaining signs are !, | and ~.
+abbrev pub token : ℕ → Bool
+token b = is_ascii_alphanumeric b || eqb b 33 || is_within 35 39 b || is_within 42 43 b
+    || is_within 45 46 b || is_within 94 96 b || eqb b 124 || eqb b 126

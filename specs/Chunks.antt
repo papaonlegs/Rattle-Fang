@@ -1,0 +1,297 @@
+-- The HTTP/1 chunked coding: what a chunk line says, and what the decoder does with each byte of a body.
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌/◌, ◌≤◌
+from Rattle.fang.specs.LineBytes use token
+from Rattle.fang.specs.Whitespace use is_ows as ows
+from Rattle.fang.types use protocol-ChunkError as Error, protocol-ChunkState as State, protocol-Chunks as Chunks,
+    protocol-chunks-Place as Place
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from Rattle.core.specs.Text.Char use is_within
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+abbrev pub hex : ℕ → Option ℕ
+hex b =
+    cond (is_within 48 57 b) (Some (b - 48))
+        (cond (is_within 65 70 b) (Some (b - 55)) (cond (is_within 97 102 b) (Some (b - 87)) None))
+
+abbrev pub is_hex : ℕ → Bool
+is_hex b = elim (hex b) [ None ↦ false | Some _ ↦ true ]
+
+-- What may follow the size or a value.
+abbrev pub separator : ℕ → Option Place
+separator b = cond (ows b) (Some Place.Gap) (cond (eqb b 59) (Some Place.BeforeName) None)
+
+-- What may follow an extension name.
+abbrev pub named : ℕ → Option Place
+named b =
+    cond (ows b) (Some Place.AfterName)
+        (cond (eqb b 61) (Some Place.BeforeValue) (cond (eqb b 59) (Some Place.BeforeName) None))
+
+abbrev pub quoted : ℕ → Bool → Option Place
+quoted b escaped =
+    cond (eqb b 9 || (not (ltb b 32) && not (eqb b 127)))
+        (cond escaped (Some Place.Quoted)
+            (cond (eqb b 34) (Some Place.Closed)
+                (cond (eqb b 92) (Some Place.Escaped) (Some Place.Quoted))))
+        None
+
+abbrev pub step : Place → ℕ → Option Place
+step Place.Start b = cond (is_hex b) (Some Place.Digits) None
+step Place.Digits b = cond (is_hex b) (Some Place.Digits) (separator b)
+step Place.Gap b = separator b
+step Place.BeforeName b = cond (ows b) (Some Place.BeforeName) (cond (token b) (Some Place.Name) None)
+step Place.Name b = cond (token b) (Some Place.Name) (named b)
+step Place.AfterName b = named b
+step Place.BeforeValue b =
+    cond (ows b) (Some Place.BeforeValue)
+        (cond (eqb b 34) (Some Place.Quoted) (cond (token b) (Some Place.Value) None))
+step Place.Value b = cond (token b) (Some Place.Value) (separator b)
+step Place.Quoted b = quoted b false
+step Place.Escaped b = quoted b true
+step Place.Closed b = separator b
+
+-- Whether a name, a value or a quoted text simply goes on.
+abbrev pub continues : Place → ℕ → Bool
+continues Place.Name b = token b
+continues Place.Value b = token b
+continues Place.Quoted b = not (eqb b 34) && not (eqb b 92) && (eqb b 9 || (not (ltb b 32) && not (eqb b 127)))
+continues _ b = false
+
+-- The value of a further digit of the size.
+abbrev pub size_digit : Place → ℕ → Option ℕ
+size_digit Place.Start b = hex b
+size_digit Place.Digits b = hex b
+size_digit _ b = None
+
+-- Where a line may end.
+abbrev pub ends : Place → Bool
+ends Place.Digits = true
+ends Place.Name = true
+ends Place.Value = true
+ends Place.Closed = true
+ends _ = false
+
+-- The size with one more digit of at most 15. It has no value once it is more than `left`.
+abbrev pub grown : ℕ → Option ℕ → ℕ → Option ℕ
+grown left None digit = None
+grown left (Some n) digit = cond (leb digit 15 && leb (16 * n + digit) left) (Some (16 * n + digit)) None
+
+abbrev pub extend : ℕ → Option ℕ → ℕ → Option ℕ
+extend left size b = elim (hex b) [ None ↦ None | Some digit ↦ grown left size digit ]
+
+abbrev pub sized : ℕ → Place → Option ℕ → ℕ → Option ℕ
+sized left Place.Digits size b = extend left size b
+sized left _ size b = size
+
+abbrev pub verdict : Place → Option ℕ → Result ℕ Error
+verdict place size =
+    cond (ends place) (elim size [ None ↦ Err Error.TooLarge | Some n ↦ Ok n ]) (Err Error.Malformed)
+
+abbrev pub read : ℕ → Place → Option ℕ → List ℕ → Result ℕ Error
+read left place size [] = verdict place size
+read left place size (b ∷ rest) =
+    elim (step place b) [
+        None ↦ Err Error.Malformed
+      | Some next ↦ read left next (sized left next size b) rest
+    ]
+
+-- The size that a chunk line without its line ending declares.
+abbrev pub line : ℕ → List ℕ → Result ℕ Error
+line left text = read left Place.Start (Some 0) text
+
+-- Whether the line so far ends in a carriage return.
+abbrev pub returned : List ℕ → Bool
+returned text = elim (get_elem? text (length text - 1)) [ none ↦ false | some b ↦ eqb b 13 ]
+
+-- The most bytes in a chunk line, with its line ending.
+abbrev pub line_limit : ℕ
+line_limit = 1024
+
+-- The framing bytes that every body may use, and the body bytes for which a larger one may use a further framing byte.
+abbrev pub least_overhead_limit : ℕ
+least_overhead_limit = 65536
+
+abbrev pub bytes_per_overhead : ℕ
+bytes_per_overhead = 16
+
+abbrev pub start : ℕ → Chunks
+start limit = record {
+    state = State.Size; line = []; overhead = 0;
+    overhead_limit = cond (ltb least_overhead_limit (limit / bytes_per_overhead)) (limit / bytes_per_overhead)
+        least_overhead_limit }
+
+-- The decoder after a byte, and whether that byte was the last one of the body.
+abbrev pub Next : Type 0
+Next = Result (Chunks × Bool) Error
+
+abbrev pub onward : Chunks → State → Next
+onward c state = Ok (record c { state = state }, false)
+
+abbrev pub opened : Chunks → Result ℕ Error → Next
+opened c (Err error) = Err error
+opened c (Ok size) = Ok (record c { state = cond (eqb size 0) State.FinalCr (State.Data size); line = [] }, false)
+
+abbrev pub line_byte : Chunks → ℕ → ℕ → Next
+line_byte c b left =
+    cond (leb line_limit (length c.line)) (Err Error.TooLarge)
+        (cond (eqb b 10)
+            (cond (returned c.line) (opened c (line left (take (length c.line - 1) c.line))) (Err Error.Malformed))
+            (cond (returned c.line) (Err Error.Malformed) (Ok (record c { line = c.line ++ (b ∷ []) }, false))))
+
+-- A byte that isn't payload. It has already been counted.
+abbrev pub framing : State → Chunks → ℕ → ℕ → Next
+framing State.Size c b left = line_byte c b left
+framing (State.Data _) c b left = Err Error.Malformed
+framing State.DataCr c b left = cond (eqb b 13) (onward c State.DataLf) (Err Error.Malformed)
+framing State.DataLf c b left = cond (eqb b 10) (onward c State.Size) (Err Error.Malformed)
+framing State.FinalCr c b left = cond (eqb b 13) (onward c State.FinalLf) (Err Error.Malformed)
+framing State.FinalLf c b left = cond (eqb b 10) (Ok (c, true)) (Err Error.Malformed)
+
+abbrev pub payload : Chunks → ℕ → Next
+payload c n = cond (eqb n 0) (Err Error.Malformed) (onward c (cond (eqb n 1) State.DataCr (State.Data (n - 1))))
+
+-- One byte, when at most `left` more payload bytes are allowed.
+abbrev pub push : Chunks → ℕ → ℕ → Next
+push c b left =
+    elim c.state [
+        State.Data n ↦ payload c n
+      | _ ↦ cond (leb c.overhead_limit c.overhead) (Err Error.TooLarge)
+            (framing c.state (record c { overhead = c.overhead + 1 }) b left)
+    ]
+
+-- The payload that a byte adds.
+abbrev pub added : Chunks → ℕ → List ℕ
+added c b = elim c.state [ State.Data n ↦ cond (eqb n 0) [] (b ∷ []) | _ ↦ [] ]
+
+-- The answer to a byte, and the decoder after it. After an error the decoder is not described.
+abbrev pub Answers : Next → Result Bool Error → Chunks → Type 0
+Answers next (Ok done) after = next ≡ Ok (after, done)
+Answers next (Err error) after = next ≡ Err error
+
+-- The number that hexadecimal digits spell when they continue the digits of `n`. It ends at the first other byte.
+abbrev pub number : ℕ → List ℕ → ℕ
+number n [] = n
+number n (b ∷ rest) = elim (hex b) [ None ↦ n | Some digit ↦ number (16 * n + digit) rest ]
+
+-- Whether the rest of a line is well formed, whatever its size.
+abbrev pub scan : Place → List ℕ → Bool
+scan place [] = ends place
+scan place (b ∷ rest) = elim (step place b) [ None ↦ false | Some next ↦ scan next rest ]
+
+-- What a decoder makes of some bytes, one at a time, until it refuses one or the body ends: the payload, when
+-- at most `left` bytes of it are allowed.
+abbrev pub payload_of : Chunks → ℕ → List ℕ → List ℕ
+payload_of c left [] = []
+payload_of c left (b ∷ wire) =
+    elim (push c b left) [
+        Err _ ↦ []
+      | Ok next ↦ added c b ++ cond next.1 [] (payload_of next.0 (left - length (added c b)) wire)
+    ]
+
+-- The decoder after bytes that it all takes and that don't end the body.
+abbrev pub after_bytes : Chunks → ℕ → List ℕ → Option Chunks
+after_bytes c left [] = Some c
+after_bytes c left (b ∷ wire) =
+    elim (push c b left) [
+        Err _ ↦ None
+      | Ok next ↦ cond next.1 None (after_bytes next.0 (left - length (added c b)) wire)
+    ]
+
+-- Whether no byte ends the line.
+abbrev pub plain : List ℕ → Bool
+plain [] = true
+plain (b ∷ rest) = not (eqb b 13) && not (eqb b 10) && plain rest
+
+-- The payload and what follows the body, for a body that ends within the bytes.
+abbrev pub Decoded : Type 0
+Decoded = Option (List ℕ × List ℕ)
+
+abbrev pub with_payload : List ℕ → Decoded → Decoded
+with_payload bytes None = None
+with_payload bytes (Some result) = Some (bytes ++ result.0, result.1)
+
+abbrev pub complete : Chunks → ℕ → List ℕ → Decoded
+complete c left [] = None
+complete c left (b ∷ wire) =
+    elim (push c b left) [
+        Err _ ↦ None
+      | Ok next ↦ cond next.1 (Some ([], wire))
+            (with_payload (added c b) (complete next.0 (left - length (added c b)) wire))
+    ]
+
+-- The chunks of a body: each one's size line without its ending, and its data.
+abbrev pub Encoded : Type 0
+Encoded = List (List ℕ × List ℕ)
+
+abbrev pub encoded : Encoded → List ℕ → List ℕ → List ℕ
+encoded [] last rest = last ++ (13 ∷ 10 ∷ 13 ∷ 10 ∷ rest)
+encoded (chunk ∷ more) last rest = chunk.0 ++ (13 ∷ 10 ∷ (chunk.1 ++ (13 ∷ 10 ∷ encoded more last rest)))
+
+abbrev pub joined : Encoded → List ℕ
+joined [] = []
+joined (chunk ∷ more) = chunk.1 ++ joined more
+
+-- Whether a body is correct and fits: every size line gives the length of its data, which isn't empty. The last
+-- line gives zero. `left` limits the payload that is still to come, and `room` the framing bytes.
+abbrev pub admitted : ℕ → ℕ → Encoded → List ℕ → Type 0
+admitted left room [] last = (line left last ≡ Ok 0) × (length last + 2 ≤ line_limit) × (length last + 4 ≤ room)
+admitted left room (chunk ∷ more) last =
+    (line left chunk.0 ≡ Ok (length chunk.1)) × (0 < length chunk.1) × (length chunk.0 + 2 ≤ line_limit)
+        × (length chunk.0 + 4 ≤ room)
+        × admitted (left - length chunk.1) (room - (length chunk.0 + 4)) more last
+
+-- What becomes of a body within some bytes: a byte is refused, the body ends with some bytes after it, or the
+-- decoder waits for more.
+pub data Fate : Type 0 where
+  Refused : (error : Error) → Fate
+  Ended : (rest : List ℕ) → Fate
+  Waiting : (decoder : Chunks) → Fate
+
+-- The payload that has been stored, and what becomes of the body.
+abbrev pub Outcome : Type 0
+Outcome = List ℕ × Fate
+
+abbrev pub adds : List ℕ → Outcome → Outcome
+adds bytes later = (bytes ++ later.0, later.1)
+
+-- What a decoder makes of some bytes, one at a time.
+abbrev pub outcome : Chunks → ℕ → List ℕ → Outcome
+outcome c left [] = ([], Waiting c)
+outcome c left (b ∷ wire) =
+    elim (push c b left) [
+        Err error ↦ ([], Refused error)
+      | Ok next ↦ adds (added c b)
+            (cond next.1 ([], Ended wire) (outcome next.0 (left - length (added c b)) wire))
+    ]
+
+-- How many payload bytes the decoder takes at once when `available` bytes may be taken, and the decoder then.
+abbrev pub run_length : Chunks → ℕ → ℕ
+run_length c available = elim c.state [ State.Data n ↦ min n available | _ ↦ 0 ]
+
+abbrev pub after_run : Chunks → ℕ → Chunks
+after_run c count =
+    cond (eqb count 0) c
+        (elim c.state [
+            State.Data n ↦ record c { state = cond (eqb count n) State.DataCr (State.Data (n - count)) }
+          | _ ↦ c
+        ])
+
+-- The same for a caller that takes payload in runs. Before each step it allows a run of some length, which may be
+-- zero. The step takes that run, or a single byte if there is none. After the last of these lengths it goes on one
+-- byte at a time.
+abbrev pub in_runs : Chunks → ℕ → List ℕ → List ℕ → Outcome
+in_runs c left [] wire = outcome c left wire
+in_runs c left (allowed ∷ later) [] = ([], Waiting c)
+in_runs c left (allowed ∷ later) (b ∷ wire) =
+    let count : ℕ = run_length c (min allowed (length (b ∷ wire))) in
+    cond (eqb count 0)
+        (elim (push c b left) [
+            Err error ↦ ([], Refused error)
+          | Ok next ↦ adds (added c b)
+                (cond next.1 ([], Ended wire) (in_runs next.0 (left - length (added c b)) later wire))
+        ])
+        (adds (take count (b ∷ wire)) (in_runs (after_run c count) (left - count) later (drop count (b ∷ wire))))

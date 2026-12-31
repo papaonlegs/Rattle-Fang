@@ -1,9 +1,11 @@
+pub mod Chunks
 pub mod ContextSlots
 pub mod Cors
 pub mod Framing
 pub mod HeadLines
 pub mod Html
 pub mod InputErrors
+pub mod LineBytes
 pub mod Mime
 pub mod RecordErrors
 pub mod TextInput
@@ -21,12 +23,14 @@ from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from Rattle.core.specs.Text.Str use SameButCase
+pub use Rattle.fang.specs.Chunks as chunks
 pub use Rattle.fang.specs.ContextSlots as context_slots
 pub use Rattle.fang.specs.Cors as cors
 pub use Rattle.fang.specs.Framing as framing
 pub use Rattle.fang.specs.HeadLines as head_lines
 pub use Rattle.fang.specs.Html as html
 pub use Rattle.fang.specs.InputErrors as input_errors
+pub use Rattle.fang.specs.LineBytes as line_bytes
 pub use Rattle.fang.specs.Mime as mime
 pub use Rattle.fang.specs.RecordErrors as record_errors
 pub use Rattle.fang.specs.TextInput as text_input
