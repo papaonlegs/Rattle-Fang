@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "base_manifest_sha256": "45a731382922aea42e864df5176660d6397fb2538c29be1c4776f9386afe34d7",
+  "candidate_manifest_sha256": "229bdf532e7445d393cd37800d096acf1f591c0bdab81bc2153faaa9ce84e815",
+  "classification": "potentially_breaking",
+  "issue": 218,
+  "reason": "Status::PartialContent enables single-range responses. Its addition shifts the declaration order of later variants and exhaustive Status matches require a new arm. The same candidate adds explicit HEAD length, stream metadata, HTTP/1 readiness and binary handlers (#633, #690, #691), and bounded indexed JSON and reusable string encoding (#672)."
+}

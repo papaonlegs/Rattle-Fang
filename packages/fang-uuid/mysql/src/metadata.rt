@@ -1,0 +1,16 @@
+#![dialect(Rattle)]
+
+// MySQL MYSQL_TYPE_STRING and binary collation from ColumnDefinition41.
+#[total]
+pub(super) fn fixed_string(kind: u8) -> bool
+    ensures { cond result (kind ≡ 254) (kind ≢ 254) }
+{
+    kind == 0xfe
+}
+
+#[total]
+pub(super) fn binary(collation: u16) -> bool
+    ensures { cond result (collation ≡ 63) (collation ≢ 63) }
+{
+    collation == 63
+}

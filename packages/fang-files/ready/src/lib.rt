@@ -1,0 +1,194 @@
+#![dialect(Rust)]
+
+//! Bounded file transfers for Fang's HTTP/1 readiness drivers.
+mod owner;
+mod representation;
+mod storage;
+#[cfg(test)]
+mod tests;
+
+pub use self::owner::Transfer;
+pub use self::representation::{Representation, ResponsePolicy};
+pub use self::storage::{Decision, Outcome, Work};
+
+use fang::{ApplicationError, BinarySignal, MultipartLimits, MultipartStream, Request};
+use fang_files::{SingleFile, Window};
+use fang_resilience::{OwnedPermit, PermitPool};
+use fang_workers::{Executor, ExecutorConfig, JobContext, Submitter};
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const MAX_BYTES: usize = 1_099_511_627_776;
+const INCOMING: usize = 16_384;
+const OUTGOING: usize = 262_144;
+const BUSY: ApplicationError = ApplicationError::ServiceUnavailable;
+const INVALID: ApplicationError = ApplicationError::BadRequest;
+const FAILED: ApplicationError = ApplicationError::Internal;
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// Number of dedicated blocking workers. Each handles one transfer at a time.
+    pub workers: usize,
+    /// Separate deadlines for admission and for the final upload decision.
+    pub work_timeout: Duration,
+    /// Absolute worker budget from submission, also bounds the response body.
+    pub lifetime: Duration,
+    /// Maximum idle interval between successful download writes.
+    pub write_idle: Duration,
+    /// Limit on the whole immutable object, even for partial responses.
+    pub object_bytes: usize,
+}
+
+impl Limits {
+    fn valid(self) -> bool {
+        self.workers > 0 && self.workers <= fang_workers::MAX_WORKERS
+            && self.object_bytes <= MAX_BYTES && self.object_bytes != 0
+            && !self.work_timeout.is_zero() && self.work_timeout <= self.lifetime
+            && !self.write_idle.is_zero() && self.write_idle <= self.lifetime
+            && self.lifetime <= Duration::from_secs(86400)
+    }
+}
+
+/// Restrict multipart to one file in the same profile as the synchronous adapter.
+pub enum Body { Raw, SingleFile }
+
+enum Input {
+    Upload(Option<(SingleFile, MultipartStream)>),
+    Download,
+}
+
+// Exactly one of the worker and owner can own the payload vector. Neither
+// peer holds the mutex across I/O, a callback or notification of the other.
+enum Slot {
+    Pending,
+    Accept(Vec<u8>),
+    Incoming(Vec<u8>),
+    End(Instant),
+    UploadDone(Decision),
+    Open(Representation, u64),
+    Select(Option<Window>),
+    Skip,
+    Outgoing(Vec<u8>),
+    Refill(Vec<u8>),
+    Eof,
+    Failed(ApplicationError),
+}
+
+struct Link {
+    slot: Mutex<Slot>,
+    wake: Condvar,
+    closed: AtomicBool,
+    signal: BinarySignal,
+    limits: Limits,
+    // Both sides retain the same charge. A timed-out client cannot release a
+    // worker still closing its file, nor can a worker refund a live stream.
+    _permit: OwnedPermit,
+}
+
+struct Job<K> {
+    key: K,
+    input: Input,
+    link: Arc<Link>,
+}
+
+/// Construct at startup. Keep the owner outside the router and join only
+/// after stopping the listeners. A backend call must eventually return.
+pub struct Workers<K> {
+    executor: Executor<Job<K>>,
+    permits: PermitPool,
+    limits: Limits,
+}
+
+/// Cloneable, nonblocking admission handle for all the application's file routes.
+pub struct Files<K> {
+    submitter: Submitter<Job<K>>,
+    permits: PermitPool,
+    limits: Limits,
+    policy: Arc<ResponsePolicy>,
+}
+
+impl<K> Clone for Files<K> {
+    fn clone(&self) -> Self {
+        Self { submitter: self.submitter.clone(), permits: self.permits.clone(), limits: self.limits,
+            policy: self.policy.clone() }
+    }
+}
+
+impl<K: Copy + Send + 'static> Workers<K> {
+    /// K is an application-selected key. The handler runs on a storage
+    /// worker and owns grant checks, opening the version or draft, and policy.
+    pub fn new<F>(limits: Limits, permits: PermitPool, handler: F) -> Result<Self, ApplicationError>
+    where F: Fn(K, Work<'_>) -> Result<Outcome, ApplicationError> + Send + Sync + 'static {
+        if !limits.valid() || permits.capacity() > limits.workers { return Err(FAILED); }
+        let config = ExecutorConfig { workers: limits.workers, max_queued: limits.workers,
+            max_cost: limits.workers as u64 };
+        let executor = Executor::new(config, move |job: Job<K>, context: &JobContext<'_>| {
+            let Job { key, input, link } = job;
+            if link.closed.load(Ordering::Acquire) || link.signal.is_cancelled() { return; }
+            let work = Work { link: &link, context, input };
+            let result = handler(key, work);
+            // The callback and any borrowed storage guards have returned.
+            let slot = match result {
+                Ok(Outcome(slot)) => slot,
+                Err(error) => Slot::Failed(error),
+            };
+            link.deliver(slot);
+        }).map_err(|_| BUSY)?;
+        Ok(Self { executor, permits, limits })
+    }
+
+    pub fn files(&self) -> Files<K> {
+        Files { submitter: self.executor.submitter(), permits: self.permits.clone(), limits: self.limits,
+            policy: Arc::new(ResponsePolicy::default()) }
+    }
+
+    pub fn shutdown(self) { self.executor.shutdown(); }
+}
+
+impl<K: Copy + Send + 'static> Files<K> {
+    /// A handle on the same workers and permits whose routes use this policy.
+    pub fn with_responses(&self, policy: ResponsePolicy) -> Self {
+        Self { policy: Arc::new(policy), ..self.clone() }
+    }
+
+    /// Register on a POST or PUT binary route with an explicit wire budget.
+    pub fn upload(&self, key: K, request: &Request, signal: BinarySignal, mode: Body)
+        -> Result<Transfer, ApplicationError> {
+        if !matches!(request.method(), b"POST" | b"PUT") { return Err(INVALID); }
+        let permit = self.permits.try_acquire().ok_or(BUSY)?;
+        let form = match mode {
+            Body::Raw => None,
+            Body::SingleFile => {
+                let field = request.unique_header(b"Content-Type").map_err(|_| INVALID)?.ok_or(INVALID)?;
+                let profile = SingleFile::new(field).map_err(|_| INVALID)?;
+                let limits = MultipartLimits { fields: 0, files: 1, field_bytes: 0,
+                    file_bytes: self.limits.object_bytes, total_bytes: self.limits.object_bytes };
+                Some((profile, request.multipart_stream(&limits).map_err(|_| INVALID)?))
+            }
+        };
+        self.start(key, Input::Upload(form), permit, signal)
+    }
+
+    /// Register on body-free GET and HEAD routes. Range selection occurs
+    /// after the worker opens the version, using the original request.
+    pub fn download(&self, key: K, request: &Request, signal: BinarySignal) -> Result<Transfer, ApplicationError> {
+        if !matches!(request.method(), b"GET" | b"HEAD") || request.has_header(b"Transfer-Encoding")
+            || request.header(b"Content-Length").map_or(false, |value| value != b"0") {
+            return Err(INVALID);
+        }
+        let permit = self.permits.try_acquire().ok_or(BUSY)?;
+        self.start(key, Input::Download, permit, signal)
+    }
+
+    fn start(&self, key: K, input: Input, permit: OwnedPermit, signal: BinarySignal)
+        -> Result<Transfer, ApplicationError> {
+        let link = Arc::new(Link {
+            slot: Mutex::new(Slot::Pending), wake: Condvar::new(), closed: AtomicBool::new(false),
+            signal, limits: self.limits, _permit: permit,
+        });
+        let job = Job { key, input, link: link.clone() };
+        self.submitter.try_submit(job, 1, self.limits.lifetime).map_err(|_| BUSY)?;
+        Ok(Transfer::new(link, self.policy.clone()))
+    }
+}

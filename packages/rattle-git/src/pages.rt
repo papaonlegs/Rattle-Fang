@@ -1,0 +1,99 @@
+//! An owned, bounded listing. Paging never reopens Git or reads a live ref.
+
+use crate::{Commit, Entry, Error, MAX_COMMITS, MAX_ENTRIES, MAX_REFS, Reference, Repository};
+
+pub const MAX_SNAPSHOT_ROWS: usize = 16_384;
+
+// A peeled tag can hide behind a failed, malformed or oversized log.
+// Never start another child after a transport or cleanup failure.
+fn needs_tip_check(error: Error) -> bool {
+    matches!(error, Error::Git | Error::InvalidData | Error::Truncated)
+}
+
+#[test]
+fn history_process_failures_are_terminal() {
+    for error in [Error::Spawn, Error::Io, Error::Cancelled, Error::Timeout, Error::Cleanup] {
+        assert!(!needs_tip_check(error));
+    }
+    for error in [Error::Git, Error::InvalidData, Error::Truncated] {
+        assert!(needs_tip_check(error));
+    }
+}
+
+pub struct Listing<T> {
+    rows: Vec<T>,
+    cursor: usize,
+    page_limit: usize,
+}
+
+impl<T> Listing<T> {
+    fn new(rows: Vec<T>, page_limit: usize) -> Self {
+        Self { rows, cursor: 0, page_limit }
+    }
+
+    pub fn remaining(&self) -> usize { self.rows.len() - self.cursor }
+
+    /// The empty slice means end of listing. Invalid requests never advance.
+    pub fn next_page(&mut self, count: usize) -> Result<&[T], Error> {
+        if count == 0 { return Err(Error::InvalidInput); }
+        if count > self.page_limit { return Err(Error::Limit); }
+        let start = self.cursor;
+        self.cursor = start + count.min(self.remaining());
+        Ok(&self.rows[start..self.cursor])
+    }
+}
+
+/// The first rows of a possibly longer result, in Git's order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page<T> {
+    pub rows: Vec<T>,
+    /// Git returned another entry after these rows.
+    pub has_more: bool,
+}
+
+impl<T> Page<T> {
+    // The caller asked Git for one entry beyond count.
+    pub(crate) fn first(mut rows: Vec<T>, count: usize) -> Self {
+        let has_more = rows.len() > count;
+        rows.truncate(count);
+        Self { rows, has_more }
+    }
+}
+
+#[test]
+fn first_page_reports_the_extra_entry() {
+    assert_eq!(Page::first(vec![1, 2], 2), Page { rows: vec![1, 2], has_more: false });
+    assert_eq!(Page::first(vec![1, 2, 3], 2), Page { rows: vec![1, 2], has_more: true });
+    assert_eq!(Page::first(Vec::<u8>::new(), 2), Page { rows: Vec::new(), has_more: false });
+}
+
+impl Repository<'_> {
+    pub fn branch_pages(&self) -> Result<Listing<Reference>, Error> {
+        Ok(Listing::new(self.refs("refs/heads/", MAX_SNAPSHOT_ROWS)?, MAX_REFS))
+    }
+
+    pub fn tag_pages(&self) -> Result<Listing<Reference>, Error> {
+        Ok(Listing::new(self.refs("refs/tags/", MAX_SNAPSHOT_ROWS)?, MAX_REFS))
+    }
+
+    pub fn tree_pages(&self, oid: &str, path: &str) -> Result<Listing<Entry>, Error> {
+        Ok(Listing::new(self.children(oid, path, MAX_SNAPSHOT_ROWS)?, MAX_ENTRIES))
+    }
+
+    pub fn log_pages(&self, tip: &str) -> Result<Listing<Commit>, Error> {
+        if !crate::validate::oid(tip, self.width) { return Err(Error::InvalidInput); }
+        // A nonempty single-tip log includes its starting commit first.
+        // An annotated tag resolves to a different object.
+        let history = match self.history(tip, MAX_SNAPSHOT_ROWS) {
+            Ok(rows) => rows,
+            Err(error) => {
+                if needs_tip_check(error) { self.verify_commit(tip)?; }
+                return Err(error);
+            }
+        };
+        let first = history.commits.first().ok_or(Error::InvalidData)?;
+        if !first.oid.as_bytes().eq_ignore_ascii_case(tip.as_bytes()) { return Err(Error::InvalidInput); }
+        if history.has_more { return Err(Error::Limit); }
+        Ok(Listing::new(history.commits, MAX_COMMITS))
+    }
+}

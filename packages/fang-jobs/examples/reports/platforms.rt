@@ -1,0 +1,65 @@
+#![dialect(Rust)]
+
+use crate::eligibility::{attach, create, take};
+use fang_jobs::{Lease, State, Status};
+use fang_jobs_sqlite::{claim, enqueue, status, Error};
+use fang_sqlite::{Connection, Transaction};
+use fang_sqlite::Value::Integer;
+use std::thread;
+
+fn reserve(tx: &mut Transaction<'_>, worker: i64) -> Result<Option<Lease>, Error> {
+    let lease = take(tx, worker, "linux")?;
+    if let Some(selected) = &lease {
+        tx.execute("INSERT INTO slots(worker,job,attempt) VALUES(?,?,?)",
+            &[Integer(worker), Integer(selected.attempt.job_id), Integer(selected.attempt.number)])?;
+    }
+    Ok(lease)
+}
+
+fn request(db: &mut Connection, worker: i64) -> Result<Option<Lease>, Error> {
+    let mut tx = db.transaction()?;
+    let lease = reserve(&mut tx, worker)?;
+    tx.commit()?;
+    Ok(lease)
+}
+
+pub fn exercise(db: &mut Connection, peer: &mut Connection) {
+    let mut tx = db.transaction().unwrap();
+    create(&mut tx).unwrap();
+    tx.execute("CREATE TABLE slots(worker INTEGER PRIMARY KEY,job INTEGER,attempt INTEGER)", &[]).unwrap();
+    let windows = enqueue(&mut tx, b"first").unwrap();
+    let linux = enqueue(&mut tx, b"second").unwrap();
+    let mac = enqueue(&mut tx, b"third").unwrap();
+    attach(&mut tx, windows, "windows").unwrap();
+    attach(&mut tx, linux, "linux").unwrap();
+    attach(&mut tx, mac, "macos").unwrap();
+    tx.commit().unwrap();
+
+    {
+        let mut tx = db.transaction().unwrap();
+        let lease = reserve(&mut tx, 10).unwrap().unwrap();
+        assert_eq!(lease.attempt.job_id, linux);
+        // Roll back both the lease and the reservation on a later application error.
+    }
+    assert!(db.query("SELECT worker FROM slots", &[]).unwrap().is_empty());
+
+    let lease = thread::scope(|scope| {
+        let competitor = scope.spawn(|| request(peer, 10).unwrap());
+        let local = request(db, 20).unwrap();
+        let remote = competitor.join().unwrap();
+        assert!(local.is_some() != remote.is_some());
+        local.or(remote).unwrap()
+    });
+    assert_eq!(lease.attempt.job_id, linux);
+    assert_eq!(lease.attempt.number, 1);
+    assert_eq!(db.query("SELECT worker,job,attempt FROM slots", &[]).unwrap(),
+        vec![vec![Integer(lease.attempt.worker_id), Integer(linux), Integer(1)]]);
+    assert!(request(peer, 30).unwrap().is_none());
+
+    let mut tx = db.transaction().unwrap();
+    let untouched = Status { state: State::Queued, attempts: 0 };
+    assert_eq!(status(&mut tx, windows), Ok(Some(untouched)));
+    assert_eq!(status(&mut tx, mac), Ok(Some(untouched)));
+    assert_eq!(claim(&mut tx, 40).unwrap().unwrap().attempt.job_id, windows);
+    tx.commit().unwrap();
+}

@@ -1,0 +1,47 @@
+#![dialect(Rust)]
+
+use fang::{App, ConcurrentConfig, Response, Server, ServerConfig};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+// Loses a known time, to show whether a comparison reports it. A sleep would free the CPU for other requests.
+fn main() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let Some(option) = args.next_bytes() else { return Err(io::ErrorKind::InvalidInput.into()); };
+    let (every, loss) = if option == b"--slow=none" { (0, Duration::ZERO) }
+        else if option == b"--slow=all" { (1, Duration::from_micros(10)) }
+        else if option == b"--slow=tail" { (50, Duration::from_micros(200)) }
+        else { return Err(io::ErrorKind::InvalidInput.into()); };
+    if args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }
+    let count = AtomicUsize::new(0);
+    let mut app = App::new();
+    app.get(b"/plaintext", move |_, _| {
+        // Every mode counts, so that the modes differ only in the loss.
+        let request = count.fetch_add(1, Ordering::Relaxed);
+        if every != 0 && request % every == 0 {
+            let start = Instant::now();
+            while start.elapsed() < loss {}
+        }
+        Response::text("Hello, World!")
+    })?;
+    let router = app.into_router()?;
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_concurrent(&router, &stop, ConcurrentConfig {
+            workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO,
+        });
+        control.join().unwrap()?;
+        served
+    })
+}

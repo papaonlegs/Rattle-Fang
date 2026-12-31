@@ -1,0 +1,4 @@
+module(name = "fang_completion_atuin")
+bazel_dep(name = "rattle")
+bazel_dep(name = "fang", version = "0.2.0")
+local_path_override(module_name = "fang", path = "../..")

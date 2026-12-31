@@ -1,0 +1,19 @@
+#![dialect(Rattle)]
+
+#[total]
+pub(super) fn deadline(start_ms: u64, duration_ms: u64) -> Option<u64>
+    ensures {
+        result ≡ cond (leb (start_ms + duration_ms) 18446744073709551615)
+            (Some (start_ms + duration_ms)) None
+    }
+{
+    let end = start_ms as u128 + duration_ms as u128;
+    if end > u64::MAX as u128 { None } else { Some(end as u64) }
+}
+
+#[total]
+pub(super) fn stale_allowed(failed: bool, now_ms: u64, expires_ms: u64, cutoff_ms: u64) -> bool
+    ensures { result ≡ (failed && leb expires_ms now_ms && ltb now_ms cutoff_ms) }
+{
+    failed && expires_ms <= now_ms && now_ms < cutoff_ms
+}

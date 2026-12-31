@@ -1,0 +1,14 @@
+#![dialect(Rust)]
+
+// Private descriptors and slice bounds rely on the Linux shim's ABI.
+// The verdict records these foreign assumptions. It does not prove the kernel.
+unsafe extern "C" {
+    pub safe fn fang_files_root(path: &[u8]) -> i32;
+    pub safe fn fang_files_snapshot(root: i32, id: u64, size: &mut u64) -> i32;
+    pub safe fn fang_files_read(file: i32, offset: u64, out: &mut [u8]) -> i32;
+    pub safe fn fang_files_create(root: i32) -> i32;
+    pub safe fn fang_files_write(file: i32, data: &[u8]) -> i32;
+    pub safe fn fang_files_seal(file: i32) -> i32;
+    pub safe fn fang_files_publish(root: i32, file: i32, id: u64) -> i32;
+    pub safe fn fang_files_close(file: i32);
+}

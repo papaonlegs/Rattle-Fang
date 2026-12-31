@@ -1,0 +1,119 @@
+#![dialect(Rust)]
+
+// Private benchmark, not an API. All arms use the same caller-supplied
+// timestamps and return an owned batch. No random fields or IDs are logged.
+use fang_uuid::{Uuid, V7_MAX_UNIX_MS};
+use fang_uuid_random::{generate_at, generate_batch_at};
+use fang_tls_openssl::random_fill;
+
+fn repeated(timestamps: &[u64]) -> Vec<Uuid> {
+    let mut values = Vec::with_capacity(timestamps.len());
+    for i in 0..timestamps.len() {
+        values.push(generate_at(timestamps[i]).unwrap());
+    }
+    values
+}
+
+// Pinned Atuin ca23ff34 cmd/store.rt's upload draw and Ids projection,
+// with the caller clock moved outside the comparison for all three arms.
+// The fixed 128-record application cap is part of the reference only.
+fn atuin_reference(timestamps: &[u64]) -> Vec<Uuid> {
+    assert!(timestamps.len() <= 128);
+    let mut random = [0u8; 1280];
+    let length = timestamps.len() * 10;
+    if length != 0 { random_fill(&mut random[..length]).unwrap(); }
+    let mut remaining = &random[..length];
+    let mut values = Vec::with_capacity(timestamps.len());
+    for i in 0..timestamps.len() {
+        let bytes = remaining.get(..10).unwrap();
+        remaining = &remaining[10..];
+        let a = u16::from_be_bytes([bytes[0], bytes[1]]) & 0x0fff;
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&bytes[2..]);
+        let id = Uuid::from_v7_parts(timestamps[i], a, u64::from_be_bytes(b) & 0x3fff_ffff_ffff_ffff).unwrap();
+        values.push(id);
+    }
+    assert!(remaining.is_empty());
+    values
+}
+
+fn batch(timestamps: &[u64]) -> Vec<Uuid> {
+    generate_batch_at(timestamps).unwrap()
+}
+
+// Matched diagnostic variants of the reference. Vary only the allocation
+// of the draw or one additional ten-byte copy before the same projection.
+fn project(timestamps: &[u64], random: &[u8], copy: bool) -> Vec<Uuid> {
+    let mut remaining = random;
+    let mut values = Vec::with_capacity(timestamps.len());
+    for i in 0..timestamps.len() {
+        let window = remaining.get(..10).unwrap();
+        remaining = &remaining[10..];
+        let mut sample = [0u8; 10];
+        let bytes = if copy {
+            sample.copy_from_slice(window);
+            &sample[..]
+        } else { window };
+        let a = u16::from_be_bytes([bytes[0], bytes[1]]) & 0x0fff;
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&bytes[2..]);
+        let id = Uuid::from_v7_parts(timestamps[i], a, u64::from_be_bytes(b) & 0x3fff_ffff_ffff_ffff).unwrap();
+        values.push(id);
+    }
+    assert!(remaining.is_empty());
+    values
+}
+
+fn fixed(timestamps: &[u64]) -> Vec<Uuid> {
+    let mut random = [0u8; 1280];
+    let bytes = &mut random[..timestamps.len() * 10];
+    random_fill(bytes).unwrap();
+    project(timestamps, bytes, false)
+}
+
+fn copied(timestamps: &[u64]) -> Vec<Uuid> {
+    let mut random = [0u8; 1280];
+    let bytes = &mut random[..timestamps.len() * 10];
+    random_fill(bytes).unwrap();
+    project(timestamps, bytes, true)
+}
+
+fn heap(timestamps: &[u64]) -> Vec<Uuid> {
+    let mut random = vec![0u8; timestamps.len() * 10];
+    random_fill(random.as_mut_slice()).unwrap();
+    project(timestamps, random.as_slice(), false)
+}
+
+pub(crate) fn kernel(arm: &[u8]) -> fn(&[u64]) -> Vec<Uuid> {
+    let make: fn(&[u64]) -> Vec<Uuid> = if arm == b"repeated" { repeated }
+        else if arm == b"atuin-reference" { atuin_reference }
+        else if arm == b"batch" { batch }
+        else if arm == b"fixed" { fixed }
+        else if arm == b"copied" { copied }
+        else if arm == b"heap" { heap }
+        else { panic!("unknown benchmark arm"); };
+    make
+}
+
+pub(crate) fn timestamps(count: usize) -> Vec<u64> {
+    assert!(matches!(count, 1 | 100 | 128));
+    let mut timestamps = Vec::with_capacity(count);
+    for i in 0..count {
+        timestamps.push(if i == 0 { V7_MAX_UNIX_MS } else { 1_645_557_742_000 + i as u64 });
+    }
+    timestamps
+}
+
+pub(crate) fn exercise(make: fn(&[u64]) -> Vec<Uuid>, timestamps: &[u64], rounds: usize) {
+    let count = timestamps.len();
+    for _ in 0..rounds {
+        let values = make(timestamps);
+        assert_eq!(values.len(), count);
+        // Same result consumption in all arms. Check public fields, not value
+        // equality between independent provider draws.
+        for i in 0..count {
+            assert!(values[i].v7_timestamp_ms() == Some(timestamps[i]));
+            assert!(values[i].version() == Some(7));
+        }
+    }
+}

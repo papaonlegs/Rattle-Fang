@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "base_manifest_sha256": "2ce2715bafdec25481de65542ae6816328c3b4c3acf6462aa5d6089443d8eb30",
+  "candidate_manifest_sha256": "a2cea51534b723e8fc864a68ef09503a376c047b783304b3861f9eee1d1c40c9",
+  "classification": "potentially_breaking",
+  "issue": 773,
+  "reason": "Stream constructors accept FnOnce producers. Existing Fn producers remain callable. New APIs add borrowed headers, byte ranges, multipart, protected completion fields, indexed JSON member counts and parked event streams. Default BinaryStream methods expose admission, request heads, deadlines and metadata. Existing adapters inherit defaults. See #774, #775, #776, #508, #765, #140, #632, #762 and #768."
+}

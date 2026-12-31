@@ -2,6 +2,28 @@
 
 // These bounded scalar decisions are called by the queue owner.
 #[total]
+pub(crate) fn worker_count(workers: usize) -> bool
+    ensures { result ≡ (leb 1 workers && leb workers 64) }
+{
+    workers >= 1 && workers <= crate::MAX_WORKERS
+}
+
+#[total]
+pub(crate) fn next_id(last: u64) -> Option<u64>
+    ensures { result ≡ cond (ltb last 18446744073709551615) (Some (last + 1)) None }
+{
+    if last == u64::MAX { return None; }
+    Some(last + 1)
+}
+
+#[total]
+pub(crate) fn fits(queued: u64, running: u64, cost: u64, capacity: u64) -> bool
+    ensures { result ≡ leb (queued + running + cost) capacity }
+{
+    (queued as u128) + (running as u128) + (cost as u128) <= capacity as u128
+}
+
+#[total]
 pub(crate) fn has_room(depth: usize, capacity: usize) -> bool
     ensures { result ≡ ltb depth capacity }
 {

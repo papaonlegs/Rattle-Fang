@@ -1,0 +1,89 @@
+// Diagnostic entry point appended only to the generated allocation target.
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static MARKERS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(never)]
+fn snapshot() {
+    MARKERS.fetch_add(1, Ordering::Relaxed);
+}
+
+// Same three requests and ABI as benchmarks/sync/counted.rt.
+fn calibrate() {
+    snapshot();
+    let mut data = Vec::<u8>::with_capacity(257);
+    let zeros = vec![0u8; 4096];
+    data.reserve_exact(513);
+    assert_eq!(data.capacity(), 513);
+    assert_eq!(zeros.len(), 4096);
+    drop(data);
+    drop(zeros);
+    snapshot();
+    println!("CALIBRATED");
+}
+
+fn counted_page(profile: &[u8], arm: &[u8], size: &[u8]) {
+    assert!(matches!(profile, b"p" | b"e"));
+    assert!(matches!(size, b"000" | b"001" | b"100"));
+    assert!(profile == b"p" || size != b"000");
+    let rows = parse_size(size);
+    let mode: &[u8] = match arm {
+        b"n" => b"nested",
+        b"b" => b"buffer",
+        b"f" => b"fixed",
+        b"B" => b"buffer-grow",
+        b"F" => b"fixed-grow",
+        b"r" | b"c" => b"control",
+        _ => panic!("unexpected allocation arm"),
+    };
+    let limits = JsonLimits::new(MAX_DOCUMENT_BYTES).unwrap();
+    let fixture = Fixture::new(profile == b"e", rows);
+    let expected = nested(&fixture, rows, limits).unwrap();
+    let retained = expected.clone();
+    if mode != b"control" {
+        assert_eq!(encode(&fixture, rows, limits, mode).unwrap(), expected);
+    }
+    snapshot();
+    if arm == b"r" {
+        assert_eq!(retained, expected);
+    } else {
+        let actual = if arm == b"c" {
+            let mut copy = Vec::<u8>::with_capacity(retained.len());
+            copy.extend_from_slice(&retained);
+            copy
+        } else {
+            encode(&fixture, rows, limits, mode).unwrap()
+        };
+        assert_eq!(actual, expected);
+        drop(actual);
+    }
+    snapshot();
+    println!("ALLOC {} {} {}", std::str::from_utf8(profile).unwrap(),
+        std::str::from_utf8(arm).unwrap(), std::str::from_utf8(size).unwrap());
+    println!("{}", std::str::from_utf8(&expected).unwrap());
+}
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let kind = args.next_bytes().unwrap();
+    if kind == b"verify" {
+        assert!(args.next_bytes().is_none());
+        check();
+        println!("VERIFIED");
+        return Ok(());
+    }
+    if kind == b"calibrate" {
+        assert!(args.next_bytes().is_none());
+        calibrate();
+    } else {
+        assert_eq!(kind, b"alloc");
+        let profile = args.next_bytes().unwrap();
+        let arm = args.next_bytes().unwrap();
+        let rows = args.next_bytes().unwrap();
+        assert!(args.next_bytes().is_none());
+        counted_page(&profile, &arm, &rows);
+    }
+    assert_eq!(MARKERS.load(Ordering::Relaxed), 2);
+    Ok(())
+}

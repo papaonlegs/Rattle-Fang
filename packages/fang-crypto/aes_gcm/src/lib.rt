@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+
+//! Authenticated records with detached fields and an application-owned format.
+mod ffi;
+#[cfg(test)]
+mod tests;
+
+use fang_tls_openssl::{cleanse, random_fill};
+
+pub const KEY_BYTES: usize = 32;
+pub const NONCE_BYTES: usize = 12;
+pub const TAG_BYTES: usize = 16;
+pub const MAX_RECORD: usize = 1024;
+pub const MAX_AAD: usize = 160;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error { Length, Unavailable }
+
+/// A single owned copy. The importing caller must protect its own input.
+pub struct Key(Vec<u8>);
+
+pub struct Sealed {
+    pub nonce: [u8; 12],
+    pub ciphertext: Vec<u8>,
+    pub tag: [u8; 16],
+}
+
+pub struct Plaintext(Vec<u8>);
+
+impl Drop for Key {
+    fn drop(&mut self) { cleanse(self.0.as_mut_slice()); }
+}
+
+impl Drop for Plaintext {
+    fn drop(&mut self) { cleanse(self.0.as_mut_slice()); }
+}
+
+impl Plaintext {
+    pub fn bytes(&self) -> &[u8] { self.0.as_slice() }
+}
+
+fn admit(aad: &[u8], data: &[u8]) -> Result<(), Error> {
+    if aad.is_empty() || aad.len() > MAX_AAD || data.is_empty() || data.len() > MAX_RECORD {
+        return Err(Error::Length);
+    }
+    Ok(())
+}
+
+impl Key {
+    pub fn import(raw: &[u8]) -> Result<Self, Error> {
+        if raw.len() != KEY_BYTES { return Err(Error::Length); }
+        Ok(Self(raw.to_vec()))
+    }
+
+    /// The caller cannot supply a nonce when encrypting.
+    pub fn seal(&self, aad: &[u8], plain: &[u8]) -> Result<Sealed, Error> {
+        admit(aad, plain)?;
+        let mut nonce = [0; NONCE_BYTES];
+        random_fill(&mut nonce).map_err(|_| Error::Unavailable)?;
+        let mut tag = [0; TAG_BYTES];
+        let mut ciphertext = vec![0; plain.len()];
+        if !ffi::fang_aead_encrypt(&self.0, &nonce, aad, plain, &mut ciphertext, &mut tag) {
+            return Err(Error::Unavailable);
+        }
+        Ok(Sealed { nonce, ciphertext, tag })
+    }
+
+    /// The provider releases no tentative plaintext before tag verification.
+    pub fn open(
+        &self, aad: &[u8], nonce: &[u8], ciphertext: &[u8], tag: &[u8],
+    ) -> Result<Plaintext, Error> {
+        admit(aad, ciphertext)?;
+        if nonce.len() != NONCE_BYTES || tag.len() != TAG_BYTES { return Err(Error::Length); }
+        let mut plain = Plaintext(vec![0; ciphertext.len()]);
+        if !ffi::fang_aead_decrypt(&self.0, nonce, aad, ciphertext, tag, &mut plain.0) {
+            return Err(Error::Unavailable);
+        }
+        Ok(plain)
+    }
+}

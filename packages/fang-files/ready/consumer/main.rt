@@ -1,0 +1,260 @@
+#![dialect(Rust)]
+
+//! A disposable loopback consumer. Trusted object identifiers and control
+//! operations are fixture policy. Never expose this listener externally.
+mod sha256;
+mod storage;
+
+use fang::{ApplicationError, BodyLimits, ConcurrentConfig, ReadyHttpConfig, ReferrerPolicy, Request,
+    Response, Router, RouterBuilder, Server, ServerConfig, Status, StreamOptions, StreamWriter, run_ready_http1};
+use fang_files::{Download, Request as Method, Snapshot};
+use fang_files_linux::Root;
+use fang_files_ready::{Body, Files, Limits, ResponsePolicy, Transfer, Workers};
+use fang_https_openssl::HttpsServer;
+use fang_resilience::PermitPool;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+use storage::{Key, State, LARGE, MIME};
+
+// The field name of an existing client, for its declared and received digests.
+const CHECKSUM: &[u8] = b"X-RF-SHA256";
+
+fn lifetime() -> Duration { Duration::from_secs(300) }
+fn idle() -> Duration { Duration::from_secs(10) }
+
+fn authorize(request: &Request) -> Result<(), ApplicationError> {
+    if !matches!(request.unique_header(b"X-Fixture-Access"), Ok(Some(b"granted"))) {
+        return Err(ApplicationError::NotFound);
+    }
+    Ok(())
+}
+
+fn file_key(request: &Request, state: &State) -> Result<Key, ApplicationError> {
+    authorize(request)?;
+    match request.param(b"name") {
+        Some(b"small") => Ok(Key::File(1)),
+        Some(b"form") => Ok(Key::File(2)),
+        Some(b"100m") => Ok(Key::File(3)),
+        Some(b"5g") => Ok(Key::File(4)),
+        Some(b"current") => Ok(Key::File(if state.replacement.load(Ordering::Acquire) { 6 } else { 5 })),
+        Some(b"oversized") => Ok(Key::File(7)),
+        Some(b"blob") => Ok(Key::File(8)),
+        Some(b"memory") => Ok(Key::Memory),
+        Some(b"stall") => Ok(Key::SlowRead),
+        _ => Err(ApplicationError::NotFound),
+    }
+}
+
+fn declared_digest(request: &Request) -> Result<[u8; 32], ApplicationError> {
+    let hex = request.unique_header(CHECKSUM).ok().flatten().ok_or(ApplicationError::BadRequest)?;
+    if hex.len() != 64 { return Err(ApplicationError::BadRequest); }
+    let mut digest = [0u8; 32];
+    for (i, &byte) in hex.iter().enumerate() {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => return Err(ApplicationError::BadRequest),
+        };
+        digest[i / 2] = digest[i / 2] * 16 + digit;
+    }
+    Ok(digest)
+}
+
+fn upload_key(request: &Request) -> Result<Key, ApplicationError> {
+    authorize(request)?;
+    Ok(match request.param(b"name") {
+        Some(b"raw") => Key::Raw,
+        Some(b"form") => Key::Form,
+        Some(b"many") => Key::Many,
+        Some(b"discard") => Key::Discard,
+        Some(b"quota") => Key::Quota,
+        Some(b"refuse") => Key::Refuse,
+        Some(b"withdraw") => Key::Withdraw,
+        Some(b"write") => Key::SlowWrite,
+        Some(b"seal") => Key::SlowSeal,
+        Some(b"fail-write") => Key::WriteError,
+        Some(b"fail-seal") => Key::SealError,
+        Some(b"lost") => Key::Lost,
+        Some(b"blob") => Key::Blob(declared_digest(request)?),
+        _ => return Err(ApplicationError::NotFound),
+    })
+}
+
+fn remember(state: &State, signal: fang::BinarySignal, transfer: Transfer) -> Result<Transfer, ApplicationError> {
+    *state.signal.try_lock().map_err(|_| ApplicationError::ServiceUnavailable)? = Some(signal);
+    Ok(transfer)
+}
+
+fn ready_routes(builder: &mut RouterBuilder, files: Files<Key>, state: &Arc<State>, read: &[u8], write: &[u8]) {
+    let limits = BodyLimits { bytes: 65536, time: Duration::from_secs(10) };
+    for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+        let handle = files.clone();
+        let data = state.clone();
+        builder.add_pattern_with_binary(method, read, limits, move |request, _, signal| {
+            let key = file_key(request, &data)?;
+            let transfer = handle.download(key, request, signal.clone())?;
+            remember(&data, signal, transfer)
+        }, &[]).unwrap();
+    }
+    let data = state.clone();
+    builder.add_pattern_with_binary(b"POST", write, limits, move |request, _, signal| {
+        let key = upload_key(request)?;
+        let mode = if key == Key::Form { Body::SingleFile } else { Body::Raw };
+        let transfer = files.upload(key, request, signal.clone(), mode)?;
+        remember(&data, signal, transfer)
+    }, &[]).unwrap();
+}
+
+fn controls(builder: &mut RouterBuilder, state: &Arc<State>, permits: PermitPool) {
+    let data = state.clone();
+    builder.add_pattern_with_context(b"GET", b"/stats", move |_, _| {
+        let current = data.signal.try_lock().map_err(|_| ApplicationError::ServiceUnavailable)?;
+        let cancelled = current.as_ref().map_or(false, |signal| signal.is_closed() && signal.is_cancelled());
+        let line = format!("{} {} {} {} {} {} {} {} {} {}", permits.active(), data.uploads.active(),
+            data.opened.load(Ordering::Acquire), data.published.load(Ordering::Acquire),
+            data.discarded.load(Ordering::Acquire), data.checks.load(Ordering::Acquire),
+            data.reads.load(Ordering::Acquire), data.waiting.load(Ordering::Acquire) as usize, cancelled as usize,
+            data.hashed.load(Ordering::Acquire));
+        Response::text(&line)
+    }, &[]).unwrap();
+    let data = state.clone();
+    builder.add_pattern_with_context(b"POST", b"/control/:op", move |request, _| {
+        match request.path() {
+            b"/control/go" => data.release.store(true, Ordering::Release),
+            b"/control/deny" => data.grant.store(false, Ordering::Release),
+            b"/control/allow" => data.grant.store(true, Ordering::Release),
+            b"/control/replace" => data.replacement.store(true, Ordering::Release),
+            b"/control/cancel" => {
+                let signal = data.signal.try_lock().map_err(|_| ApplicationError::ServiceUnavailable)?;
+                let current = signal.as_ref().ok_or(ApplicationError::BadRequest)?;
+                if !current.cancel().map_err(|_| ApplicationError::Internal)? {
+                    return Err(ApplicationError::Conflict);
+                }
+            }
+            _ => return Err(ApplicationError::NotFound),
+        }
+        Ok(Response::no_content())
+    }, &[]).unwrap();
+}
+
+// Same read sizes, stream units, headers and immutable Linux version as
+// the readiness benchmark. This control is only for full benchmark GETs.
+fn synchronous(builder: &mut RouterBuilder, root: Arc<Root>, state: Arc<State>, permits: PermitPool) {
+    builder.add_pattern_with_context(b"GET", b"/private/:name", move |request, _| {
+        let Key::File(id) = file_key(request, &state)? else { return Err(ApplicationError::NotFound); };
+        if !matches!(id, 3 | 4) { return Err(ApplicationError::NotFound); }
+        let charge = permits.try_acquire().ok_or(ApplicationError::ServiceUnavailable)?;
+        let file = root.snapshot(id).map_err(|_| ApplicationError::NotFound)?;
+        let length = file.length().ok_or(ApplicationError::Internal)?;
+        let mut reader = Download::new(file, Method::Get, None, LARGE as u64).map_err(|_| ApplicationError::Internal)?;
+        let options = StreamOptions { content_length: Some(length as usize), total_timeout: Some(lifetime()),
+            idle_timeout: Some(idle()), cancel: None };
+        let mut reply = Response::stream_with(Status::Ok, options, move |writer: &mut StreamWriter| {
+            let _charge = charge;
+            let mut buffer = vec![0u8; 262144];
+            loop {
+                writer.flush()?;
+                let n = reader.read(&mut buffer).map_err(|_| "read failed")?;
+                if n == 0 { return Ok(()); }
+                for unit in buffer[..n].chunks(16384) { writer.write(unit)?; }
+            }
+        }).map_err(|_| ApplicationError::Internal)?;
+        reply.content_type(MIME).unwrap();
+        reply.add_header(b"ETag", format!("\"object-{}\"", id).as_bytes()).unwrap();
+        reply.add_header(b"Accept-Ranges", b"bytes").unwrap();
+        reply.add_header(b"Cache-Control", b"private, no-store, no-transform").unwrap();
+        reply.add_header(b"Content-Disposition", b"attachment; filename=\"release.bin\"").unwrap();
+        Ok(reply)
+    }, &[]).unwrap();
+}
+
+fn run_tls(server: &HttpsServer, router: &Router, stop: &AtomicBool, ready: bool) -> io::Result<()> {
+    if ready { return server.run_ready(router, stop, None); }
+    let serve = || -> io::Result<()> {
+        while !stop.load(Ordering::Acquire) { server.serve_one_with_stop(router, stop)?; }
+        Ok(())
+    };
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| serve());
+        serve()?;
+        peer.join().unwrap()
+    })
+}
+
+fn announce(port: u16) -> io::Result<()> {
+    println!("READY {}", port);
+    io::stdout().flush()
+}
+
+fn run(router: &Router, stop: &AtomicBool, ready: bool, tls: bool, args: &[String]) -> io::Result<()> {
+    let address = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig { write_timeout: idle(), ..ServerConfig::default() };
+    let handshake = Duration::from_secs(5);
+    if tls {
+        let cert = fs::read(args[4].as_str())?;
+        let key = fs::read(args[5].as_str())?;
+        let server = HttpsServer::bind(address, config, 8, handshake, &cert, &key)?;
+        announce(server.local_addr()?.port())?;
+        run_tls(&server, router, stop, ready)
+    } else if ready {
+        let listener = TcpListener::bind(address)?;
+        announce(listener.local_addr()?.port())?;
+        let limits = ReadyHttpConfig { connections: 8, max_requests: 1, handshake_timeout: handshake, completion: None };
+        run_ready_http1(&listener, router, stop, &config, limits, |stream| Ok(stream))
+    } else {
+        let server = Server::bind(address, config)?;
+        announce(server.local_addr()?.port())?;
+        server.run_concurrent(router, stop, ConcurrentConfig { workers: 2, queue_capacity: 6, drain_timeout: handshake })
+    }
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    assert_eq!(args.len(), 6);
+    let ready = match args[1].as_str() { "ready" => true, "sync" => false, _ => panic!("engine") };
+    let tls = match args[2].as_str() { "tls" => true, "tcp" => false, _ => panic!("transport") };
+    let root = Arc::new(Root::open(args[3].as_str()).unwrap());
+    let state = State::new();
+    let permits = PermitPool::new(1).unwrap();
+    let mut builder = RouterBuilder::new(&[]);
+    builder.enable_nosniff();
+    builder.enable_referrer_policy(ReferrerPolicy::NoReferrer);
+    builder.add_pattern_with_context(b"GET", b"/fast", |_, _| Response::text("ok"), &[]).unwrap();
+    let mut workers = None;
+    if ready {
+        let limits = Limits { workers: 1, work_timeout: Duration::from_secs(2), lifetime: lifetime(),
+            write_idle: idle(), object_bytes: LARGE };
+        let data = state.clone();
+        let owner = Workers::new(limits, permits.clone(), move |key, work| storage::handle(&data, &root, key, work)).unwrap();
+        let files = owner.files();
+        let policy = ResponsePolicy::default().empty_commit().checksum_field(CHECKSUM).unwrap();
+        let mapped = files.with_responses(policy);
+        ready_routes(&mut builder, files, &state, b"/private/:name", b"/put/:name");
+        ready_routes(&mut builder, mapped, &state, b"/mapped/:name", b"/mapped/:name");
+        controls(&mut builder, &state, permits.clone());
+        workers = Some(owner);
+    } else {
+        synchronous(&mut builder, root, state.clone(), permits.clone());
+    }
+    let router = builder.build().unwrap();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let serving = scope.spawn(|| run(&router, &stop, ready, tls, &args));
+        let mut byte = [0u8; 1];
+        let input = io::stdin().read_exact(&mut byte);
+        stop.store(true, Ordering::Release);
+        serving.join().unwrap()?;
+        input?;
+        assert_eq!(byte, [b'S']);
+        Ok(())
+    })?;
+    if let Some(owner) = workers { owner.shutdown(); }
+    assert_eq!(permits.active(), 0);
+    assert_eq!(state.uploads.active(), 0);
+    Ok(())
+}

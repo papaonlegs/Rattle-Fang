@@ -1,0 +1,48 @@
+#![dialect(Rattle)]
+
+// Numeric interpretation of the fixed HTTP/2 header, not frame admission.
+// Multiplication by constant powers of two is equivalent to big-endian
+// concatenation. Widen before arithmetic and retain only the low seven
+// bits of the first stream-ID octet. These are fixed wire widths, not
+// configurable FrameLimit or stream-state policies.
+#[total]
+pub(super) fn length24(high: u8, middle: u8, low: u8) -> usize
+    ensures { result ≡ 65536 * high + 256 * middle + low }
+    ensures bounded { result < 16777216 }
+{
+    let value = 65536 * (high as u64) + 256 * (middle as u64) + low as u64;
+    prove! { value < 16777216 };
+    value as usize
+}
+
+#[total]
+pub(super) fn stream31(high: u8, upper: u8, middle: u8, low: u8) -> u32
+    ensures { result ≡ 16777216 * (high % 128) + 65536 * upper + 256 * middle + low }
+    ensures bounded { result < 2147483648 }
+{
+    let first = high % 128;
+    let value = 16777216 * (first as u64) + 65536 * (upper as u64)
+        + 256 * (middle as u64) + low as u64;
+    prove! { value < 2147483648 };
+    value as u32
+}
+
+// Complete frame ends include the nine fixed bytes. This helper is called
+// by the decoder before slicing and the encoder before mutating output.
+// Any input outside the entire 24-bit payload domain is rejected before
+// addition, even when supplied with usize::MAX available.
+#[total]
+pub(super) fn frame_end(payload: usize, available: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb payload 16777215)
+            (cond (leb (9 + payload) available) (Some (9 + payload)) None) None
+    }
+    ensures bounded {
+        elim result [ None ↦ Unit | Some end ↦ (9 ≤ end) × (end ≤ available) × (end ≤ 16777224) ]
+    }
+{
+    if payload > 16777215 { return None; }
+    let end = 9 + payload;
+    if end > available { return None; }
+    Some(end)
+}

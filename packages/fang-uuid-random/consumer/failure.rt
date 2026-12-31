@@ -12,5 +12,7 @@ fn main() {
     assert!(generate_batch_at(&[]).unwrap().is_empty());
     assert!(matches!(generate_batch_at(&[0, V7_MAX_UNIX_MS + 1]), Err(BatchError::TimestampOutOfRange)));
     assert!(matches!(generate_batch_at(&[123, 456]), Err(BatchError::EntropyUnavailable)));
+    assert!(matches!(generate_batch_at(&[123; 128]), Err(BatchError::EntropyUnavailable)));
+    assert!(matches!(generate_batch_at(&[123; 129]), Err(BatchError::EntropyUnavailable)));
     println!("CI public UUIDv7 real provider failure returned EntropyUnavailable with no ID");
 }

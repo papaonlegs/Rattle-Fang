@@ -1,0 +1,157 @@
+//! Only the readiness owner touches Fang's borrowed spans and request head.
+use super::{Decision, Link, ResponsePolicy, Slot, BUSY, FAILED, INCOMING, INVALID};
+use super::representation::Plan;
+use fang::{ApplicationError, BinaryAdmission, BinaryHeaders, BinaryProgress, BinaryReply,
+    BinaryStream, Request, Response, Status, StreamOptions};
+use std::mem;
+use std::sync::{Arc, TryLockError};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+impl Link {
+    fn poll<R, F: FnOnce(&mut Slot) -> Result<R, ApplicationError>>(&self, pending: R, take: F)
+        -> Result<R, ApplicationError> {
+        let mut slot = match self.slot.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::WouldBlock) => {
+                // A contended handoff can be a worker checking its deadline
+                // before sleeping. Re-arm our turn even in that case.
+                if !matches!(self.signal.notify(), Ok(true)) { return Err(BUSY); }
+                return Ok(pending);
+            }
+            Err(_) => return Err(FAILED),
+        };
+        if matches!(&*slot, Slot::Failed(_)) {
+            let Slot::Failed(error) = mem::replace(&mut *slot, Slot::Pending) else { return Err(FAILED); };
+            return Err(error);
+        }
+        let result = take(&mut *slot);
+        let sent = matches!(&*slot, Slot::Incoming(_) | Slot::End(_) | Slot::Select(_) | Slot::Skip | Slot::Refill(_));
+        drop(slot);
+        if sent { self.wake.notify_one(); }
+        result
+    }
+}
+
+/// One lease on a shared worker and transport buffer. Drop requests
+/// cancellation without running a backend destructor on this thread.
+pub struct Transfer {
+    link: Arc<Link>,
+    policy: Arc<ResponsePolicy>,
+    plan: Option<Plan>,
+    offset: usize,
+}
+
+impl Transfer {
+    pub(super) fn new(link: Arc<Link>, policy: Arc<ResponsePolicy>) -> Self {
+        Self { link, policy, plan: None, offset: 0 }
+    }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        self.link.closed.store(true, Ordering::Release);
+        self.link.wake.notify_one();
+    }
+}
+
+impl BinaryStream for Transfer {
+    fn work_timeout(&self) -> Option<Duration> { Some(self.link.limits.work_timeout) }
+
+    fn admit_request(&mut self, request: &Request) -> Result<BinaryAdmission, ApplicationError> {
+        let plan = &mut self.plan;
+        let policy = &self.policy;
+        self.link.poll(BinaryAdmission::Pending, |slot| {
+            match slot {
+                Slot::Pending => return Ok(BinaryAdmission::Pending),
+                Slot::Accept(_) => *plan = Some(Plan::Upload),
+                Slot::Open(_, _) => {
+                    let Slot::Open(metadata, length) = mem::replace(slot, Slot::Pending) else { return Err(FAILED); };
+                    let (reply, action) = metadata.select(policy, request, length)?;
+                    *plan = Some(reply);
+                    *slot = action;
+                }
+                _ => return Err(FAILED),
+            }
+            Ok(BinaryAdmission::Accept)
+        })
+    }
+
+    fn consume(&mut self, data: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        if !matches!(&self.plan, Some(Plan::Upload)) || data.is_empty() { return Err(INVALID); }
+        self.link.poll(BinaryProgress::Pending, |slot| {
+            if let Slot::Accept(buffer) = slot {
+                // On Pending the transport retains this exact input span.
+                // Acknowledge it only after successful storage and hashing.
+                if !buffer.is_empty() {
+                    let n = buffer.len();
+                    buffer.clear();
+                    return Ok(BinaryProgress::Bytes(n));
+                }
+                buffer.extend_from_slice(&data[..INCOMING.min(data.len())]);
+                *slot = Slot::Incoming(mem::take(buffer));
+            }
+            Ok(BinaryProgress::Pending)
+        })
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        let limits = self.link.limits;
+        match &self.plan {
+            Some(Plan::Stream(_, interval, bytes)) => {
+                let status = if interval.is_some() { Status::PartialContent } else { Status::Ok };
+                let options = StreamOptions { content_length: Some(*bytes), idle_timeout: Some(limits.write_idle),
+                    total_timeout: Some(limits.lifetime), cancel: None };
+                Ok(BinaryReply::Stream(status, options))
+            }
+            Some(Plan::Buffered(_)) => {
+                let Some(Plan::Buffered(reply)) = self.plan.take() else { return Err(FAILED); };
+                Ok(BinaryReply::Buffered(reply))
+            }
+            Some(Plan::Upload) => self.link.poll(BinaryReply::Pending, |slot| {
+                match slot {
+                    Slot::Accept(buffer) if buffer.is_empty() => {
+                        let now = Instant::try_now().map_err(|_| FAILED)?;
+                        *slot = Slot::End(now.checked_add(limits.work_timeout).ok_or(FAILED)?);
+                    }
+                    Slot::UploadDone(Decision::Commit) => {
+                        if self.policy.empty_commit { return Ok(BinaryReply::Buffered(Response::no_content())); }
+                        let response = Response::new(Status::Created, Vec::new()).ok_or(FAILED)?;
+                        return Ok(BinaryReply::Buffered(response));
+                    }
+                    Slot::UploadDone(Decision::Discard) => return Ok(BinaryReply::Buffered(Response::no_content())),
+                    Slot::Pending | Slot::End(_) => (),
+                    _ => return Err(FAILED),
+                }
+                Ok(BinaryReply::Pending)
+            }),
+            None => Err(FAILED),
+        }
+    }
+
+    fn headers(&mut self, headers: &mut BinaryHeaders) -> Result<(), ApplicationError> {
+        let Some(Plan::Stream(metadata, interval, _)) = &self.plan else { return Err(FAILED); };
+        metadata.stream_fields(&self.policy, headers, interval.as_ref().map(|value| value.as_bytes())).map_err(|_| FAILED)
+    }
+
+    fn produce(&mut self, output: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        let offset = &mut self.offset;
+        self.link.poll(BinaryProgress::Pending, |slot| {
+            match slot {
+                Slot::Outgoing(buffer) => {
+                    let n = output.len().min(buffer.len() - *offset);
+                    output[..n].copy_from_slice(&buffer[*offset..*offset + n]);
+                    *offset += n;
+                    if *offset == buffer.len() {
+                        *slot = Slot::Refill(mem::take(buffer));
+                        *offset = 0;
+                    }
+                    Ok(BinaryProgress::Bytes(n))
+                }
+                Slot::Eof => Ok(BinaryProgress::Bytes(0)),
+                Slot::Select(_) | Slot::Pending | Slot::Refill(_) => Ok(BinaryProgress::Pending),
+                _ => Err(FAILED),
+            }
+        })
+    }
+}

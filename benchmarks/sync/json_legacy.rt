@@ -1,0 +1,12 @@
+use fang::{JsonArray, JsonLimits, JsonWriter};
+
+pub fn document(n: usize, limits: JsonLimits, tag: &[u8]) -> Vec<u8> {
+    let mut out = JsonArray::with_limits(limits);
+    for _ in 0..n {
+        let host = JsonWriter::new().string("tag", tag).unwrap();
+        let data = JsonWriter::new().string("data", b"payload").unwrap();
+        let row = JsonWriter::new().integer("id", 42).unwrap().object("host", host).unwrap().object("record", data).unwrap();
+        out = out.object(row).unwrap();
+    }
+    out.finish()
+}

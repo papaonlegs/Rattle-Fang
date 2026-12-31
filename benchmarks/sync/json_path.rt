@@ -1,0 +1,20 @@
+use crate::{json_legacy, json_optimized};
+use crate::measurement::measure;
+use fang::JsonLimits;
+
+fn document(n: usize, fast: bool) -> Vec<u8> {
+    let limits = JsonLimits::new(1048576).unwrap();
+    let tag = b"sync\"tag\n";
+    if fast { json_optimized::document(n, limits, tag) } else { json_legacy::document(n, limits, tag) }
+}
+
+pub(crate) fn run(n: usize, fast: bool, count: usize, counters: bool, rss_phases: bool) {
+    assert!(matches!(n, 1 | 10 | 100 | 1000));
+    let expected = document(n, false);
+    assert_eq!(expected, document(n, true));
+    measure(count, counters, rss_phases, expected.capacity(), || {
+        let bytes = document(n, fast);
+        assert_eq!(bytes, expected);
+        bytes.len()
+    });
+}

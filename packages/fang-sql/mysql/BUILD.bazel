@@ -1,0 +1,46 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+TLS_IMPORTS = [
+    "fang_tls_openssl::ffi::fang_crypto_cleanse",
+    "fang_tls_openssl::ffi::fang_crypto_constant_time_eq",
+    "fang_tls_openssl::ffi::fang_crypto_hmac_sha256",
+    "fang_tls_openssl::ffi::fang_crypto_pbkdf2_sha256",
+    "fang_tls_openssl::ffi::fang_crypto_random_fill",
+    "fang_tls_openssl::ffi::fang_crypto_sha256",
+    "fang_tls_openssl::ffi::fang_tls_close",
+    "fang_tls_openssl::ffi::fang_tls_open",
+    "fang_tls_openssl::ffi::fang_tls_read",
+    "fang_tls_openssl::ffi::fang_tls_write",
+]
+
+rattle_library(
+    name = "fang_sql_mysql",
+    deps = ["@fang_mysql//:fang_mysql", "@fang_sql//:fang_sql", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "adapter_test",
+    crate = ":fang_sql_mysql",
+    cc_deps = [],
+    axioms = TLS_IMPORTS,
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+rattle_binary(
+    name = "backend_test",
+    root = "tests/backend.rt",
+    srcs = ["tests/backend.rt"],
+    proofs = [],
+    deps = [
+        ":fang_sql_mysql",
+        "@fang_mysql//:fang_mysql",
+        "@fang_sql//:fang_sql",
+        "@rattle//library/std",
+    ],
+    cc_deps = [],
+    axioms = TLS_IMPORTS,
+    foreign_stack = 524288,
+    fallback = False,
+)

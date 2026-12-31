@@ -1,0 +1,156 @@
+//! Worker-only operations. Storage objects, digest providers and application
+//! callbacks never cross the link to the readiness owner.
+use super::{Input, Link, Representation, Slot, BUSY, FAILED, INCOMING, INVALID, OUTGOING};
+use fang::{ApplicationError, MultipartEvent, MultipartStreamError};
+use fang_files::{Digest, Download, Error, Info, Pending, Request, Snapshot, Upload};
+use fang_workers::JobContext;
+use std::mem;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// Return Commit only after checking the final authorization and content.
+/// Discard is a successful decision that never calls publish.
+pub enum Decision { Commit, Discard }
+
+/// Only completed operations can produce a successful worker result.
+pub struct Outcome(pub(super) Slot);
+
+pub struct Work<'a> {
+    pub(super) link: &'a Link,
+    pub(super) context: &'a JobContext<'a>,
+    pub(super) input: Input,
+}
+
+fn failure(error: Error) -> ApplicationError {
+    match error {
+        Error::Busy => BUSY,
+        Error::Invalid | Error::Incomplete | Error::Digest | Error::Limit => INVALID,
+        _ => FAILED,
+    }
+}
+
+impl Link {
+    pub(super) fn deliver(&self, value: Slot) {
+        *self.slot.lock().unwrap() = value;
+        if !matches!(self.signal.notify(), Ok(true)) {
+            self.closed.store(true, Ordering::Release);
+        }
+    }
+
+    fn cancelled(&self, context: &JobContext<'_>) -> bool {
+        self.closed.load(Ordering::Acquire) || self.signal.is_cancelled() || context.is_cancelled()
+    }
+
+    // Only the worker waits. A timed poll also observes executor shutdown
+    // and cancellation when no more socket progress is possible.
+    fn next(&self, context: &JobContext<'_>) -> Result<Slot, ApplicationError> {
+        let mut slot = self.slot.lock().map_err(|_| FAILED)?;
+        loop {
+            if self.cancelled(context) { return Err(BUSY); }
+            if matches!(&*slot, Slot::Incoming(_) | Slot::End(_) | Slot::Select(_) | Slot::Refill(_) | Slot::Skip) {
+                return Ok(mem::replace(&mut *slot, Slot::Pending));
+            }
+            let (next, _) = self.wake.wait_timeout(slot, Duration::from_millis(20)).map_err(|_| FAILED)?;
+            slot = next;
+        }
+    }
+}
+
+fn append<P: Pending, D: Digest>(item: &mut Option<Upload<P, D>>, data: &[u8], limit: usize)
+    -> Result<(), ApplicationError> {
+    let current = item.take().ok_or(FAILED)?;
+    if current.bytes() + data.len() as u64 > limit as u64 { return Err(INVALID); }
+    *item = Some(current.append(data).map_err(failure)?);
+    Ok(())
+}
+
+impl Work<'_> {
+    /// Check after slow application admission and before creating a draft.
+    pub fn is_cancelled(&self) -> bool { self.link.cancelled(self.context) }
+
+    /// The caller opens the unpublished object with its expected length and
+    /// incremental digest provider. A required digest must actually be present.
+    /// No final decision runs on malformed input, a seal error or a mismatch.
+    pub fn receive<P, D, F>(self, upload: Upload<P, D>, expected: Option<[u8; 32]>, decide: F)
+        -> Result<Outcome, ApplicationError>
+    where P: Pending, D: Digest, F: FnOnce(Info) -> Result<Decision, ApplicationError> {
+        let Work { input, link, context } = self;
+        let Input::Upload(mut form) = input else { return Err(FAILED); };
+        if link.cancelled(context) { return Err(BUSY); }
+        let mut item = Some(upload);
+        let mut finished = false;
+        let mut buffer = Vec::with_capacity(INCOMING);
+        let deadline = loop {
+            // A nonempty buffer acknowledges exactly this accepted prefix.
+            link.deliver(Slot::Accept(buffer));
+            let input = link.next(context)?;
+            buffer = match input {
+                Slot::Incoming(data) => data,
+                Slot::End(deadline) => break deadline,
+                _ => return Err(FAILED),
+            };
+            if let Some((profile, parser)) = &mut form {
+                parser.push(&buffer, &mut |event: MultipartEvent<'_>| {
+                    if link.cancelled(context) { return Err(BUSY); }
+                    match event {
+                        MultipartEvent::Begin { headers, .. } => profile.check(headers).map_err(failure)?,
+                        MultipartEvent::Data(bytes) => append(&mut item, bytes, link.limits.object_bytes)?,
+                        MultipartEvent::End => finished = true,
+                    }
+                    Ok(())
+                }).map_err(|error| match error {
+                    MultipartStreamError::Input(_) => INVALID,
+                    MultipartStreamError::Sink(reason) => reason,
+                })?;
+            } else {
+                append(&mut item, &buffer, link.limits.object_bytes)?;
+            }
+        };
+        if let Some((_, parser)) = form {
+            if !finished || !parser.has_final_crlf() { return Err(INVALID); }
+            parser.finish().map_err(|_| INVALID)?;
+        }
+        let cancelled = || link.cancelled(context) || Instant::now() >= deadline;
+        if cancelled() { return Err(BUSY); }
+        let staged = item.ok_or(FAILED)?.finish().map_err(failure)?;
+        let info = staged.info();
+        if expected.is_some() && info.digest != expected { return Err(INVALID); }
+        if cancelled() { return Err(BUSY); }
+        let decision = decide(info)?;
+        if cancelled() { return Err(BUSY); }
+        match decision {
+            Decision::Commit => { staged.commit().map_err(failure)?; }
+            Decision::Discard => staged.discard(),
+        }
+        Ok(Outcome(Slot::UploadDone(decision)))
+    }
+
+    /// Pin exactly one known-length snapshot. The application supplies the
+    /// metadata of this version. No read is issued for HEAD, 304 or 416.
+    pub fn send<S: Snapshot>(self, source: S, metadata: Representation) -> Result<Outcome, ApplicationError> {
+        if !matches!(self.input, Input::Download) { return Err(FAILED); }
+        let length = source.length().ok_or(FAILED)?;
+        if length > self.link.limits.object_bytes as u64 { return Err(ApplicationError::NotFound); }
+        if self.is_cancelled() { return Err(BUSY); }
+        self.link.deliver(Slot::Open(metadata, length));
+        let window = match self.link.next(self.context)? {
+            Slot::Select(window) => window,
+            Slot::Skip => return Ok(Outcome(Slot::Eof)),
+            _ => return Err(FAILED),
+        };
+        let mut reader = Download::new(source, Request::Get, window, length).map_err(failure)?;
+        if reader.object_length() != Some(length) { return Err(FAILED); }
+        let mut buffer = vec![0u8; OUTGOING];
+        loop {
+            if self.is_cancelled() { return Err(BUSY); }
+            let n = reader.read(&mut buffer).map_err(failure)?;
+            if n == 0 { return Ok(Outcome(Slot::Eof)); }
+            if self.is_cancelled() { return Err(BUSY); }
+            buffer.truncate(n);
+            self.link.deliver(Slot::Outgoing(buffer));
+            let Slot::Refill(bytes) = self.link.next(self.context)? else { return Err(FAILED); };
+            buffer = bytes;
+            buffer.resize(OUTGOING, 0);
+        }
+    }
+}

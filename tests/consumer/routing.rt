@@ -238,6 +238,12 @@ fn body_uses_remaining_head_budget() -> io::Result<()> {
 }
 
 fn metadata(request: &Request) -> Result<Response, RequestError> {
+    assert!(request.has_header(b"X-Name"));
+    assert_eq!(request.header(b"X-name"), Some(b"a, b".as_slice()));
+    assert!(request.unique_header(b"x-name").is_err());
+    assert_eq!(request.unique_header(b"hOsT")?, Some(b"test".as_slice()));
+    assert_eq!(request.unique_header(b"X-OTHER")?, None);
+    assert_eq!(request.unique_header(b"x-empty")?, Some(b"".as_slice()));
     let values = request.header_values(b"x-name");
     assert_eq!(values.len(), 3);
     assert_eq!(values[0], b"a, b");
@@ -276,7 +282,7 @@ fn check_metadata() -> io::Result<()> {
                 wire.extend_from_slice(path);
                 wire.extend_from_slice(b"?a=b%26c ");
                 wire.extend_from_slice(version);
-                wire.extend_from_slice(b"\r\nHost:test\r\nX-Name: \ta, b\t\r\nx-nAmE:\t \r\nX-NAME:c\td\r\n\r\n");
+                wire.extend_from_slice(b"\r\nHost:test\r\nX-Name: \ta, b\t\r\nx-nAmE:\t \r\nX-NAME:c\td\r\nX-Empty:\r\n\r\n");
                 let mut expected = version.to_vec();
                 if path == b"/redirect" {
                     expected.extend_from_slice(b" 302 Found\r\nConnection: close\r\nLocation: /local/?next=%2B\r\n");

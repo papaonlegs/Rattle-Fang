@@ -1,0 +1,44 @@
+use super::{Progress, Request, parse};
+use crate::{BODY_LIMIT, hpack, http2_fields};
+
+fn lookup(request: &Request) {
+    assert!(!request.has_header(b"absent"));
+    assert_eq!(request.header(b"Absent"), None);
+    assert_eq!(request.unique_header(b"absent"), Ok(None));
+    assert!(request.has_header(b"EMPTY"));
+    assert_eq!(request.header(b"empty"), Some(b"".as_slice()));
+    assert_eq!(request.unique_header(b"Empty"), Ok(Some(b"".as_slice())));
+    assert!(request.has_header(b"X-Many"));
+    assert_eq!(request.header(b"x-many"), Some(b"a, b".as_slice()));
+    assert!(request.unique_header(b"X-MANY").is_err());
+    assert_eq!(request.header_values(b"X-Many"), vec![b"a, b".as_slice(), b"".as_slice(), b"last".as_slice()]);
+    assert!(request.unique_header(b"repeat").is_err());
+    assert_eq!(request.unique_header(b"Late"), Ok(Some(b"a, b".as_slice())));
+    assert!(!request.has_header(b"Late:"));
+}
+
+#[test]
+fn borrowed_fields_preserve_http1_order_empty_values_and_duplicates() {
+    for version in ["HTTP/1.0", "HTTP/1.1"] {
+        let wire = format!("GET / {}\r\nHost: x\r\nX-Many: a, b\r\nEmpty:\t \r\nRepeat: t\r\nx-Many:\r\nREPEAT:t\r\nX-MANY:last\r\nLate: a, b\r\n\r\n", version);
+        let Progress::Complete(_, request) = parse(wire.as_bytes()) else { panic!("rejected header fixture") };
+        lookup(&request);
+    }
+}
+
+#[test]
+fn borrowed_fields_follow_http2_mapping_and_omit_pseudo_fields() {
+    let mut fields = Vec::new();
+    for (name, value) in [
+        (":method", "GET"), (":scheme", "http"), (":authority", "x"), (":path", "/"),
+        ("x-many", "a, b"), ("empty", ""), ("repeat", "t"), ("x-many", ""),
+        ("repeat", "t"), ("x-many", "last"), ("late", "a, b"),
+    ] {
+        fields.push(hpack::Header { name: name.as_bytes().to_vec(), value: value.as_bytes().to_vec(), sensitive: false });
+    }
+    let head = http2_fields::request(fields, http2_fields::Scheme::Http, BODY_LIMIT).unwrap();
+    let request = head.finish(Vec::new(), None).unwrap();
+    assert_eq!(request.unique_header(b"host"), Ok(Some(b"x".as_slice())));
+    assert!(!request.has_header(b":authority"));
+    lookup(&request);
+}

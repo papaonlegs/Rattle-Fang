@@ -39,6 +39,7 @@ const LISTENER_HINT: u64 = 0x1000_0000;
 mod identity;
 mod extra_budget;
 pub(super) mod completion;
+pub(super) mod ready;
 #[cfg(test)]
 mod extra_tests;
 use extra_budget::{ExtraBudget, ExtraPermit, Kind as ExtraKind};
@@ -1010,6 +1011,9 @@ impl<'a> Pool<'a> {
         // dropped and the slot retired. Do not nest the ledger and room locks.
         let session = if upgraded { connection.session.take() } else { None };
         let pending = if deferred { connection.deferred.take() } else { None };
+        // The kernel may be looking at this socket for a worker that waits for reports. It would then close the
+        // socket only when that worker returns. Without the registration nobody else holds the socket.
+        if connection.registered { let _ = self.readiness.remove(connection.stream.as_raw_fd()); }
         drop(connection);
         let upgrade_permit = match session {
             Some(session) => {

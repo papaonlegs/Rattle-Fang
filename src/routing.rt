@@ -1,7 +1,7 @@
 use crate::cors::{self, Cors};
 use crate::protocol::{self, CompletionFields, PolicyFieldSink, Request, Response, Status};
 use crate::pool::{CompletionAdmission, completion};
-use crate::{CompletionConfig, CompletionSender};
+use crate::{BinarySignal, BinaryStream, CompletionChallenge, CompletionConfig, CompletionSender};
 use crate::{ApplicationError, BodyLimits, BodyReader, ReferrerPolicy, RequestValues, TrustedProxies};
 use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute, RequestLogSink};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -66,11 +66,17 @@ type OwnedHandler = Box<dyn Fn(&Request, &mut RequestValues) -> Result<Response,
 type ReadingHandler = Box<dyn Fn(&Request, &mut RequestValues, &mut BodyReader) -> Result<Response, ApplicationError> + Send + Sync + 'static>;
 type CompletionHandler = Box<dyn Fn(&Request, &mut RequestValues, CompletionSender) -> Result<(), ApplicationError> + Send + Sync + 'static>;
 
+type BinaryHandler = Box<dyn Fn(&Request, &mut RequestValues, BinarySignal)
+    -> Result<Box<dyn BinaryStream>, ApplicationError> + Send + Sync + 'static>;
+
+pub(super) enum BinaryStart { Early(Response), Running(Box<dyn BinaryStream>) }
+
 enum Handler {
     Legacy(LegacyHandler),
     Context(OwnedHandler, Vec<ContextMiddleware>),
     Reading(ReadingHandler, BodyLimits),
-    Completion(CompletionHandler, usize),
+    Completion(CompletionHandler, usize, Box<CompletionFields>),
+    Binary(BinaryHandler, BodyLimits),
 }
 
 /// An exact method-and-path route with a synchronous handler.
@@ -149,7 +155,7 @@ fn call_handler(handler: &Handler, request: &Request, values: &mut RequestValues
             f(request, values).map_err(ErrorClass::Typed)
         },
         Handler::Reading(f, _) => f(request, values, body).map_err(ErrorClass::Typed),
-        Handler::Completion(_, _) => Err(ErrorClass::Typed(ApplicationError::ServiceUnavailable)),
+        Handler::Completion(_, _, _) | Handler::Binary(_, _) => Err(ErrorClass::Typed(ApplicationError::ServiceUnavailable)),
     }
 }
 
@@ -325,8 +331,11 @@ impl Entry {
     // Called only on the entry selected by the real compiled matcher. An
     // earlier response still gets the ordinary reverse posts and policy;
     // a completion never runs or replays posts on a pretend response.
+    // Inlining this grant path into dispatch_unobserved made every ordinary
+    // GET reserve another 320 bytes of stack in the O3 benchmark.
+    #[inline(never)]
     fn run_completion(&self, router: &Router, request: &Request, body: &mut BodyReader,
-        admission: Option<&CompletionAdmission<'_>>, handler: &CompletionHandler, cap: usize)
+        admission: Option<&CompletionAdmission<'_>>, handler: &CompletionHandler, cap: usize, policy: &CompletionFields)
         -> Result<CompletionRun, ErrorClass> {
         let mut values = RequestValues::new();
         let mut posts = Vec::new();
@@ -338,6 +347,8 @@ impl Entry {
             while let Some(finalize) = posts.pop() {
                 finalize(request, &mut values, &mut response).map_err(ErrorClass::Typed)?;
             }
+            policy.check_early(&mut response).map_err(ErrorClass::Typed)?;
+            policy.apply(&mut protocol::ResponsePolicy::new(&mut response)).map_err(ErrorClass::Typed)?;
             return Ok(CompletionRun::Response(response));
         }
         if !posts.is_empty() || !body.has_ended() || body.failure().is_some() || request.upgrade
@@ -345,8 +356,11 @@ impl Entry {
             return Err(ErrorClass::Typed(ApplicationError::ServiceUnavailable));
         }
         let admission = admission.ok_or(ErrorClass::Typed(ApplicationError::ServiceUnavailable))?;
-        let (sender, owner) = admission.grant(cap, |fields| router.completion_fields(request, fields))
-            .map_err(ErrorClass::Typed)?;
+        let (sender, owner) = admission.grant(cap, |fields| {
+            fields.challenge = policy.challenge;
+            policy.apply(fields)?;
+            router.completion_fields(request, fields)
+        }).map_err(ErrorClass::Typed)?;
         // The application sees borrowed request data only during the call.
         // Its own bounded coordinator may retain explicitly copied inputs;
         // the framework passes no owned request, raw FD or authorization.
@@ -491,9 +505,25 @@ impl RouterBuilder {
         self.add_reader(method, &[], pattern, limits, Box::new(handler), &[])
     }
 
+    /// Register an HTTP/1.1 binary route for run_ready_http1. The callback
+    /// sees the parsed request head and an empty body after pre middleware.
+    /// It must return promptly. Contextual posts require a synchronous draft
+    /// and therefore prevent admission. Each stream has one bounded I/O slot.
+    pub fn add_pattern_with_binary<F, S>(&mut self, method: &[u8], pattern: &[u8], limits: BodyLimits,
+        handler: F, layers: &[ContextLayer]) -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues, BinarySignal) -> Result<S, ApplicationError> + Send + Sync + 'static,
+        S: BinaryStream + 'static {
+        if !limits.are_valid() { return Err("invalid binary body limits"); }
+        let start = move |request: &Request, values: &mut RequestValues, signal: BinarySignal|
+            -> Result<Box<dyn BinaryStream>, ApplicationError> {
+            Ok(Box::new(handler(request, values, signal)?))
+        };
+        self.add(method, &[], pattern, Handler::Binary(Box::new(start), limits), &[], &[], layers, false)
+    }
+
     /// Register a buffered request route whose handler submits one move-only
     /// completion to an external bounded coordinator and returns immediately.
-    /// Only Server::run_concurrent_with_completion issues the producer.
+    /// Only run_concurrent_with_completion and run_ready_http1 with a configured issuer grant a producer.
     /// Actual matched pre middleware executes first; an early response is
     /// ordinary. Entered contextual post middleware is unsupported on an
     /// admitted completion and rejects before the producer is issued.
@@ -502,8 +532,25 @@ impl RouterBuilder {
     pub fn add_pattern_with_completion<F>(&mut self, method: &[u8], pattern: &[u8], body_cap: usize,
         handler: F, layers: &[ContextLayer]) -> Result<(), RequestError>
     where F: Fn(&Request, &mut RequestValues, CompletionSender) -> Result<(), ApplicationError> + Send + Sync + 'static {
+        self.add_pattern_with_completion_challenge(method, pattern, body_cap, CompletionChallenge::Bearer, handler, layers)
+    }
+
+    /// Like add_pattern_with_completion, with an explicit protected 401 challenge.
+    pub fn add_pattern_with_completion_challenge<F>(&mut self, method: &[u8], pattern: &[u8], body_cap: usize,
+        challenge: CompletionChallenge, handler: F, layers: &[ContextLayer]) -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues, CompletionSender) -> Result<(), ApplicationError> + Send + Sync + 'static {
+        self.add_pattern_with_completion_policy(method, pattern, body_cap, challenge, &[], handler, layers)
+    }
+
+    /// Copy fixed, protected application fields into the winning route.
+    /// They also decorate matched early responses and dispatch failures.
+    pub fn add_pattern_with_completion_policy<F>(&mut self, method: &[u8], pattern: &[u8], body_cap: usize,
+        challenge: CompletionChallenge, fields: &[(&[u8], &[u8])], handler: F, layers: &[ContextLayer])
+        -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues, CompletionSender) -> Result<(), ApplicationError> + Send + Sync + 'static {
         if body_cap > crate::MAX_BODY_LIMIT { return Err("invalid completion body cap"); }
-        self.add(method, &[], pattern, Handler::Completion(Box::new(handler), body_cap), &[], &[], layers, false)
+        let policy = Box::new(CompletionFields::registered(challenge, fields)?);
+        self.add(method, &[], pattern, Handler::Completion(Box::new(handler), body_cap, policy), &[], &[], layers, false)
     }
 
     /// Register a handler that reads the request body in parts below a group.
@@ -634,7 +681,7 @@ impl Router {
     /// Whether an idle listener can admit every completion route.
     pub(super) fn completions_fit(&self, config: &CompletionConfig, response_body_limit: usize) -> bool {
         self.entries.iter().all(|entry| match &entry.handler {
-            Handler::Completion(_, cap) => config.can_admit(*cap, response_body_limit),
+            Handler::Completion(_, cap, _) => config.can_admit(*cap, response_body_limit),
             _ => true,
         })
     }
@@ -683,9 +730,9 @@ impl Router {
         Ok(())
     }
 
-    /// The module error policy of the route that `winner` selects. It repeats the scan
-    /// so that the per-request lookup keeps no extra state; only callback errors use it.
-    fn route_policy(&self, request: &Request) -> Option<ErrorPolicy> {
+    /// On callback errors, recover the same immutable route index for both
+    /// error policy and protected fields. Ordinary dispatch carries no index.
+    fn error_route(&self, request: &Request) -> Option<usize> {
         let mut winner: Option<usize> = None;
         for index in 0..self.entries.len() {
             let entry = &self.entries[index];
@@ -693,7 +740,7 @@ impl Router {
                 if winner.map_or(true, |w| outranks(&entry.segments, &self.entries[w].segments)) { winner = Some(index); }
             }
         }
-        self.route_policies[winner?]
+        winner
     }
 
     fn winner(&self, request: &Request) -> Option<&Entry> {
@@ -704,6 +751,64 @@ impl Router {
             }
         }
         winner
+    }
+
+    // Look up binary routes only in the opt-in readiness driver. Their
+    // callbacks never execute on a synchronous listener or on HTTP/2.
+    pub(super) fn binary_limits(&self, request: &Request) -> Option<BodyLimits> {
+        if self.cors.is_some() && cors::is_preflight(request) { return None; }
+        match &self.winner(request)?.handler {
+            Handler::Binary(_, limits) => Some(*limits),
+            _ => None,
+        }
+    }
+
+    pub(super) fn start_binary(&self, request: &mut Request, signal: BinarySignal)
+        -> Result<BinaryStart, ErrorClass> {
+        if self.proxies.is_some() { self.resolve_client(request); }
+        let entry = self.winner(request).ok_or(ErrorClass::Typed(ApplicationError::Internal))?;
+        let Handler::Binary(handler, _) = &entry.handler else { return Err(ErrorClass::Typed(ApplicationError::Internal)) };
+        let mut captures = Vec::new();
+        entry.matches(request.path(), Some(&mut captures));
+        request.captures = captures;
+        let mut values = RequestValues::new();
+        let mut posts = Vec::new();
+        let early = match enter(&self.global, request, &mut values, &mut posts)? {
+            None => enter(&entry.middleware, request, &mut values, &mut posts)?,
+            response => response,
+        };
+        if let Some(mut response) = early {
+            while let Some(post) = posts.pop() {
+                post(request, &mut values, &mut response).map_err(ErrorClass::Typed)?;
+            }
+            return Ok(BinaryStart::Early(response));
+        }
+        if !posts.is_empty() { return Err(ErrorClass::Typed(ApplicationError::ServiceUnavailable)); }
+        Ok(BinaryStart::Running(handler(request, &mut values, signal).map_err(ErrorClass::Typed)?))
+    }
+
+    pub(super) fn binary_buffered(&self, request: &Request, version: protocol::Version, response: Response,
+        reuse: bool, cap: usize) -> Result<Vec<u8>, ApplicationError> {
+        if response.producer.is_some() || response.deferred.is_some() || response.upgrade.is_some() {
+            return Err(ApplicationError::Internal);
+        }
+        let mut draft = response.within_limit(cap).map_err(|_| ApplicationError::Internal)?;
+        self.add_optional_fields(request, &mut draft)?;
+        protocol::handler_response(version, &draft, request.method(), reuse).ok_or(ApplicationError::Internal)
+    }
+
+    pub(super) fn binary_failure(&self, request: &Request, version: protocol::Version, class: ErrorClass,
+        limit: usize) -> Result<Vec<u8>, ApplicationError> {
+        let DispatchOutcome::Response(Outcome::Terminal(response)) = self.answer_failure(request, class, limit)?
+            else { return Err(ApplicationError::Internal) };
+        protocol::handler_response(version, &response, request.method(), false).ok_or(ApplicationError::Internal)
+    }
+
+    pub(super) fn binary_head(&self, request: &Request, version: protocol::Version,
+        length: Option<usize>, headers: protocol::BinaryHeaders) -> Result<Vec<u8>, ApplicationError> {
+        let mut draft = headers.finish(length)?;
+        self.add_optional_fields(request, &mut draft)?;
+        Ok(protocol::stream_head(version, &draft, request.method() == b"HEAD", length))
     }
 
     /// Limits of the body if the matched handler reads it in parts.
@@ -787,8 +892,8 @@ impl Router {
             entry.matches(request.path(), Some(&mut captures));
             request.captures = captures;
             let draft = match &entry.handler {
-                Handler::Completion(handler, cap) => {
-                    match entry.run_completion(self, request, body, admission, handler, *cap) {
+                Handler::Completion(handler, cap, policy) => {
+                    match entry.run_completion(self, request, body, admission, handler, *cap, policy) {
                         Ok(CompletionRun::Admitted(owner)) => return Ok(DispatchOutcome::Completion(owner)),
                         Ok(CompletionRun::Response(draft)) => Ok(draft),
                         Err(class) => Err(class),
@@ -845,8 +950,12 @@ impl Router {
     #[inline(never)]
     fn answer_failure(&self, request: &Request, class: ErrorClass, response_limit: usize)
         -> Result<DispatchOutcome, ApplicationError> {
-        let mut response = self.error(request, class, response_limit, self.route_policy(request))?;
+        let route = self.error_route(request);
+        let mut response = self.error(request, class, response_limit, route.and_then(|i| self.route_policies[i]))?;
         self.add_cors(request, &mut response)?;
+        if let Some(Handler::Completion(_, _, policy)) = route.map(|i| &self.entries[i].handler) {
+            policy.apply(&mut protocol::ResponsePolicy::new(&mut response))?;
+        }
         Ok(DispatchOutcome::Response(Outcome::Terminal(response)))
     }
 
@@ -930,6 +1039,60 @@ fn each_optional_policy_alone_reaches_an_ordinary_response() {
         b"HTTP/1.0 204 No Content\r\nConnection: close\r\nReferrer-Policy: no-referrer\r\n\r\n");
     assert_eq!(no_content_with(|builder| builder.enable_request_id()).as_slice(),
         b"HTTP/1.0 204 No Content\r\nConnection: close\r\nX-Request-ID: 1\r\n\r\n");
+}
+
+#[test]
+fn completion_policy_follows_the_winning_route_even_on_refusal() {
+    fn never(_: &Request, _: &mut RequestValues, _: CompletionSender) -> Result<(), ApplicationError> {
+        panic!("no completion issuer")
+    }
+    let mut builder = RouterBuilder::new(&[]);
+    let bad: &[(&[u8], &[u8])] = &[(b"WWW-Authenticate", b"x"), (b"Retry-After", b"0"),
+        (b"CONTENT-length", b"3"), (b"x", b"abc\n")];
+    for &(name, value) in bad {
+        assert!(builder.add_pattern_with_completion_policy(b"GET", b"/bad", 1,
+            CompletionChallenge::Token, &[(name, value)], never, &[]).is_err());
+    }
+    assert!(builder.add_pattern_with_completion_policy(b"GET", b"/bad", 1,
+        CompletionChallenge::Token, &[(b"A", b"1"), (b"a", b"2")], never, &[]).is_err());
+    builder.add_pattern_with_completion_policy(b"GET", b"/:id", 1,
+        CompletionChallenge::Token, &[(b"X-Route", b"pattern")], never, &[]).unwrap();
+    builder.add_pattern_with_completion_policy(b"GET", b"/fixed", 1,
+        CompletionChallenge::Bearer, &[(b"X-Route", b"literal")], never, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let wire = crate::testing::exchange(&router, b"GET /fixed HTTP/1.0\r\n\r\n").unwrap();
+    assert!(wire.starts_with(b"HTTP/1.0 503 Service Unavailable\r\n"));
+    assert!(wire.windows(18).any(|line| line == b"X-Route: literal\r\n"));
+    assert!(!wire.windows(7).any(|line| line == b"pattern"));
+
+    fn early(_: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+        Ok(Response::new(Status::Unauthorized, Vec::new()))
+    }
+    fn finalize(request: &Request, _: &mut RequestValues, response: &mut Response) -> Result<(), ApplicationError> {
+        response.add_header(b"X-Post", b"once").map_err(|_| ApplicationError::Internal)?;
+        if request.path() == b"/missing" { return Ok(()); }
+        let scheme: &[u8] = if request.path() == b"/match" { b"Token" } else { b"Bearer" };
+        response.add_header(b"WWW-Authenticate", scheme).map_err(|_| ApplicationError::Internal)
+    }
+    let mut builder = RouterBuilder::new(&[]);
+    builder.enable_cors(Cors::new());
+    builder.add_pattern_with_completion_policy(b"GET", b"/:id", 1,
+        CompletionChallenge::Token, &[(b"X-Route", b"fixed")], never,
+        &[ContextLayer { pre: Some(early), post: Some(finalize) }]).unwrap();
+    let router = builder.build().unwrap();
+    let requests: &[&[u8]] = &[b"GET /missing HTTP/1.0\r\n\r\n", b"GET /match HTTP/1.0\r\n\r\n"];
+    for &request in requests {
+        let wire = crate::testing::exchange(&router, request).unwrap();
+        assert!(wire.starts_with(b"HTTP/1.0 401 Unauthorized\r\n"));
+        for &line in &[&b"X-Route: fixed\r\n"[..], &b"WWW-Authenticate: Token\r\n"[..],
+            &b"X-Post: once\r\n"[..], &b"Vary: Origin\r\n"[..]] {
+            assert_eq!(wire.windows(line.len()).filter(|item| *item == line).count(), 1);
+        }
+    }
+    let wire = crate::testing::exchange(&router, b"GET /conflict HTTP/1.0\r\n\r\n").unwrap();
+    assert!(wire.starts_with(b"HTTP/1.0 500 Internal Server Error\r\n"));
+    assert!(!wire.windows(16).any(|line| line == b"WWW-Authenticate"));
+    assert!(wire.windows(16).any(|line| line == b"X-Route: fixed\r\n"));
 }
 
 #[test]

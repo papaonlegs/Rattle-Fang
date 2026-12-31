@@ -1,0 +1,18 @@
+#![dialect(Rust)]
+
+mod rss_driver;
+mod rss_legacy_http;
+mod rss_optimized_http;
+mod measurement;
+mod json_path;
+mod json_legacy;
+mod json_optimized;
+mod postgres_path;
+mod postgres_legacy;
+mod postgres_optimized;
+
+const COUNTED: bool = false;
+
+fn snapshot() {}
+
+fn main() -> std::io::Result<()> { rss_driver::run() }

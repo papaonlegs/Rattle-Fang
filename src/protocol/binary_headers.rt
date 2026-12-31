@@ -1,0 +1,115 @@
+//! A binary producer can populate only representation fields of an empty head.
+use super::{forbids_content, parse_u64, Response, Status, INVALID_METADATA};
+use crate::{ApplicationError, RequestError};
+
+/// Populated once by BinaryStream::headers. A rejected operation invalidates
+/// the entire draft, even if the application discards the operation's error.
+pub struct BinaryHeaders {
+    response: Response,
+    failed: bool,
+}
+
+impl BinaryHeaders {
+    pub(crate) fn new(status: Status) -> Result<Self, ApplicationError> {
+        let response = Response::new(status, Vec::new()).ok_or(ApplicationError::Internal)?;
+        if forbids_content(response.reason) { return Err(ApplicationError::Internal); }
+        Ok(Self { response, failed: false })
+    }
+
+    /// Set a single validated media type. The default is application/octet-stream.
+    pub fn content_type(&mut self, value: &[u8]) -> Result<(), RequestError> {
+        if self.failed || self.response.content_type(value).is_err() {
+            self.failed = true;
+            return Err(INVALID_METADATA);
+        }
+        Ok(())
+    }
+
+    /// Add a unique application header. Router policy, cookies, authentication,
+    /// transport fields and Content-Type cannot be supplied through this method.
+    pub fn add_header(&mut self, name: &[u8], value: &[u8]) -> Result<(), RequestError> {
+        if self.failed || super::completion_reserved(name) || self.response.add_header(name, value).is_err() {
+            self.failed = true;
+            return Err(INVALID_METADATA);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self, length: Option<usize>) -> Result<Response, ApplicationError> {
+        if self.failed { return Err(ApplicationError::Internal); }
+        // An existing producer with no metadata retains its original status
+        // and octet-stream wire behavior. Typed metadata opts into the stricter
+        // cross-field checks below.
+        if self.response.headers.is_empty() {
+            self.response.content_type(b"application/octet-stream").map_err(|_| ApplicationError::Internal)?;
+            return Ok(self.response);
+        }
+        let response = &mut self.response;
+        if !response.contains(b"Content-Type") {
+            response.content_type(b"application/octet-stream").map_err(|_| ApplicationError::Internal)?;
+        }
+        let range = response.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(b"Content-Range"));
+        let valid = match (&response.reason[..3], range) {
+            (b"206", Some((_, value))) => matches!(length, Some(bytes) if matches_range(value, bytes)),
+            (b"416", Some((_, value))) => value.starts_with(b"bytes */") && parse_u64(&value[8..]).is_ok(),
+            (b"206", _) | (b"416", _) | (b"401", _) => false,
+            (_, None) => true,
+            _ => false,
+        };
+        if !valid { return Err(ApplicationError::Internal); }
+        Ok(self.response)
+    }
+}
+
+// A single known-size identity representation. Validate before serializing
+// so a mismatched promised length never reaches a partially written head.
+fn matches_range(value: &[u8], length: usize) -> bool {
+    if !value.starts_with(b"bytes ") { return false; }
+    let spec = &value[6..];
+    let Some(dash) = spec.iter().position(|b| *b == b'-') else { return false; };
+    let tail = &spec[dash + 1..];
+    let Some(slash) = tail.iter().position(|b| *b == b'/') else { return false; };
+    let Ok(start) = parse_u64(&spec[..dash]) else { return false; };
+    let Ok(end) = parse_u64(&tail[..slash]) else { return false; };
+    let Ok(total) = parse_u64(&tail[slash + 1..]) else { return false; };
+    start <= end && end < total && end - start + 1 == length as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_headers_bind_ranges_and_reject_poisoned_drafts() {
+        let mut range = BinaryHeaders::new(Status::PartialContent).unwrap();
+        range.add_header(b"Content-Range", b"bytes 5-9/10").unwrap();
+        assert!(range.finish(Some(5)).is_ok());
+        let invalid: &[&[u8]] = &[b"bytes 5-10/10", b"bytes 5-9/9", b"bytes 6-9/10", b"bytes */10",
+            b"bytes 6-4/10", b"bytes 0-18446744073709551615/18446744073709551616"];
+        for value in invalid {
+            let mut range = BinaryHeaders::new(Status::PartialContent).unwrap();
+            range.add_header(b"Content-Range", value).unwrap();
+            assert!(range.finish(Some(5)).is_err());
+        }
+        let mut range = BinaryHeaders::new(Status::PartialContent).unwrap();
+        range.add_header(b"Content-Range", b"bytes 5-9/10").unwrap();
+        assert!(range.finish(None).is_err());
+        let mut whole = BinaryHeaders::new(Status::Ok).unwrap();
+        whole.add_header(b"Content-Range", b"bytes 0-4/5").unwrap();
+        assert!(whole.finish(Some(5)).is_err());
+        let reserved: &[&[u8]] = &[b"CONTENT-length", b"Connection", b"Transfer-Encoding", b"Content-Type",
+            b"Referrer-Policy", b"X-Content-Type-Options", b"WWW-Authenticate", b"Set-Cookie", b"Access-Control-Allow-Origin"];
+        for field in reserved {
+            let mut draft = BinaryHeaders::new(Status::Ok).unwrap();
+            assert!(draft.add_header(field, b"x").is_err());
+            assert!(draft.finish(Some(1)).is_err());
+        }
+        let mut draft = BinaryHeaders::new(Status::Ok).unwrap();
+        draft.add_header(b"ETag", b"\"a\"").unwrap();
+        assert!(draft.add_header(b"etag", b"\"b\"").is_err());
+        assert!(draft.finish(None).is_err());
+        let mut draft = BinaryHeaders::new(Status::Ok).unwrap();
+        assert!(draft.content_type(b"text/plain\r\nX: y").is_err());
+        assert!(draft.finish(None).is_err());
+    }
+}

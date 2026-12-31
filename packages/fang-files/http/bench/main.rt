@@ -1,0 +1,9 @@
+#![dialect(Rust)]
+
+mod workload;
+
+fn snapshot() {}
+
+fn main() {
+    workload::run(false);
+}

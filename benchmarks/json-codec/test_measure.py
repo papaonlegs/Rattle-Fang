@@ -5,7 +5,6 @@ import unittest
 
 import check_verdict
 import measure
-import prepare_client
 
 
 class ProfileTests(unittest.TestCase):
@@ -68,17 +67,6 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(accounting["successes"], 4)
         self.assertIsNone(metrics)
         self.assertIn("metric_error", accounting)
-
-    def test_shared_client_overlay_is_exact_anchor_only(self):
-        source = (Path(__file__).resolve().parents[1] / "client" / "main.go").read_text()
-        changed = prepare_client.materialize(source)
-        self.assertIn("profileRequestBody", changed)
-        self.assertIn('flag.String("profile-path"', changed)
-        self.assertIn("func measure(", changed)
-        with self.assertRaises(ValueError):
-            prepare_client.materialize(changed)
-        with self.assertRaises(ValueError):
-            prepare_client.materialize(source.replace("const timeout = 8 * time.Second", "const timeout = 9 * time.Second"))
 
     def test_native_verdict_action_requires_checked_command(self):
         target = "json_default_server"

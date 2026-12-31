@@ -1,9 +1,12 @@
 #![dialect(Rust)]
 
-use fang_postgres::{Error, Field, Parameter, SessionOperations, TransactionStatus};
-use fang_postgres_secure::{Config, connect, pool, pool_extended};
+use fang_postgres::{Disposition, Error, Field, Parameter, ReturningPolicy, SessionOperations, Settlement,
+    TransactionMode, TransactionOutcome, TransactionStatus, Type, WriteCommand};
+use fang_postgres_secure::{Config, Connection, Lease, Pool, connect, pool, pool_extended};
+use fang_postgres_secure::readiness::{Expectations, ProbeError, Report, TlsEvidence, probe, verify_lease};
 use std::fs;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{thread, time::{Duration, Instant}};
 
 fn config(port: u16, identity: &str, ca: &str, password: &[u8]) -> Result<Config, Error> {
@@ -142,6 +145,240 @@ fn secure_operations(ca: &str, password: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+fn tls_backend(rows: &[Vec<Field>]) -> i32 {
+    assert_eq!(rows[0][1], Field::Bool(true));
+    match &rows[0][0] { Field::I32(pid) => *pid, _ => panic!("expected backend pid") }
+}
+
+// Managed writes with returned rows on one TLS session: commit, refuse, then retire.
+fn managed_writes(ca: &str, password: &[u8]) -> Result<(), Error> {
+    const ADD: &str = "INSERT INTO public.secure_returned(name) VALUES($1) ON CONFLICT DO NOTHING RETURNING id, name";
+    const BACKEND: &str = "SELECT pg_backend_pid(), ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()";
+    let timeout = Duration::from_secs(5);
+    let mut observer = connect(&config(15434, "localhost", ca, password)?, timeout, timeout)?;
+    observer.query("CREATE TABLE public.secure_returned(id bigint GENERATED ALWAYS AS IDENTITY, name text UNIQUE)", &[])?;
+    let pool = pool(config(15434, "localhost", ca, password)?, 1, timeout)?;
+    let policy = ReturningPolicy { command: WriteCommand::Insert, columns: &[Type::I64, Type::Text], minimum: 0, maximum: 1 };
+    let stop = AtomicBool::new(false);
+    let mut first = None;
+    for (name, retire) in [("kept", false), ("kept", false), ("gone", true)] {
+        let report = pool.checkout(timeout)?.settle_transaction(TransactionMode::ReadCommittedWrite, timeout, &stop, |tx| {
+            let used = tls_backend(&tx.select(BACKEND, &[])?.rows);
+            assert_eq!(*first.get_or_insert(used), used);
+            let mut rows = tx.execute_returning(ADD, &[Parameter::Text(name)], policy)?.rows;
+            let Some(row) = rows.pop() else { return Ok(Settlement::Refuse("taken")); };
+            assert_eq!(row[1], Field::Text(name.as_bytes().to_vec()));
+            if retire { Ok(Settlement::Retire("policy")) } else { Ok(Settlement::Commit(())) }
+        });
+        let disposition = if retire { Disposition::Retired } else { Disposition::Returned };
+        assert_eq!((report.failure, report.cleanup, report.disposition), (None, Ok(()), disposition));
+        match report.outcome {
+            TransactionOutcome::Committed(()) => assert!(!retire),
+            outcome => assert_eq!(outcome, TransactionOutcome::Refused(if retire { "policy" } else { "taken" })),
+        }
+    }
+    let mut lease = pool.checkout(timeout)?;
+    assert_ne!(Some(tls_backend(&lease.query(BACKEND, &[])?.rows)), first);
+    lease.release()?;
+    assert_eq!(observer.query("SELECT name FROM public.secure_returned", &[])?.rows,
+        vec![vec![Field::Text(b"kept".to_vec())]]);
+    observer.query("DROP TABLE public.secure_returned", &[])?;
+    observer.close()
+}
+
+fn check_database(pool: &Pool, cancelled: &AtomicBool) -> Result<Report, ProbeError> {
+    let expected = Expectations::new("fang", "fang_probe", "fang_probe", TlsEvidence::Required)?
+        .with_dedicated_login("fang")?;
+    probe(pool, &expected, Duration::from_secs(5), cancelled)
+}
+
+fn checkout_verified<'a>(pool: &'a Pool, expected: &Expectations<'_>, cancelled: &AtomicBool)
+    -> Result<(Lease<'a>, Report), ProbeError> {
+    let timeout = Duration::from_secs(5);
+    let lease = pool.checkout(timeout).map_err(|_| ProbeError::Checkout)?;
+    verify_lease(lease, expected, timeout, cancelled)
+}
+
+// Park one verified session, spoil the next lease, then show that the only
+// slot is free for a different backend.
+fn refused_lease<F>(pool: &Pool, expected: &Expectations<'_>, error: ProbeError, attempt: F) -> Result<(), Error>
+where F: FnOnce(Lease<'_>, i32) -> Result<(), ProbeError> {
+    let cancelled = AtomicBool::new(false);
+    let (lease, report) = checkout_verified(pool, expected, &cancelled).unwrap();
+    lease.release()?;
+    let lease = pool.checkout(Duration::from_secs(5))?;
+    assert_eq!(attempt(lease, report.backend_pid), Err(error));
+    let (lease, next) = checkout_verified(pool, expected, &cancelled).unwrap();
+    assert_ne!(next.backend_pid, report.backend_pid);
+    lease.release()
+}
+
+fn held_readiness(pool: &Pool, admin: &mut Connection, expected: &Expectations<'_>) -> Result<(), Error> {
+    let timeout = Duration::from_secs(5);
+    let cancelled = AtomicBool::new(false);
+    let (mut lease, first) = checkout_verified(pool, expected, &cancelled).unwrap();
+    assert!(first.backend_pid > 0 && first.tls_observed && first.elapsed < timeout);
+    assert_eq!(first.exchanges, 1);
+    // The report describes the lease in hand, which still owns the only slot.
+    assert_eq!(lease.query("SELECT pg_catalog.pg_backend_pid()", &[])?.rows, vec![vec![Field::I32(first.backend_pid)]]);
+    assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+    lease.release()?;
+    let (lease, reused) = checkout_verified(pool, expected, &cancelled).unwrap();
+    assert_eq!(reused.backend_pid, first.backend_pid);
+    // One more query and the reset of the release belong to the same session.
+    assert_eq!(lease.stats().unwrap().exchanges - reused.exchanges, 3);
+    drop(lease);
+    let (lease, fresh) = checkout_verified(pool, expected, &cancelled).unwrap();
+    assert_ne!(fresh.backend_pid, first.backend_pid);
+    lease.release()?;
+
+    let wrong = Expectations::new("other", "fang_probe", "fang_probe", TlsEvidence::Required).unwrap();
+    refused_lease(pool, expected, ProbeError::DatabaseMismatch, |lease, _|
+        verify_lease(lease, &wrong, timeout, &cancelled).map(|_| ()))?;
+    let wrong = Expectations::new("fang", "fang_probe", "fang_probe", TlsEvidence::Required).unwrap()
+        .with_dedicated_login("other").unwrap();
+    refused_lease(pool, expected, ProbeError::RoleRestriction, |lease, _|
+        verify_lease(lease, &wrong, timeout, &cancelled).map(|_| ()))?;
+    refused_lease(pool, expected, ProbeError::Timeout, |lease, _|
+        verify_lease(lease, expected, Duration::from_nanos(1), &cancelled).map(|_| ()))?;
+    refused_lease(pool, expected, ProbeError::InvalidTimeout, |lease, _|
+        verify_lease(lease, expected, Duration::ZERO, &cancelled).map(|_| ()))?;
+    refused_lease(pool, expected, ProbeError::NonIdle, |mut lease, _| {
+        lease.begin().unwrap();
+        verify_lease(lease, expected, timeout, &cancelled).map(|_| ())
+    })?;
+    refused_lease(pool, expected, ProbeError::Cancelled, |lease, _|
+        verify_lease(lease, expected, timeout, &AtomicBool::new(true)).map(|_| ()))?;
+    refused_lease(pool, expected, ProbeError::Query, |lease, pid| {
+        assert_eq!(admin.query("SELECT pg_catalog.pg_terminate_backend($1, 2000::int8)",
+            &[Parameter::I32(pid)]).unwrap().rows, vec![vec![Field::Bool(true)]]);
+        verify_lease(lease, expected, timeout, &cancelled).map(|_| ())
+    })?;
+    println!("Verified held readiness: same backend after release, fresh backend after drop and each refusal");
+    Ok(())
+}
+
+// Disposable PostgreSQL fixture only. The role and password are synthetic;
+// the real bootstrap password is still read from the protected file.
+fn readiness_checks(ca: &str, password: &[u8]) -> Result<(), Error> {
+    let timeout = Duration::from_secs(5);
+    let mut admin = connect(&config(15434, "localhost", ca, password)?, timeout, timeout)?;
+    admin.query("CREATE ROLE fang_probe LOGIN PASSWORD 'fang-probe-fixture-only'", &[])?;
+    admin.query("CREATE ROLE fang_probe_group NOLOGIN", &[])?;
+    let address: SocketAddr = "127.0.0.1:15434".parse().unwrap();
+    let pool = pool(Config::new(address, "localhost", ca, "fang_probe", "fang",
+        b"fang-probe-fixture-only")?, 1, timeout)?;
+    let cancelled = AtomicBool::new(false);
+    let expected = Expectations::new("fang", "fang_probe", "fang_probe", TlsEvidence::Required).unwrap()
+        .with_dedicated_login("fang").unwrap();
+
+    // Observe cold, ordinary checkout and retirement (zero query exchanges)
+    // separately from the opt-in cold probe. Report the two start-up timings
+    // and exact logical driver exchange count; do not treat them as packet counts.
+    for sample in 1..=5 {
+        let start = Instant::now();
+        let lease = pool.checkout(timeout)?;
+        assert_eq!(lease.stats().unwrap().exchanges, 0);
+        drop(lease);
+        let disabled_us = start.elapsed().as_micros();
+        let report = check_database(&pool, &cancelled).unwrap();
+        assert!(report.backend_pid > 0 && report.tls_observed);
+        assert_eq!(report.exchanges, 1);
+        println!("Readiness sample={} disabled_exchanges=0 disabled_us={} enabled_exchanges={} enabled_us={}",
+            sample, disabled_us, report.exchanges, report.elapsed.as_micros());
+    }
+    let mut ordinary = pool.checkout(timeout)?;
+    assert_eq!(ordinary.stats().unwrap().exchanges, 0);
+    assert_eq!(ordinary.query("SELECT 17::int4", &[])?.rows, vec![vec![Field::I32(17)]]);
+    assert_eq!(ordinary.stats().unwrap().exchanges, 1);
+    drop(ordinary);
+    let optional = Expectations::new("fang", "fang_probe", "fang_probe", TlsEvidence::NotRequired).unwrap();
+    assert!(probe(&pool, &optional, timeout, &cancelled).unwrap().tls_observed);
+
+    let wrong_db = Expectations::new("other", "fang_probe", "fang_probe", TlsEvidence::Required).unwrap();
+    let wrong_login = Expectations::new("fang", "other", "fang_probe", TlsEvidence::Required).unwrap();
+    let wrong_role = Expectations::new("fang", "fang_probe", "other", TlsEvidence::Required).unwrap();
+    let wrong_owner = Expectations::new("fang", "fang_probe", "fang_probe", TlsEvidence::Required).unwrap()
+        .with_dedicated_login("other").unwrap();
+    for _ in 0..3 {
+        assert_eq!(probe(&pool, &wrong_db, timeout, &cancelled), Err(ProbeError::DatabaseMismatch));
+        assert_eq!(probe(&pool, &wrong_login, timeout, &cancelled), Err(ProbeError::SessionRoleMismatch));
+        assert_eq!(probe(&pool, &wrong_role, timeout, &cancelled), Err(ProbeError::EffectiveRoleMismatch));
+        assert_eq!(probe(&pool, &wrong_owner, timeout, &cancelled), Err(ProbeError::RoleRestriction));
+        assert!(probe(&pool, &expected, timeout, &cancelled).is_ok());
+    }
+    admin.query("ALTER ROLE fang_probe CREATEROLE", &[])?;
+    assert_eq!(probe(&pool, &expected, timeout, &cancelled), Err(ProbeError::RoleRestriction));
+    admin.query("ALTER ROLE fang_probe NOCREATEROLE", &[])?;
+    assert!(probe(&pool, &expected, timeout, &cancelled).is_ok());
+    admin.query("GRANT fang_probe_group TO fang_probe", &[])?;
+    assert_eq!(probe(&pool, &expected, timeout, &cancelled), Err(ProbeError::RoleRestriction));
+    admin.query("REVOKE fang_probe_group FROM fang_probe", &[])?;
+    assert!(probe(&pool, &expected, timeout, &cancelled).is_ok());
+
+    // A real permission failure on the same catalogue used for TLS evidence
+    // must not be interpreted as a successful observation. Restore the fixture.
+    admin.query("REVOKE SELECT ON pg_catalog.pg_stat_ssl FROM PUBLIC", &[])?;
+    assert_eq!(probe(&pool, &expected, timeout, &cancelled), Err(ProbeError::Query));
+    admin.query("GRANT SELECT ON pg_catalog.pg_stat_ssl TO PUBLIC", &[])?;
+    assert!(probe(&pool, &expected, timeout, &cancelled).is_ok());
+
+    // Keep the only slot occupied, then verify timeout and cancellation do
+    // not consume another reservation. Cancellation is cooperative.
+    let held = pool.checkout(timeout)?;
+    assert_eq!(probe(&pool, &expected, Duration::from_millis(50), &cancelled), Err(ProbeError::Timeout));
+    cancelled.store(true, Ordering::Release);
+    assert_eq!(probe(&pool, &expected, timeout, &cancelled), Err(ProbeError::Cancelled));
+    cancelled.store(false, Ordering::Release);
+
+    // Race cancellation with release of the only slot. Whether the waiter has
+    // reached checkout or not, it must not return success after cancellation.
+    let entered = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            entered.store(true, Ordering::Release);
+            probe(&pool, &expected, timeout, &cancelled)
+        });
+        let start = Instant::now();
+        while !entered.load(Ordering::Acquire) {
+            assert!(start.elapsed() < timeout);
+            thread::sleep(Duration::from_millis(1));
+        }
+        cancelled.store(true, Ordering::Release);
+        drop(held);
+        assert_eq!(waiter.join().unwrap(), Err(ProbeError::Cancelled));
+    });
+    cancelled.store(false, Ordering::Release);
+    assert!(probe(&pool, &expected, timeout, &cancelled).is_ok());
+
+    // A parked backend may die between checkouts. Terminate only this fixture's
+    // known connection, refuse the observation, then recover the single slot.
+    let mut lease = pool.checkout(timeout)?;
+    let row = lease.query("SELECT pg_catalog.pg_backend_pid()", &[])?;
+    let Field::I32(pid) = &row.rows[0][0] else { panic!("expected fixture backend pid"); };
+    let pid = *pid;
+    lease.release()?;
+    assert_eq!(admin.query("SELECT pg_catalog.pg_terminate_backend($1, 2000::int8)",
+        &[Parameter::I32(pid)])?.rows, vec![vec![Field::Bool(true)]]);
+    assert_eq!(probe(&pool, &expected, timeout, &cancelled), Err(ProbeError::Query));
+    assert!(probe(&pool, &expected, timeout, &cancelled).is_ok());
+
+    held_readiness(&pool, &mut admin, &expected)?;
+
+    // Refused transport negotiation must also refund a pending checkout.
+    let no_tls = fang_postgres_secure::pool(config(15435, "localhost", ca, password)?, 1, timeout)?;
+    for _ in 0..3 {
+        assert_eq!(probe(&no_tls, &expected, timeout, &cancelled), Err(ProbeError::Checkout));
+    }
+    drop(no_tls);
+    drop(pool);
+    admin.query("DROP ROLE fang_probe", &[])?;
+    admin.query("DROP ROLE fang_probe_group", &[])?;
+    admin.close()?;
+    println!("Verified opt-in readiness: one-slot refusal, transport failure, timeout and cancellation recovery");
+    Ok(())
+}
+
 fn read_boundaries(ca: &str, password: &[u8], enabled: bool) -> Result<(), Error> {
     let timeout = Duration::from_secs(5);
     let settings = config(15434, "localhost", ca, password)?.with_read_ahead(enabled);
@@ -205,6 +442,8 @@ fn main() -> Result<(), Error> {
     // Existing pool() is intentionally still compatible with the 1–32 profile.
     assert!(fang_postgres_secure::pool(config(15434, "localhost", &ca, &password)?, 33, timeout).is_err());
     secure_operations(&ca, &password)?;
+    managed_writes(&ca, &password)?;
+    readiness_checks(&ca, &password)?;
     extended_capacity(&ca, &password, 100)?;
     extended_capacity(&ca, &password, 128)?;
     println!("Verified PostgreSQL TLS/SCRAM connection and pool passed");

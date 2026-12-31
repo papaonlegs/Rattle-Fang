@@ -1,0 +1,64 @@
+#![dialect(Rust)]
+
+//! Typed UUID values in Fang's indexed JSON tree and bounded writer.
+use fang::{InputError, JsonBuffer, JsonError, JsonValue};
+use fang_uuid::{TEXT_BYTES, Uuid};
+
+// Every canonical ASCII character may be a six-byte JSON escape.
+const MAX_TOKEN: usize = 2 + 6 * TEXT_BYTES;
+
+/// Require a canonical decoded string. Error paths come from the original node.
+pub fn read(value: &JsonValue<'_>) -> Result<Uuid, InputError> {
+    let token = value.text().as_bytes();
+    if token.len() > MAX_TOKEN { return Err(value.invalid()); }
+    if token.len() == TEXT_BYTES + 2 && token[0] == b'"' {
+        return Uuid::parse_canonical(&token[1..TEXT_BYTES + 1]).map_err(|_| value.invalid());
+    }
+    let bytes = value.string()?;
+    Uuid::parse_canonical(&bytes).map_err(|_| value.invalid())
+}
+
+/// Only a present JSON null maps to None. Resolve missing fields separately.
+pub fn read_nullable(value: &JsonValue<'_>) -> Result<Option<Uuid>, InputError> {
+    match value.nullable() {
+        Some(node) => Ok(Some(read(&node)?)),
+        None => Ok(None),
+    }
+}
+
+/// Append to an open object (Some key) or array (None).
+pub fn write(
+    out: JsonBuffer, key: Option<&str>, value: Uuid,
+) -> Result<JsonBuffer, JsonError> {
+    out.string(key, &value.format())
+}
+
+#[test]
+fn roundtrip_and_preserve_distinct_absence() {
+    use fang::{JsonLimits, JsonTree};
+    let id = Uuid::from_bytes([0xff; 16]);
+    let out = JsonBuffer::with_capacity(JsonLimits::standard(), 64).object(None).unwrap();
+    let doc = write(out, Some("id"), id).unwrap().null(Some("other")).unwrap()
+        .end().unwrap().finish().unwrap();
+    let tree = JsonTree::parse(&doc).unwrap();
+    let root = tree.root();
+    assert_eq!(read(&root.field("id").unwrap()).unwrap(), id);
+    assert!(root.optional("missing").unwrap().is_none());
+    let other = root.field("other").unwrap();
+    assert!(read_nullable(&other).unwrap().is_none());
+    assert!(read(&other).is_err());
+    let short = JsonBuffer::with_capacity(JsonLimits::new(39).unwrap(), 0).array(None).unwrap();
+    assert!(write(short, None, id).is_err());
+}
+
+#[test]
+fn decode_json_escapes_before_uuid_policy() {
+    use fang::JsonTree;
+    let escaped = JsonTree::parse(b"\"\\u00300000000-0000-0000-0000-000000000000\"").unwrap();
+    assert!(read(&escaped.root()).unwrap().is_nil());
+    let upper = JsonTree::parse(b"\"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF\"").unwrap();
+    assert!(read(&upper.root()).is_err());
+    let compact = JsonTree::parse(b"\"00000000000000000000000000000000\"").unwrap();
+    assert!(read(&compact.root()).is_err());
+    assert!(read(&JsonTree::parse(b"42").unwrap().root()).is_err());
+}

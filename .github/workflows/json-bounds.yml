@@ -18,6 +18,7 @@ on:
       - 'tests/consumer/BUILD.bazel'
       - 'tests/consumer/MODULE.bazel'
       - '.github/workflows/json-bounds.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -33,11 +34,11 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Verify the exact checkout
         env:
-          EXPECTED: ${{ github.event.pull_request.head.sha }}
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:

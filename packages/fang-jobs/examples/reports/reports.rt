@@ -1,0 +1,110 @@
+#![dialect(Rust)]
+
+//! A report coordinator and simulated remote workers. Use a fresh database.
+mod eligibility;
+mod platforms;
+
+use fang_jobs::{Config, Lease, Outcome, State};
+use fang_jobs_sqlite::{cancel, claim, complete, enqueue, install, renew, retry, status, Error};
+use fang_sqlite::{Connection, Value};
+use std::thread;
+
+const CONFIG: Config = Config { capacity: 4, lease_seconds: 300, max_attempts: 3 };
+
+fn take(db: &mut Connection, authenticated_worker: i64) -> Result<Option<Lease>, Error> {
+    let mut tx = db.transaction()?;
+    let lease = claim(&mut tx, authenticated_worker)?;
+    tx.commit()?;
+    Ok(lease)
+}
+
+// The worker operates on an immutable snapshot outside of the write transaction.
+fn count_lines(bytes: &[u8]) -> i64 {
+    let mut count = 0;
+    for byte in bytes {
+        if *byte == b'\n' { count += 1; }
+    }
+    count
+}
+
+// A stale delivery cannot publish a result. The application stores one report per job.
+fn publish(db: &mut Connection, lease: &Lease, lines: i64) -> Result<(), Error> {
+    let mut tx = db.transaction()?;
+    complete(&mut tx, lease.attempt, Outcome::Succeeded)?;
+    tx.execute("INSERT INTO reports(job_id,lines) VALUES(?,?)",
+        &[Value::Integer(lease.attempt.job_id), Value::Integer(lines)])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn main() {
+    let path = std::env::args().nth(1).expect("supply a fresh SQLite file path");
+    let mut db = Connection::file(&path, 5000).unwrap();
+    let mut peer = Connection::file(&path, 5000).unwrap();
+    let mut tx = db.transaction().unwrap();
+    tx.execute("CREATE TABLE reports(job_id INTEGER PRIMARY KEY,lines INTEGER NOT NULL)", &[]).unwrap();
+    install(&mut tx, CONFIG).unwrap();
+    let id = enqueue(&mut tx, b"one\ntwo\n").unwrap();
+    tx.commit().unwrap();
+
+    let lost = thread::scope(|scope| {
+        let other = scope.spawn(|| take(&mut peer, 10).unwrap());
+        let local = take(&mut db, 20).unwrap();
+        let remote = other.join().unwrap();
+        assert!(local.is_some() != remote.is_some());
+        local.or(remote).unwrap()
+    });
+    assert_eq!(lost.attempt.job_id, id);
+
+    let mut tx = db.transaction().unwrap();
+    let revoked = enqueue(&mut tx, b"cancel\n").unwrap();
+    tx.commit().unwrap();
+    let cancelled = thread::scope(|scope| {
+        let other = scope.spawn(|| take(&mut peer, 30).unwrap());
+        let mut tx = db.transaction().unwrap();
+        cancel(&mut tx, revoked).unwrap();
+        tx.commit().unwrap();
+        other.join().unwrap()
+    });
+    if let Some(lease) = cancelled {
+        assert_eq!(publish(&mut db, &lease, 1), Err(Error::Conflict));
+    }
+
+    // Only the fixture moves a deadline to simulate worker loss without sleeping.
+    db.execute("UPDATE fang_jobs SET deadline=unixepoch() WHERE id=?", &[Value::Integer(id)]).unwrap();
+    drop(peer);
+    drop(db);
+    let mut db = Connection::file(&path, 5000).unwrap();
+    let mut tx = db.transaction().unwrap();
+    assert_eq!(install(&mut tx, CONFIG), Ok(1));
+    assert_eq!(status(&mut tx, revoked).unwrap().unwrap().state, State::Cancelled);
+    tx.commit().unwrap();
+
+    let worker = lost.attempt.worker_id;
+    let replacement = take(&mut db, worker).unwrap().unwrap();
+    assert_eq!(replacement.attempt.number, 2);
+    assert_eq!(publish(&mut db, &lost, 42), Err(Error::Conflict));
+    let mut tx = db.transaction().unwrap();
+    complete(&mut tx, replacement.attempt, Outcome::Failed).unwrap();
+    tx.commit().unwrap();
+    let mut tx = db.transaction().unwrap();
+    retry(&mut tx, id, replacement.attempt.number).unwrap();
+    tx.commit().unwrap();
+
+    let lease = take(&mut db, worker).unwrap().unwrap();
+    let mut tx = db.transaction().unwrap();
+    renew(&mut tx, lease.attempt).unwrap();
+    tx.commit().unwrap();
+    let lines = count_lines(&lease.payload);
+    publish(&mut db, &lease, lines).unwrap();
+    assert_eq!(publish(&mut db, &lease, lines), Err(Error::Conflict));
+    assert_eq!(db.query("SELECT job_id,lines FROM reports", &[]).unwrap(),
+        vec![vec![Value::Integer(id), Value::Integer(2)]]);
+    assert!(take(&mut db, worker).unwrap().is_none());
+
+    let mut tx = db.transaction().unwrap();
+    fang_jobs_sqlite::forget(&mut tx, revoked).unwrap();
+    tx.commit().unwrap();
+    let mut peer = Connection::file(&path, 5000).unwrap();
+    platforms::exercise(&mut db, &mut peer);
+}

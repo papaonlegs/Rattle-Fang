@@ -102,3 +102,17 @@ pub(super) fn append_within(used: usize, addition: usize, cap: usize) -> bool
     let total = used as u128 + addition as u128;
     total <= cap as u128
 }
+
+/// Move a result only from the matching live state, sampled under its lock.
+/// In a terminal state neither predicate holds. Reject contradictory tags too.
+#[total]
+pub(super) fn may_advance(cancelled: bool, publishing: bool, pending: bool, ready: bool) -> bool
+    ensures {
+        result ≡ cond cancelled false
+          (cond publishing (cond pending (cond ready false true) false)
+                           (cond ready (cond pending false true) false))
+    }
+{
+    if cancelled { return false; }
+    if publishing { pending && !ready } else { ready && !pending }
+}

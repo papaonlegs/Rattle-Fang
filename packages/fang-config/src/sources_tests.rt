@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+
+use crate::{Error as ParseError, MAX_ENTRIES, MAX_INPUT_BYTES, MAX_SECRET_PATH_BYTES, MAX_TEXT_BYTES, Value, parse};
+use crate::sources::{EnvNames, Error, Kind, Source, resolve, secret_file};
+use std::io;
+
+fn names() -> EnvNames<'static> { EnvNames { prefix: "APP_", separator: "__" } }
+
+#[test]
+fn explicit_values_override_environment_then_file_then_defaults() {
+    let schema = [("db_port", Kind::Integer), ("label", Kind::Text), ("enabled", Kind::Boolean),
+        ("optional", Kind::Text), ("extra", Kind::Text), ("keep", Kind::Text)];
+    let base = parse(b"db_port=1\nlabel=\"base\"\nenabled=true\nkeep=\"from defaults\"").unwrap();
+    let file = parse(b"db_port=2\nlabel=\"from file\"\nextra=\"only file\"").unwrap();
+    let env = [("APP_DB__PORT", b"3".as_slice()), ("APP_LABEL", b""), ("APP_ENABLED", b"false")];
+    let layered = resolve(&schema, &base, &file, names(), &env, &[]).unwrap();
+    assert!(layered.get("db_port") == Some(Value::Integer(3)));
+    assert!(layered.get("label") == Some(Value::Text("")));
+    assert!(layered.get("enabled") == Some(Value::Boolean(false)));
+    assert!(layered.get("optional").is_none());
+    assert!(layered.get("extra") == Some(Value::Text("only file")));
+    assert!(layered.get("keep") == Some(Value::Text("from defaults")));
+    let last = resolve(&schema, &base, &file, names(), &env, &[("db_port", Value::Integer(0))]).unwrap();
+    assert!(last.get("db_port") == Some(Value::Integer(0)));
+    let custom = EnvNames { prefix: "OTHER_", separator: "." };
+    let env = [("APP_DB__PORT", b"bad".as_slice()), ("OTHER_DB.PORT", b"9223372036854775807")];
+    let selected = resolve(&schema, &base, &file, custom, &env, &[]).unwrap();
+    assert!(selected.get("db_port") == Some(Value::Integer(i64::MAX)));
+    assert!(selected.get("label") == Some(Value::Text("from file")));
+}
+
+#[test]
+fn no_shadowed_conflicts_duplicates_or_unknown_prefixed_names() {
+    let empty = parse(b"").unwrap();
+    let schema = [("x", Kind::Integer)];
+    let explicit = [("x", Value::Integer(1))];
+    for key in ["Bad", "bad.key", "_bad", ""] {
+        assert!(resolve(&[(key, Kind::Text)], &empty, &empty, names(), &[], &[]).is_err());
+    }
+    assert_eq!(resolve(&[("x", Kind::Text), ("x", Kind::Integer)], &empty, &empty, names(), &[], &[]).err(),
+        Some(Error::Invalid(Source::Schema, ParseError::DuplicateKey)));
+    let wrong = parse(b"x=false").unwrap();
+    assert_eq!(resolve(&schema, &empty, &wrong, names(), &[], &explicit).err(), Some(Error::WrongType(Source::File)));
+    assert_eq!(resolve(&schema, &wrong, &empty, names(), &[], &[]).err(), Some(Error::WrongType(Source::Defaults)));
+    assert_eq!(resolve(&schema, &empty, &empty, names(), &[("APP_MISSING", b"x")], &[]).err(),
+        Some(Error::UnknownKey(Source::Environment)));
+    let repeated = [("APP_X", b"1".as_slice()), ("APP_X", b"2")];
+    assert_eq!(resolve(&schema, &empty, &empty, names(), &repeated, &[]).err(),
+        Some(Error::Invalid(Source::Environment, ParseError::DuplicateKey)));
+    assert_eq!(resolve(&schema, &empty, &empty, names(), &[], &[explicit[0], explicit[0]]).err(),
+        Some(Error::Invalid(Source::Explicit, ParseError::DuplicateKey)));
+    for raw in ["", "-1", "+1", "01", " 1", "1 ", "9223372036854775808", "planted-private-value"] {
+        assert!(resolve(&schema, &empty, &empty, names(), &[("APP_X", raw.as_bytes())], &explicit).is_err());
+    }
+    assert_eq!(resolve(&schema, &empty, &empty, names(), &[], &[("x", Value::Integer(-1))]).err(),
+        Some(Error::Invalid(Source::Explicit, ParseError::IntegerRange)));
+    assert_eq!(resolve(&schema, &empty, &empty, names(), &[], &[("x", Value::Text(""))]).err(),
+        Some(Error::WrongType(Source::Explicit)));
+}
+
+#[test]
+fn mapping_and_raw_byte_caps_apply_before_filtering() {
+    let empty = parse(b"").unwrap();
+    for (prefix, separator) in [("", "_"), ("app", "__"), ("APP_", ""), ("APP_", "_____"), ("APP_", "X")] {
+        assert_eq!(resolve(&[], &empty, &empty, EnvNames { prefix, separator }, &[], &[]).err(),
+            Some(Error::InvalidMapping));
+    }
+    let too_many = vec![("OTHER", b"".as_slice()); MAX_ENTRIES + 1];
+    assert!(resolve(&[], &empty, &empty, names(), &too_many[..MAX_ENTRIES], &[]).is_ok());
+    assert_eq!(resolve(&[], &empty, &empty, names(), &too_many, &[]).err(),
+        Some(Error::Invalid(Source::Environment, ParseError::EntryLimit)));
+    let large = vec![b'x'; MAX_INPUT_BYTES];
+    assert!(resolve(&[], &empty, &empty, names(), &[("Z", &large[1..])], &[]).is_ok());
+    assert_eq!(resolve(&[], &empty, &empty, names(), &[("Z", &large)], &[]).err(),
+        Some(Error::Invalid(Source::Environment, ParseError::InputLimit)));
+    let schema = [("x", Kind::Text)];
+    assert!(resolve(&schema, &empty, &empty, names(), &[("APP_X", &large[..MAX_TEXT_BYTES])], &[]).is_ok());
+    assert_eq!(resolve(&schema, &empty, &empty, names(), &[("APP_X", &large[..MAX_TEXT_BYTES + 1])], &[]).err(),
+        Some(Error::Invalid(Source::Environment, ParseError::TextLimit)));
+    for bad in [b"\xff".as_slice(), b"\0", b"\n"] {
+        assert!(resolve(&schema, &empty, &empty, names(), &[("APP_X", bad)], &[]).is_err());
+    }
+    for bad in ["", "True", "0", "FALSE"] {
+        assert!(resolve(&[("x", Kind::Boolean)], &empty, &empty, names(),
+            &[("APP_X", bad.as_bytes())], &[]).is_err());
+    }
+}
+
+#[test]
+fn secret_reader_is_explicit_bounded_and_redacted() {
+    let mut buffer = vec![0u8; MAX_TEXT_BYTES + 1];
+    for path in ["", "relative", "/", "/x//y", "/x/..", "/./x", "/bad\npath", "/x\\y"] {
+        assert_eq!(secret_file(path, 8, &mut buffer, |_, _| panic!("unexpected read")).err(),
+            Some(Error::InvalidPath));
+    }
+    let mut long = vec![b'x'; MAX_SECRET_PATH_BYTES + 1];
+    long[0] = b'/';
+    let path = std::str::from_utf8(&long).unwrap();
+    assert_eq!(secret_file(path, 1, &mut buffer, |_, _| panic!("unexpected read")).err(), Some(Error::InvalidPath));
+    assert!(secret_file(&path[..MAX_SECRET_PATH_BYTES], 1, &mut buffer, |_, _| Ok(0)).unwrap()
+        == Value::Text(""));
+    let path = "/run/private/value";
+    assert_eq!(secret_file(path, 8, &mut buffer[..8], |_, _| panic!("missing sentinel")).err(),
+        Some(Error::SecretBuffer));
+    assert_eq!(secret_file(path, MAX_TEXT_BYTES + 1, &mut buffer, |_, _| panic!("excess cap")).err(),
+        Some(Error::SecretBuffer));
+    assert_eq!(secret_file(path, 8, &mut buffer, |_, _| {
+        Err(io::Error::new(io::ErrorKind::Other, "planted-private-diagnostic"))
+    }).err(), Some(Error::SecretRead));
+    assert_eq!(secret_file(path, 8, &mut buffer, |_, bytes| Ok(bytes.len())).err(),
+        Some(Error::Invalid(Source::Secret, ParseError::TextLimit)));
+    let value = secret_file(path, 4, &mut buffer, |_, bytes| {
+        assert_eq!(bytes.len(), 5);
+        bytes[..4].copy_from_slice(b"demo");
+        Ok(4)
+    }).unwrap();
+    let empty = parse(b"").unwrap();
+    let result = resolve(&[("x", Kind::Text)], &empty, &empty, names(), &[("APP_X", b"low")],
+        &[("x", value)]).unwrap();
+    assert!(result.get("x") == Some(Value::Text("demo")));
+}

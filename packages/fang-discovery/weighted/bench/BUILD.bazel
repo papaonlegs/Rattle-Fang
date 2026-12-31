@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "selection",
+    root = "main.rt",
+    srcs = ["main.rt"],
+    deps = [
+        "//:fang_discovery",
+        "//weighted:fang_discovery_weighted",
+        "@rattle//library/std",
+    ],
+    proved = True,
+    proves_on_build = True,
+    fallback = False,
+    axioms = [],
+    unproved = [],
+)

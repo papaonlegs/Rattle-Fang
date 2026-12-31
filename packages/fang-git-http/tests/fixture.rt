@@ -1,0 +1,106 @@
+#![dialect(Rust)]
+
+//! Local integration fixture. All credentials are public test labels.
+use fang::{App, ConcurrentConfig, Request, RequestError, RequestValues, Response, ServerConfig};
+use fang_auth::{BasicProfile, GIT_BASIC_BYTES, with_basic};
+use fang_git_http::{Access, CONTROL_BYTES, Denial, Limits, Repositories, mount};
+use fang_https_openssl::HttpsServer;
+use std::io::{self, Write};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+use std::time::Duration;
+
+struct Fixture {
+    revoked: Arc<AtomicBool>,
+    notifications: Arc<AtomicUsize>,
+    checks: Arc<AtomicUsize>,
+}
+
+impl Repositories for Fixture {
+    fn resolve(&self, owner: &str, project: &str) -> Result<String, Denial> {
+        if owner != "team" || project != "demo" { return Err(Denial::NotFound); }
+        Ok("storage.git".to_string())
+    }
+
+    fn authorize(&self, req: &Request, repository: &str, access: Access) -> Result<String, Denial> {
+        if repository != "storage.git" { return Err(Denial::NotFound); }
+        let mut scratch = [0; GIT_BASIC_BYTES];
+        let decision = with_basic(req, BasicProfile::Git, &mut scratch, |role, label| {
+            if label != b"fixture" { return Err(Denial::Unauthorized); }
+            match role {
+                b"reader" if matches!(access, Access::Read) => Ok("reader".to_string()),
+                b"reader" => Err(Denial::Forbidden),
+                b"outage" => Err(Denial::Unavailable),
+                b"writer" => {
+                    if matches!(access, Access::Write) { self.checks.fetch_add(1, Ordering::AcqRel); }
+                    if self.revoked.load(Ordering::Acquire) { return Err(Denial::Unauthorized); }
+                    Ok("writer".to_string())
+                }
+                _ => Err(Denial::Unauthorized),
+            }
+        });
+        assert!(scratch.iter().all(|byte| *byte == 0));
+        decision.map_err(|_| Denial::Unauthorized)?
+    }
+
+    fn post_push(&self, repository: &str, actor: &str, _: &[u8]) -> Result<(), RequestError> {
+        assert_eq!(repository, "storage.git");
+        assert_eq!(actor, "writer");
+        self.notifications.fetch_add(1, Ordering::AcqRel);
+        Err("report unavailable")
+    }
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let stop = Arc::new(AtomicBool::new(false));
+    let revoked = Arc::new(AtomicBool::new(false));
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let fixture = Fixture { revoked: revoked.clone(), notifications: notifications.clone(), checks: checks.clone() };
+    let mut app = App::new();
+    let timeout = Duration::from_secs(30);
+    mount(&mut app, &args[1], fixture, Limits {
+        max_active: 1, max_push_bytes: 16 * 1024 * 1024, max_download_bytes: 16 * 1024 * 1024, timeout,
+    })?;
+    app.get(b"/health", move |_: &Request, _: &mut RequestValues| {
+        Response::text(&notifications.load(Ordering::Acquire).to_string())
+    })?;
+    app.get(b"/checks", move |_: &Request, _: &mut RequestValues| {
+        Response::text(&checks.load(Ordering::Acquire).to_string())
+    })?;
+    app.post(b"/revoke", move |_: &Request, _: &mut RequestValues| {
+        revoked.store(true, Ordering::Release);
+        Ok(Response::no_content())
+    })?;
+    let shutdown = stop.clone();
+    app.post(b"/stop", move |_: &Request, _: &mut RequestValues| {
+        shutdown.store(true, Ordering::Release);
+        Ok(Response::no_content())
+    })?;
+    let config = ServerConfig { response_body_limit: CONTROL_BYTES, write_timeout: timeout,
+        ..ServerConfig::default() };
+    if args.len() == 3 { return Err(io::ErrorKind::InvalidInput.into()); }
+    if args.len() == 2 {
+        app.configure(config);
+        let listener = app.bind("127.0.0.1:0")?;
+        println!("{}", listener.local_addr()?.port());
+        io::stdout().flush()?;
+        return listener.run_concurrent(&stop, ConcurrentConfig {
+            workers: 3, queue_capacity: 6, drain_timeout: Duration::from_secs(2),
+        });
+    }
+    let router = app.into_router()?;
+    let cert = std::fs::read(args[2].as_str())?;
+    let key = std::fs::read(args[3].as_str())?;
+    let server = HttpsServer::bind("127.0.0.1:0".parse().unwrap(), config, 2, Duration::from_secs(5), &cert, &key)?;
+    println!("{}", server.local_addr()?.port());
+    io::stdout().flush()?;
+    std::thread::scope(|scope| -> io::Result<()> {
+        let other = scope.spawn(|| -> io::Result<()> {
+            while !stop.load(Ordering::Acquire) { server.serve_one_with_stop(&router, &stop)?; }
+            Ok(())
+        });
+        while !stop.load(Ordering::Acquire) { server.serve_one_with_stop(&router, &stop)?; }
+        other.join().unwrap()
+    })
+}

@@ -1,0 +1,64 @@
+#![dialect(Rust)]
+
+//! A trusted test harness supplies a loopback port and a synthetic clock.
+use fang_discovery::{Endpoint, Health, IpAddress};
+use fang_discovery_ttl::{Cache, Freshness, Record};
+use fang_http_client::{Error, Method, Origin, Pool, Request, TcpConnector, Timeouts};
+use fang_resilience::{Config, Decision, Health as Outcome, PolicySet, Replay, Safety};
+use std::time::Duration;
+
+fn post(endpoint: Endpoint, timeout: Duration) -> Result<(), Error> {
+    if endpoint.address() != IpAddress::V4([127, 0, 0, 1]) { return Err(Error::Input); }
+    let socket = format!("127.0.0.1:{}", endpoint.port()).parse().map_err(|_| Error::Input)?;
+    let origin = Origin::new(socket, "localhost")?;
+    let request = Request::new(Method::Post, b"/operation")?;
+    let pool = Pool::new(TcpConnector, origin, 1, Duration::from_secs(5))?;
+    let mut lease = pool.checkout(Timeouts {
+        total: timeout, connect: timeout, read: timeout, write: timeout,
+    })?;
+    let mut writer = lease.start(&request, 1, None)?;
+    writer.write(b"x")?;
+    let mut response = writer.finish()?;
+    if response.head().status() != 204 || response.read(&mut [0; 1])? != 0 {
+        return Err(Error::Protocol);
+    }
+    Ok(())
+}
+
+fn main() {
+    let port = std::env::args().nth(1).unwrap().parse::<u16>().unwrap();
+    let endpoint = Endpoint::new(1, IpAddress::V4([127, 0, 0, 1]), port).unwrap();
+    let mut cache = Cache::new(&[endpoint], 10).unwrap();
+    let refresh = cache.begin(0).unwrap();
+    let generation = cache.publish(refresh, 3, &[Record { endpoint, ttl_ms: 100 }]).unwrap();
+    assert!(cache.select(3).unwrap().is_none());
+    assert!(cache.set_health(generation, 1, Health::Ready));
+
+    let policies = PolicySet::new(&[Config::bulkhead(1)]).unwrap();
+    let policy = policies.endpoint(0).unwrap();
+    for now in [10, 100] {
+        if now == 100 {
+            let failed = cache.begin(99).unwrap();
+            cache.failed(failed, 100).unwrap();
+        }
+        let choice = cache.select(now).unwrap().unwrap();
+        let expected = if now == 10 { Freshness::Fresh } else { Freshness::Stale };
+        assert_eq!(choice.freshness, expected);
+        let mut operation = policy.operation(3000, Safety::NeverReplay).unwrap();
+        let permit = operation.try_start().unwrap();
+        let result = post(choice.endpoint, permit.remaining().unwrap());
+        if now == 10 {
+            result.unwrap();
+            assert_eq!(permit.finish(Outcome::Success, Replay::Permanent, 0), Decision::Finished);
+        } else {
+            // The test peer accepts the write and closes without a response.
+            assert!(result.is_err());
+            assert_eq!(permit.finish(Outcome::Failure, Replay::AmbiguousTransport, 0),
+                Decision::Finished);
+            assert!(cache.set_health(choice.generation, choice.endpoint.identifier(), Health::Unavailable));
+        }
+        assert_eq!(operation.attempts(), 1);
+    }
+    assert!(cache.select(101).unwrap().is_none());
+    assert_eq!(cache.freshness(110), Ok(Freshness::Expired));
+}

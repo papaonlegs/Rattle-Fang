@@ -1,0 +1,88 @@
+name: Fang package integration
+on:
+  workflow_dispatch:
+    inputs:
+      profiles:
+        description: JSON array of integration profiles
+        type: string
+        default: '["core","https","git","config","discovery","auth","mcp","mysql","files","jobs","resilience","workers","secrets","postgres","process-stream","git-http"]'
+  workflow_call:
+    inputs:
+      profiles:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: optional-integration-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          python3 -I tools/api/public_api.py --repository "$PWD" --base "$(git merge-base HEAD origin/master)" --head "$GITHUB_SHA" --output "$RUNNER_TEMP/api-candidate"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: api-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/api-candidate
+          if-no-files-found: error
+      - name: Validate documentation and the changelog
+        if: always()
+        run: |
+          python3 -I scripts/check-docs.py
+          python3 -I scripts/check-doc-references.py
+          python3 -I scripts/check-changelog.py
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        profile: ${{ fromJSON(inputs.profiles) }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          submodules: ${{ (matrix.profile == 'git' || matrix.profile == 'process-stream' || matrix.profile == 'git-http' || matrix.profile == 'resilience') && 'recursive' || 'false' }}
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+
+      - name: Confirm the Rattle toolchain
+        run: |
+          test "$RATTLE_COMMIT" = 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          test -d "$RATTLE_WORKSPACE"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+
+      - name: Restore standard library proofs from the existing seed
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+
+      - if: matrix.profile == 'git-http'
+        run: |
+          if ! command -v strace; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends strace
+          fi
+      - if: matrix.profile == 'https' || matrix.profile == 'files' || matrix.profile == 'mysql' || matrix.profile == 'process-stream' || matrix.profile == 'git-http'
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Build and verify
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: bash .github/package-suite/next.sh "$PROFILE"

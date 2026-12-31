@@ -1,0 +1,75 @@
+name: Fang application logging
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-log/**'
+      - '.github/workflows/fang-log.yml'
+      - '.bazelversion'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-log/**'
+      - '.github/workflows/fang-log.yml'
+      - '.bazelversion'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Application logger and independent consumer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact candidate checkout
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build the proof-enabled package and run native tests
+        working-directory: packages/fang-log
+        run: |
+          set -euo pipefail
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_log
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:log_test
+      - name: Build a separate module and compare its output
+        working-directory: packages/fang-log/consumer
+        run: |
+          set -euo pipefail
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:log_consumer
+          test "$(od -An -tx1 -N4 bazel-bin/log_consumer | tr -d ' \n')" = 7f454c46
+          python3 -I check.py bazel-bin/log_consumer
+      - name: Observe matched application logger overhead
+        if: github.event_name == 'pull_request'
+        working-directory: packages/fang-log/consumer
+        run: |
+          set -euo pipefail
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:log_bench
+          test "$(od -An -tx1 -N4 bazel-bin/log_bench | tr -d ' \n')" = 7f454c46
+          FANG_LOG_BENCH_REVISION="$(git rev-parse HEAD)" python3 -I measure.py bazel-bin/log_bench

@@ -19,10 +19,6 @@ jobs:
     name: Proof-enabled Fang vs UNPROVED external Strike
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env:
-      GOTOOLCHAIN: local
-      CGO_ENABLED: '0'
-      GOAMD64: v1
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -51,6 +47,8 @@ jobs:
           archive=$(git archive --format=tar HEAD | sha256sum | cut -d ' ' -f 1)
           test "$archive" = 42d338929aa7d532826a47f83f337d8a761497ef7fe2f511c0f6e1a15e0a0cad
           echo "$archive"
+      - name: Test the validation of client results
+        run: python3 -I -m unittest discover -s benchmarks -p 'test_compare_strike.py'
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -86,17 +84,12 @@ jobs:
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false //:strike_server_unproved 2>&1 | tee "$RUNNER_TEMP/strike-artifacts/strike-unproved-build.log"
           install -m 755 bazel-bin/strike_server_unproved "$RUNNER_TEMP/strike-bin/strike"
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
-        with:
-          go-version-file: benchmarks/gin/go.mod
-          cache: false
-      - name: Build the unchanged common client
-        run: go build -trimpath -o "$RUNNER_TEMP/strike-bin/client" benchmarks/client/main.go
+      - name: Test and build the native HTTP/1 generator
+        run: bash benchmarks/client/build.sh "$RUNNER_TEMP/strike-bin/client"
       - name: Smoke and compare as a locked, no-new-privileges benchmark UID
         run: |
           set -o pipefail
           fang_commit=$(git rev-parse HEAD)
-          go_version=$(go version)
           fixture="$GITHUB_WORKSPACE/benchmarks/strike"
           benchmark_uid=65530
           if getent passwd "$benchmark_uid" || getent group "$benchmark_uid" || pgrep -u "$benchmark_uid"; then
@@ -124,6 +117,8 @@ jobs:
           }
           trap cleanup EXIT
           sudo chmod 755 "$sandbox"
+          # compare.py finds the shared harness one directory above its own, as in the repository.
+          sudo install -o root -g root -m 444 "$fixture/../run.py" "$sandbox/run.py"
           sudo install -d -o root -g root -m 755 "$sandbox/bin" "$sandbox/code"
           sudo install -d -o "$benchmark_uid" -g "$benchmark_uid" -m 700 "$sandbox/home" "$sandbox/work" "$sandbox/output"
           sudo install -o root -g root -m 555 "$RUNNER_TEMP/strike-bin/"{fang,strike,client} "$sandbox/bin/"
@@ -131,7 +126,8 @@ jobs:
           for script in smoke.py compare.py readiness_record.py; do
             cmp -s "$fixture/$script" "$sandbox/code/$script"
           done
-          sha256sum "$sandbox/code/"{smoke.py,compare.py,readiness_record.py} > "$RUNNER_TEMP/strike-artifacts/readiness-script-digests.sha256"
+          cmp -s "$fixture/../run.py" "$sandbox/run.py"
+          sha256sum "$sandbox/run.py" "$sandbox/code/"{smoke.py,compare.py,readiness_record.py} > "$RUNNER_TEMP/strike-artifacts/readiness-script-digests.sha256"
           sudo ip netns add strike-compare
           sudo ip -n strike-compare link set lo up
           run_locked() {
@@ -141,12 +137,12 @@ jobs:
                 --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
               env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" HOME="$sandbox/home" TMPDIR="$sandbox/work" LANG=C "$@"
           }
-          run_locked /usr/bin/python3 -I -c 'import os, pathlib, sys; uid=int(sys.argv[1]); base=pathlib.Path(sys.argv[2]); assert os.getuid()==uid and os.getgid()==uid and not os.getgroups(); s=dict(line.split(":",1) for line in pathlib.Path("/proc/self/status").read_text().splitlines() if ":" in line); assert s["NoNewPrivs"].strip()=="1"; assert all(int(s[k].strip(),16)==0 for k in ("CapEff","CapBnd","CapInh","CapAmb")); assert all(not os.access(base/p,os.W_OK) for p in ("bin/fang","bin/strike","bin/client","code/smoke.py","code/compare.py","code/readiness_record.py")); print("Unused UID, no supplementary groups, no capabilities, no new privileges, benchmark executables and scripts read-only")' "$benchmark_uid" "$sandbox" | tee "$RUNNER_TEMP/strike-artifacts/isolation.log"
+          run_locked /usr/bin/python3 -I -c 'import os, pathlib, sys; uid=int(sys.argv[1]); base=pathlib.Path(sys.argv[2]); assert os.getuid()==uid and os.getgid()==uid and not os.getgroups(); s=dict(line.split(":",1) for line in pathlib.Path("/proc/self/status").read_text().splitlines() if ":" in line); assert s["NoNewPrivs"].strip()=="1"; assert all(int(s[k].strip(),16)==0 for k in ("CapEff","CapBnd","CapInh","CapAmb")); assert all(not os.access(base/p,os.W_OK) for p in ("bin/fang","bin/strike","bin/client","code/smoke.py","code/compare.py","code/readiness_record.py","run.py")); print("Unused UID, no supplementary groups, no capabilities, no new privileges, benchmark executables and scripts read-only")' "$benchmark_uid" "$sandbox" | tee "$RUNNER_TEMP/strike-artifacts/isolation.log"
           run_locked /usr/bin/python3 -I "$sandbox/code/smoke.py" "$sandbox/bin/strike" > "$RUNNER_TEMP/strike-artifacts/smoke.log" 2>&1
           run_locked timeout 75m /usr/bin/python3 -I "$sandbox/code/compare.py" \
               --fang "$sandbox/bin/fang" --strike "$sandbox/bin/strike" \
               --client "$sandbox/bin/client" --output "$sandbox/output/results" \
-              --fang-commit "$fang_commit" --rattle-commit "$RATTLE_COMMIT" --go-version "$go_version" \
+              --fang-commit "$fang_commit" --rattle-commit "$RATTLE_COMMIT" \
               --runner-image "${ImageVersion:-unknown}" > "$RUNNER_TEMP/strike-artifacts/compare.log" 2>&1
       - name: Report proof modes and exact comparison
         if: always()

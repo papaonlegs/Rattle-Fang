@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+
+//! A finite cleartext loopback application. Only the application depends
+//! on both the executor and the HTTP completion API.
+
+use fang::{ApplicationError, CompletionConfig, CompletionSender, ConcurrentConfig,
+    RouterBuilder, Server, ServerConfig, Status};
+use fang_workers::{Executor, ExecutorConfig, Submitter};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+const REQUESTS: usize = 64;
+
+struct Job(Option<CompletionSender>);
+
+impl Job {
+    fn disconnected(&self) -> bool { matches!(&self.0, Some(sender) if sender.is_cancelled()) }
+
+    fn respond(&mut self, status: Status, body: &[u8]) -> Result<(), ApplicationError> {
+        let Some(mut sender) = self.0.take() else { return Ok(()); };
+        if sender.is_cancelled() { return Ok(()); }
+        if !sender.set_status(status) || !sender.append(body) { return Err(ApplicationError::Internal); }
+        sender.publish().map(|_| ()).map_err(|_| ApplicationError::Internal)
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // Expiry before dispatch also has a terminal response. Once the sender
+        // has been taken, a failed publication is never attempted again.
+        let _ = self.respond(Status::ServiceUnavailable, b"busy");
+    }
+}
+
+/// The route runs on a listener worker, which can wait briefly for a busy lock.
+/// The two seconds of the job include that wait.
+fn enqueue(queue: &Submitter<Job>, sender: CompletionSender, cost: u64) -> Result<(), ApplicationError> {
+    let timeout = Duration::from_secs(2);
+    match queue.submit_within(Job(Some(sender)), cost, timeout, Duration::from_millis(500), Job::disconnected) {
+        Ok(_) => Ok(()),
+        Err(rejected) => rejected.into_job().respond(Status::ServiceUnavailable, b"busy"),
+    }
+}
+
+fn client(address: &SocketAddr, request: &[u8]) -> io::Result<Vec<u8>> {
+    let timeout = Duration::from_secs(5);
+    let mut socket = TcpStream::connect_timeout(address, timeout)?;
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
+    socket.write_all(request)?;
+    let mut wire = Vec::new();
+    socket.read_to_end(&mut wire)?;
+    Ok(wire)
+}
+
+/// Send requests while another thread keeps taking the lock of the queue.
+fn below_capacity(address: &SocketAddr, executor: &Executor<Job>, clients: usize) -> io::Result<()> {
+    let finished = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        scope.spawn(|| while !finished.load(Ordering::Acquire) { let _ = executor.snapshot(); });
+        let _finished = Stop(&finished);
+        let mut senders = Vec::new();
+        for _ in 0..clients {
+            senders.push(scope.spawn(|| -> io::Result<()> {
+                for _ in 0..REQUESTS {
+                    let ok = client(address, b"GET /job HTTP/1.0\r\n\r\n")?;
+                    assert!(ok.starts_with(b"HTTP/1.0 200 ") && ok.ends_with(b"\r\n\r\ndone"));
+                }
+                Ok(())
+            }));
+        }
+        for sender in senders { sender.join().unwrap()?; }
+        Ok(())
+    })
+}
+
+struct Stop<'a>(&'a AtomicBool);
+impl Drop for Stop<'_> {
+    fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+}
+
+fn main() -> io::Result<()> {
+    let executor = Executor::new(ExecutorConfig { workers: 2, max_queued: 4, max_cost: 32 },
+        |mut job: Job, context| {
+            if context.is_cancelled() { return; }
+            let _ = job.respond(Status::Ok, b"done");
+        }).unwrap();
+    let mut routes = RouterBuilder::new(&[]);
+    let normal = executor.submitter();
+    let oversized = executor.submitter();
+    routes.add_pattern_with_completion(b"GET", b"/job", 4,
+        move |_, _, sender| enqueue(&normal, sender, 4), &[]).unwrap();
+    routes.add_pattern_with_completion(b"GET", b"/oversized", 4,
+        move |_, _, sender| enqueue(&oversized, sender, 33), &[]).unwrap();
+    let router = routes.build().unwrap();
+    let server = Server::bind("127.0.0.1:0", ServerConfig::default())?;
+    let address = server.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let external = scope.spawn(|| -> io::Result<()> {
+            let _stop = Stop(&stop);
+            let busy = client(&address, b"GET /oversized HTTP/1.0\r\n\r\n")?;
+            assert!(busy.starts_with(b"HTTP/1.0 503 ") && busy.ends_with(b"\r\n\r\nbusy"));
+            let ok = client(&address, b"GET /job HTTP/1.0\r\n\r\n")?;
+            assert!(ok.starts_with(b"HTTP/1.0 200 ") && ok.ends_with(b"\r\n\r\ndone"));
+            // The budgets cover these clients and two handlers that have replied
+            // but not returned, so only a busy lock could refuse a request.
+            for clients in [1, 4] { below_capacity(&address, &executor, clients)?; }
+            Ok(())
+        });
+        let result = server.run_concurrent_with_completion(&router, &stop,
+            ConcurrentConfig { workers: 2, queue_capacity: 8, drain_timeout: Duration::ZERO },
+            CompletionConfig { extra_count: 8, initialized_bytes: 262144 });
+        external.join().unwrap()?;
+        result
+    })?;
+    let causes = executor.admission();
+    assert_eq!((causes.cost_limit, causes.full, causes.contended, causes.cancelled), (1, 0, 0, 0));
+    let counters = executor.drain();
+    assert_eq!((counters.finished, counters.skipped), (1 + (1 + 4) * REQUESTS as u64, 0));
+    assert_eq!(counters.refused, 1);
+    Ok(())
+}

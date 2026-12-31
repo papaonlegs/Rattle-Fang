@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+
+//! Smooth weighted round robin on one caller-approved snapshot.
+mod policy;
+#[cfg(test)]
+mod tests;
+
+use fang_discovery::{AdmissionError, Endpoint, Health, StaticEndpoints, MAX_ENDPOINTS};
+
+pub const MAX_WEIGHT: u32 = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    Empty,
+    Capacity,
+    Weight,
+    Admission(AdmissionError),
+}
+
+struct Slot {
+    endpoint: Endpoint,
+    weight: i64,
+    score: i64,
+    health: Health,
+}
+
+pub struct WeightedEndpoints {
+    slots: Vec<Slot>,
+}
+
+impl WeightedEndpoints {
+    /// Build a complete replacement in caller order. Never inherit observations
+    /// or selection history from another membership or weight assignment.
+    pub fn new(members: &[(Endpoint, u32)]) -> Result<Self, Error> {
+        if members.is_empty() { return Err(Error::Empty); }
+        if members.len() > MAX_ENDPOINTS as usize { return Err(Error::Capacity); }
+        let mut admission = StaticEndpoints::new(members.len() as u32).ok_or(Error::Capacity)?;
+        let mut slots = Vec::with_capacity(members.len());
+        for &(endpoint, weight) in members {
+            if !policy::valid_weight(weight) { return Err(Error::Weight); }
+            admission.insert(endpoint).map_err(Error::Admission)?;
+            slots.push(Slot { endpoint, weight: weight as i64, score: 0, health: Health::Unknown });
+        }
+        Ok(Self { slots })
+    }
+
+    pub fn health(&self, identifier: u64) -> Option<Health> {
+        for slot in &self.slots {
+            if slot.endpoint.identifier() == identifier { return Some(slot.health); }
+        }
+        None
+    }
+
+    /// Reset only when membership of the Ready set changes.
+    pub fn set_health(&mut self, identifier: u64, health: Health) -> bool {
+        let mut changed = false;
+        for slot in &mut self.slots {
+            if slot.endpoint.identifier() == identifier {
+                if (slot.health == Health::Ready) == (health == Health::Ready) {
+                    slot.health = health;
+                    return true;
+                }
+                slot.health = health;
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            for slot in &mut self.slots { slot.score = 0; }
+        }
+        changed
+    }
+
+    /// Stable ties go to the first admitted member. The sum of ready scores
+    /// is zero after each success. Before subtracting W the winner is positive,
+    /// so all scores stay above -W and below N*W (N <= 64, W <= 16384).
+    pub fn select(&mut self) -> Option<Endpoint> {
+        let mut total = 0i64;
+        let mut best = 0i64;
+        let mut winner = None;
+        for index in 0..self.slots.len() {
+            let slot = &mut self.slots[index];
+            if slot.health != Health::Ready { continue; }
+            total += slot.weight;
+            slot.score += slot.weight;
+            if winner.is_none() || slot.score > best {
+                winner = Some(index);
+                best = slot.score;
+            }
+        }
+        let selected = &mut self.slots[winner?];
+        selected.score -= total;
+        Some(selected.endpoint)
+    }
+}

@@ -2,6 +2,13 @@ use crate::json::{parse_integer, Cursor, JsonNode, NO_NODE};
 use crate::{InputError, InputErrorKind, JsonError, JsonIntegerError, JsonLimits, JsonText};
 use crate::json_bounds;
 
+/// Document errors take precedence over index exhaustion, even in the suffix.
+#[derive(Debug)]
+pub enum JsonIndexError {
+    Document(JsonError),
+    IndexFull,
+}
+
 /// One JSON document with an index of its values. Reading a field or an element
 /// uses the index and does not parse the document again.
 pub struct JsonTree<'a> {
@@ -22,7 +29,19 @@ impl<'a> JsonTree<'a> {
         if !json_bounds::admits(bytes.len(), limits.max_bytes()) { return Err(JsonError::TooLarge); }
         std::str::from_utf8(bytes).map_err(|_| JsonError::Invalid)?;
         let mut nodes = Vec::new();
-        Cursor { bytes, pos: 0 }.document(Some(&mut nodes))?;
+        Cursor { bytes, pos: 0 }.document(Some(&mut nodes), false)?;
+        Ok(Self { bytes, nodes })
+    }
+
+    pub(crate) fn checked_index(bytes: &'a [u8], limits: JsonLimits) -> Result<Self, JsonIndexError> {
+        if !json_bounds::admits(bytes.len(), limits.max_bytes()) {
+            return Err(JsonIndexError::Document(JsonError::TooLarge));
+        }
+        std::str::from_utf8(bytes).map_err(|_| JsonIndexError::Document(JsonError::Invalid))?;
+        let mut nodes = Vec::new();
+        let full = Cursor { bytes, pos: 0 }.document(Some(&mut nodes), true)
+            .map_err(JsonIndexError::Document)?;
+        if full { return Err(JsonIndexError::IndexFull); }
         Ok(Self { bytes, nodes })
     }
 
@@ -53,9 +72,13 @@ impl<'a> JsonValue<'a> {
 
     /// Return `None` only for an absent member. Use `nullable` to test for `null`.
     pub fn optional(&self, name: &str) -> Result<Option<JsonValue<'a>>, InputError> {
-        let children = self.children(b'{')?;
+        self.expect(b'{')?;
+        let end = self.nodes[self.index].next;
+        let mut index = self.index + 1;
         let mut found = None;
-        for child in children {
+        while index < end {
+            let child = self.at(index);
+            index = self.nodes[index].next;
             let mut cursor = Cursor { bytes: self.bytes, pos: self.nodes[child.index].key };
             if !matches!(cursor.string(None, Some(name.as_bytes())), Ok(true)) { continue; }
             if found.is_some() { return Err(child.error(InputErrorKind::Duplicate)); }
@@ -64,17 +87,52 @@ impl<'a> JsonValue<'a> {
         Ok(found)
     }
 
+    /// Count immediate object members, including duplicate names. For a closed
+    /// schema, look up each distinct declared name with `optional` (which
+    /// rejects duplicates) and compare the number found with this count.
+    pub fn member_count(&self) -> Result<usize, InputError> {
+        self.expect(b'{')?;
+        let mut count = 0;
+        let mut index = self.index + 1;
+        while index < self.nodes[self.index].next {
+            count += 1;
+            index = self.nodes[index].next;
+        }
+        Ok(count)
+    }
+
     /// Return `None` for `null`.
     pub fn nullable(&self) -> Option<JsonValue<'a>> {
         if self.raw() == b"null" { None } else { Some(*self) }
     }
 
     /// The elements of an array, in order.
-    pub fn items(&self) -> Result<Vec<JsonValue<'a>>, InputError> { self.children(b'[') }
+    pub fn items(&self) -> Result<Vec<JsonValue<'a>>, InputError> {
+        self.expect(b'[')?;
+        let end = self.nodes[self.index].next;
+        let mut index = self.index + 1;
+        let mut items = Vec::new();
+        while index < end {
+            items.push(self.at(index));
+            index = self.nodes[index].next;
+        }
+        Ok(items)
+    }
 
     /// Decode a string into UTF-8 bytes. It can be empty.
     pub fn string(&self) -> Result<Vec<u8>, InputError> {
         self.text().decode_string().map_err(|_| self.error(InputErrorKind::WrongType))
+    }
+
+    /// Borrow the UTF-8 bytes of a string from the document, without allocating. They equal
+    /// the result of `string`. Return `None` for a string that is written with an escape,
+    /// which only `string` can decode.
+    pub fn borrow_string(&self) -> Result<Option<&'a [u8]>, InputError> {
+        let raw = self.raw();
+        if raw[0] != b'"' { return Err(self.error(InputErrorKind::WrongType)); }
+        let inner = &raw[1..raw.len() - 1];
+        // The parser accepted this string, so a backslash can only start an escape.
+        if inner.iter().any(|byte| *byte == b'\\') { Ok(None) } else { Ok(Some(inner)) }
     }
 
     /// Convert a number without a fraction or exponent.
@@ -111,7 +169,8 @@ impl<'a> JsonValue<'a> {
     /// Reject this value because it breaks an application rule.
     pub fn invalid(&self) -> InputError { self.error(InputErrorKind::Invalid) }
 
-    /// The names and positions that lead from the root to this value.
+    /// The names and positions that lead from the root to this value. Only the root has an empty path:
+    /// an empty name at the start of a path is written as `[""]`.
     pub fn path(&self) -> Vec<u8> {
         let mut steps = Vec::new();
         let mut index = self.index;
@@ -122,21 +181,15 @@ impl<'a> JsonValue<'a> {
         let mut path = Vec::new();
         while let Some(step) = steps.pop() {
             let node = &self.nodes[step];
-            if node.key != NO_NODE {
+            if self.bytes[self.nodes[node.parent].start] == b'{' {
                 let mut name = Vec::new();
                 let mut cursor = Cursor { bytes: self.bytes, pos: node.key };
                 // The parser accepted this name, so decoding it again cannot fail.
                 if cursor.string(Some(&mut name), None).is_ok() { join(&mut path, &name); }
                 continue;
             }
-            let mut position = 0;
-            let mut before = node.parent + 1;
-            while before < step {
-                before = self.nodes[before].next;
-                position += 1;
-            }
             path.push(b'[');
-            path.extend_from_slice(position.to_string().as_bytes());
+            path.extend_from_slice(node.key.to_string().as_bytes());
             path.push(b']');
         }
         path
@@ -146,19 +199,18 @@ impl<'a> JsonValue<'a> {
 
     fn error(&self, kind: InputErrorKind) -> InputError { InputError::new(kind, self.path()) }
 
-    fn children(&self, open: u8) -> Result<Vec<JsonValue<'a>>, InputError> {
-        if self.raw()[0] != open { return Err(self.error(InputErrorKind::WrongType)); }
-        let mut children = Vec::new();
-        let mut index = self.index + 1;
-        while index < self.nodes[self.index].next {
-            children.push(JsonValue { bytes: self.bytes, nodes: self.nodes, index });
-            index = self.nodes[index].next;
-        }
-        Ok(children)
+    fn at(&self, index: usize) -> JsonValue<'a> { JsonValue { bytes: self.bytes, nodes: self.nodes, index } }
+
+    fn expect(&self, open: u8) -> Result<(), InputError> {
+        if self.raw()[0] == open { Ok(()) } else { Err(self.error(InputErrorKind::WrongType)) }
     }
 }
 
 fn join(path: &mut Vec<u8>, name: &[u8]) {
+    if path.is_empty() && name.is_empty() {
+        path.extend_from_slice(b"[\"\"]");
+        return;
+    }
     if !path.is_empty() { path.push(b'.'); }
     path.extend_from_slice(name);
 }
@@ -180,6 +232,13 @@ fn nested_values_are_read_by_name_and_position() {
     let root = tree.root();
     let list = root.field("a").unwrap().field("b").unwrap().items().unwrap();
     assert_eq!(list.len(), 3);
+    assert_eq!(root.member_count().unwrap(), 3);
+    assert_eq!(root.field("a").unwrap().member_count().unwrap(), 1);
+    assert!(list[0].member_count().is_err());
+    let duplicate = JsonTree::parse(br#"{"a":{},"\u0061":null}"#).unwrap();
+    assert_eq!(duplicate.root().member_count().unwrap(), 2);
+    assert!(duplicate.root().optional("a").is_err());
+    assert_eq!(JsonTree::parse(b"{}").unwrap().root().member_count().unwrap(), 0);
     assert!(list[0].items().unwrap().is_empty());
     assert_eq!(list[1].field("c").unwrap().string().unwrap().as_slice(), b"A");
     assert_eq!(list[2].integer().unwrap(), 7);
@@ -214,6 +273,120 @@ fn nested_errors_carry_the_path() {
     assert_eq!(list[1].invalid().path(), b"a[1]");
     let rows = JsonTree::parse(b"[[1,2],[3,null]]").unwrap();
     rejects(rows.root().items().unwrap()[1].items().unwrap()[1].boolean(), InputErrorKind::WrongType, b"[1][1]");
+}
+
+#[test]
+fn element_positions_survive_nested_and_empty_siblings() {
+    let tree = JsonTree::parse(
+        b" [ [] , {} , [ [ 1 , {\"a\":[ [ ] , 2 , {\"b\":[3]} , 4 ],\"c\":5} ] , 6 ] , {\"d\":[7,8]} , 9 ] ").unwrap();
+    let items = tree.root().items().unwrap();
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(item.path(), format!("[{}]", index).into_bytes());
+    }
+    let third = items[2].items().unwrap();
+    assert_eq!(third[1].path(), b"[2][1]");
+    let object = third[0].items().unwrap()[1];
+    assert_eq!(object.path(), b"[2][0][1]");
+    assert_eq!(object.field("c").unwrap().path(), b"[2][0][1].c");
+    let inner = object.field("a").unwrap().items().unwrap();
+    for (index, item) in inner.iter().enumerate() {
+        assert_eq!(item.path(), format!("[2][0][1].a[{}]", index).into_bytes());
+    }
+    assert_eq!(inner[2].field("b").unwrap().items().unwrap()[0].path(), b"[2][0][1].a[2].b[0]");
+    assert_eq!(items[3].field("d").unwrap().items().unwrap()[1].path(), b"[3].d[1]");
+    // The longest array that an index holds.
+    let mut bytes = b"[0".to_vec();
+    for _ in 1..8191 { bytes.extend_from_slice(b",0"); }
+    bytes.push(b']');
+    let tree = JsonTree::parse(&bytes).unwrap();
+    for (index, item) in tree.root().items().unwrap().iter().enumerate() {
+        assert_eq!(item.path(), format!("[{}]", index).into_bytes());
+    }
+}
+
+#[test]
+fn borrowed_strings_equal_decoded_strings() {
+    let bytes = "[\"\",\"plain\",\"\u{e9}\u{1f603}\u{7f}\",\"/'{[,:\"]".as_bytes().to_vec();
+    let kept = {
+        let tree = JsonTree::parse(&bytes).unwrap();
+        let mut kept = Vec::new();
+        for item in tree.root().items().unwrap() {
+            let text = item.borrow_string().unwrap().unwrap();
+            assert_eq!(text, item.string().unwrap().as_slice());
+            assert_eq!(text.len() + 2, item.text().as_bytes().len());
+            kept.push(text.len());
+        }
+        kept
+    };
+    assert_eq!(kept, [0, 5, 7, 6]);
+    // Every escape goes to the complete decoder, also next to plain text or at an end.
+    for (document, text) in crate::json::string_corpus() {
+        let tree = JsonTree::parse(&document).unwrap();
+        assert_eq!(tree.root().string().unwrap(), text);
+        let borrowed = tree.root().borrow_string().unwrap();
+        if document.contains(&b'\\') { assert!(borrowed.is_none()); }
+        else { assert_eq!(borrowed.unwrap(), text.as_slice()); }
+    }
+    // The document parser refuses these, so there is no value to borrow from.
+    let invalid: &[&[u8]] = &[b"\"", b"\"\\\"", b"\"\\x\"", b"\"\x00\"", b"\"\xff\"", b"\"\\ud83d\""];
+    for &bytes in invalid { assert!(matches!(JsonTree::parse(bytes), Err(JsonError::Invalid))); }
+    let tree = JsonTree::parse(b"{\"a\":[null,1,true,[],{}]}").unwrap();
+    for (index, item) in tree.root().field("a").unwrap().items().unwrap().iter().enumerate() {
+        rejects(item.borrow_string(), InputErrorKind::WrongType, format!("a[{}]", index).as_bytes());
+    }
+    // The budget counts the quotes, so the longest string of the standard limit is still borrowed whole.
+    let mut bytes = vec![b'"'];
+    bytes.resize(crate::BODY_LIMIT - 1, b'x');
+    bytes.push(b'"');
+    let tree = JsonTree::parse(&bytes).unwrap();
+    assert_eq!(tree.root().borrow_string().unwrap().unwrap(), &bytes[1..crate::BODY_LIMIT - 1]);
+}
+
+#[test]
+fn empty_names_differ_from_the_whole_document() {
+    let tree = JsonTree::parse(b"{\"\":{\"x\":1,\"\":[2]},\"a\":{\"\":{\"b\":3}}}").unwrap();
+    let root = tree.root();
+    let empty = root.field("").unwrap();
+    rejects(empty.integer(), InputErrorKind::WrongType, b"[\"\"]");
+    rejects(empty.field("x").unwrap().string(), InputErrorKind::WrongType, b"[\"\"].x");
+    rejects(empty.field("y"), InputErrorKind::Missing, b"[\"\"].y");
+    rejects(empty.field("").unwrap().items().unwrap()[0].string(), InputErrorKind::WrongType, b"[\"\"].[0]");
+    rejects(root.field("a").unwrap().field("").unwrap().integer(), InputErrorKind::WrongType, b"a.");
+    rejects(root.field("a").unwrap().field("").unwrap().field("b").unwrap().string(), InputErrorKind::WrongType, b"a..b");
+    rejects(root.string(), InputErrorKind::WrongType, b"");
+    rejects(JsonTree::parse(b"{}").unwrap().root().field(""), InputErrorKind::Missing, b"[\"\"]");
+    rejects(JsonTree::parse(b"{\"\":1,\"\":1}").unwrap().root().field(""), InputErrorKind::Duplicate, b"[\"\"]");
+
+    // The report names the field, while an error of the whole document still has none.
+    let reports: &[(JsonValue, &[u8])] = &[(empty, b"{\"error\":\"wrong_type\",\"field\":\"[\\\"\\\"]\"}"),
+        (root, b"{\"error\":\"wrong_type\"}")];
+    for &(value, body) in reports {
+        let response = value.integer().err().unwrap().response().ok().unwrap();
+        assert_eq!(response.request_log_status(), Some(400));
+        assert_eq!(response.into_http2_parts().unwrap().2.as_slice(), body);
+    }
+}
+
+#[test]
+fn lookup_reads_every_member_of_a_wide_object() {
+    for count in [1usize, 100, 1000] {
+        let mut bytes = b"{".to_vec();
+        for i in 0..count { bytes.extend_from_slice(format!("\"k{}\":{{\"last\":[{}]}},", i, i).as_bytes()); }
+        bytes.extend_from_slice(b"\"\\u006cast\":7");
+        let mut twice = bytes.clone();
+        bytes.push(b'}');
+        twice.extend_from_slice(b",\"last\":8}");
+        let tree = JsonTree::parse(&bytes).unwrap();
+        let root = tree.root();
+        assert_eq!(root.field("last").unwrap().integer().unwrap(), 7);
+        let name = format!("k{}", count - 1);
+        let nested = root.field(&name).unwrap().field("last").unwrap().items().unwrap();
+        assert_eq!(nested[0].integer().unwrap(), count as i64 - 1);
+        assert!(root.optional("absent").unwrap().is_none());
+        let tree = JsonTree::parse(&twice).unwrap();
+        rejects(tree.root().field("last"), InputErrorKind::Duplicate, b"last");
+        assert!(tree.root().field("k0").is_ok());
+    }
 }
 
 #[test]

@@ -1,0 +1,145 @@
+use crate::{Access, CONTROL_BYTES, Grant, Operation, Repositories, Server, Slot, cgi, staging::Input};
+use fang::{Request, Response, Status};
+use fang_process_stream::ProcessStream;
+use rattle_process::{Buffer, Child, Command, Group, Keep, Progress, Stdio, signal, status};
+use std::fs::{File, symlink_metadata};
+use std::io::Read;
+use std::time::{Duration, Instant};
+
+// Only an exact default Git bare config bypasses http-backend. A new section,
+// include, continuation or even a harmless comment takes the policy-aware path.
+fn default_config(bytes: &[u8]) -> bool {
+    bytes == b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n"
+        || bytes == b"[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = true\n"
+}
+
+pub(super) fn direct(path: &str) -> bool {
+    let path = format!("{}/config", path);
+    let Ok(meta) = symlink_metadata(path.as_str()) else { return false; };
+    if !meta.is_file() || meta.is_symlink() || meta.len() > 128 { return false; }
+    let Ok(file) = File::open(path.as_str()) else { return false; };
+    let mut bytes = Vec::new();
+    file.take(129).read_to_end(&mut bytes).is_ok() && default_config(&bytes)
+}
+
+pub(super) fn command(input: &Input) -> Command {
+    let mut cmd = Command::new(b"/usr/bin/git");
+    cmd.cwd(b"/").env(b"PATH", b"/usr/bin:/bin").env(b"LC_ALL", b"C")
+        .env(b"GIT_CONFIG_GLOBAL", b"/dev/null").env(b"GIT_CONFIG_NOSYSTEM", b"1")
+        .env(b"GIT_TERMINAL_PROMPT", b"0").env(b"GIT_NO_REPLACE_OBJECTS", b"1")
+        .arg(b"-c").arg(b"core.hooksPath=/dev/null")
+        .stdin(input.stdin()).stdout(Stdio::Pipe).stderr(Stdio::Null).group(Group::NewGroup);
+    cmd
+}
+
+pub(super) fn configure_cgi(cmd: &mut Command, root: &str, grant: &Grant, op: Operation, input: &Input) {
+    let (method, suffix, query): (&[u8], &str, &[u8]) = match op {
+        Operation::Discover(Access::Read) => (b"GET", "/info/refs", b"service=git-upload-pack"),
+        Operation::Discover(Access::Write) => (b"GET", "/info/refs", b"service=git-receive-pack"),
+        Operation::Fetch => (b"POST", "/git-upload-pack", b""),
+        Operation::Push => (b"POST", "/git-receive-pack", b""),
+        Operation::Archive => return,
+    };
+    cmd.env(b"GIT_HTTP_EXPORT_ALL", b"1").env(b"GIT_PROJECT_ROOT", root.as_bytes())
+        .env(b"GIT_HTTP_MAX_REQUEST_BUFFER", CONTROL_BYTES.to_string().as_bytes())
+        .env(b"PATH_INFO", format!("/{}{}", grant.repository, suffix).as_bytes())
+        .env(b"REMOTE_USER", grant.actor.as_bytes()).env(b"REQUEST_METHOD", method)
+        .env(b"QUERY_STRING", query).env(b"CONTENT_LENGTH", input.len.to_string().as_bytes());
+    match op {
+        Operation::Fetch => { cmd.env(b"CONTENT_TYPE", b"application/x-git-upload-pack-request"); }
+        Operation::Push => { cmd.env(b"CONTENT_TYPE", b"application/x-git-receive-pack-request"); }
+        _ => {}
+    }
+    cmd.arg(b"http-backend");
+}
+
+// Advertisements and receive results need a complete, validated CGI reply.
+struct Capture(Child);
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if self.0.status().is_some() { return; }
+        if self.0.signal_group(signal::SIGKILL).is_err() { let _ = self.0.signal(signal::SIGKILL); }
+        drop(self.0.take_stdout());
+        let _ = self.0.wait();
+    }
+}
+
+fn capture(child: Child, req: &Request, end: Instant) -> Result<Vec<u8>, Status> {
+    let mut job = Capture(child);
+    let limit = CONTROL_BYTES + cgi::HEADER_BYTES;
+    let mut out = Buffer::new(Keep::Head(limit));
+    let mut err = Buffer::new(Keep::Nothing);
+    loop {
+        let now = Instant::try_now().map_err(|_| Status::ServiceUnavailable)?;
+        if req.interruption().is_some() || now >= end { return Err(Status::ServiceUnavailable); }
+        let next = now.checked_add(Duration::from_millis(100)).unwrap_or(end);
+        let until = if next < end { next } else { end };
+        let progress = job.0.communicate(&mut out, &mut err, Some(until)).map_err(|_| Status::BadGateway)?;
+        if out.total() > limit as u64 { return Err(Status::BadGateway); }
+        match progress {
+            Progress::TimedOut => continue,
+            Progress::Exited(code) if status::success(code) => {
+                if Instant::try_now().map_err(|_| Status::ServiceUnavailable)? >= end {
+                    return Err(Status::ServiceUnavailable);
+                }
+                return Ok(out.into_bytes());
+            }
+            _ => return Err(Status::BadGateway),
+        }
+    }
+}
+
+pub(super) fn execute<R: Repositories>(server: &Server<R>, req: &Request, grant: &Grant, op: Operation,
+    version: Option<&[u8]>, input: Input, slot: Slot) -> Result<Response, Status> {
+    let path = format!("{}/{}", server.root, grant.repository);
+    let meta = symlink_metadata(path.as_str()).map_err(|_| Status::NotFound)?;
+    if !meta.is_dir() || meta.is_symlink() { return Err(Status::NotFound); }
+    let mut cmd = command(&input);
+    let upload = matches!(op, Operation::Fetch) && direct(&path);
+    if upload {
+        cmd.arg(b"upload-pack").arg(b"--strict").arg(b"--stateless-rpc").arg(path.as_bytes());
+        if let Some(value) = version { cmd.env(b"GIT_PROTOCOL", value); }
+    } else {
+        configure_cgi(&mut cmd, &server.root, grant, op, &input);
+        if let Some(value) = version { cmd.env(b"HTTP_GIT_PROTOCOL", value); }
+    }
+    let mut end = Instant::try_now().map_err(|_| Status::ServiceUnavailable)?
+        .checked_add(server.limits.timeout).ok_or(Status::ServiceUnavailable)?;
+    if let Some(deadline) = req.deadline() {
+        if deadline < end { end = deadline; }
+    }
+    if req.interruption().is_some() { return Err(Status::ServiceUnavailable); }
+    let child = cmd.spawn().map_err(|_| Status::ServiceUnavailable)?;
+    let probe = input.probe;
+    drop(input);
+    let media = op.media_type();
+    if matches!(op, Operation::Fetch) {
+        let job = ProcessStream::new(child, slot, end, server.limits.max_download_bytes)
+            .map_err(|_| Status::BadGateway)?;
+        let mut response = if upload {
+            job.response(Vec::new(), None).map_err(|_| Status::BadGateway)?
+        } else {
+            cgi::stream(job, req, media)?
+        };
+        response.content_type(media).map_err(|_| Status::BadGateway)?;
+        return Ok(response);
+    }
+    let raw = capture(child, req, end)?;
+    let data = cgi::control(&raw, media)?;
+    if matches!(op, Operation::Push) && !probe {
+        let _ = server.repositories.post_push(&grant.repository, &grant.actor, data);
+    }
+    Response::binary(Status::Ok, media, data.to_vec()).map_err(|_| Status::BadGateway)
+}
+
+#[test]
+fn direct_upload_requires_the_unmodified_default_file() {
+    let basic = b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n";
+    assert!(default_config(basic));
+    for more in ["[http]\n\tuploadpack = false\n", "[include]\n\tpath = rules\n", "# service\n"] {
+        let mut bytes = basic.to_vec();
+        bytes.extend_from_slice(more.as_bytes());
+        assert!(!default_config(&bytes));
+    }
+}

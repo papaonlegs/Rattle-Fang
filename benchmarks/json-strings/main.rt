@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+//! Reads synthetic pages of records through the JSON parser. This part uses only names that the
+//! reference revision has as well, so the same source measures both builds.
+
+use fang::{JsonLimits, JsonText, JsonTree};
+use std::io::{self, Read};
+use std::time::Instant;
+
+const MAX_DOCUMENT_BYTES: usize = 1048576;
+const TEXT_BYTES: usize = 750;
+
+/// A page as an application receives it. Only `data` differs between the shapes.
+fn page(shape: &[u8], rows: usize) -> Vec<u8> {
+    let pattern: &[u8] = match shape {
+        b"plain" => b"QUJDREVGR0hJSktMTU5PUA+/",
+        b"unicode" => b"a\xc3\xa9b\xe2\x82\xacc\xf0\x9f\x98\x83 ",
+        b"escaped" => b"text \\\"quoted\\\" \\\\ \\n\\u0001\\u00e9 ",
+        _ => panic!("unexpected shape"),
+    };
+    let mut text = Vec::new();
+    while text.len() < TEXT_BYTES { text.extend_from_slice(pattern); }
+    let mut out = b"[".to_vec();
+    for row in 0..rows {
+        if row > 0 { out.push(b','); }
+        out.extend_from_slice(b"{\"id\":\"0198c1e2-7a3b-7cde-8f01-0000000000");
+        out.push(b'0' + (row / 10) as u8);
+        out.push(b'0' + (row % 10) as u8);
+        out.extend_from_slice(b"\",\"user\":\"synthetic-user\",\"host\":\"synthetic-host\"");
+        out.extend_from_slice(b",\"timestamp\":9223372036854775807,\"data\":\"");
+        out.extend_from_slice(&text);
+        out.extend_from_slice(b"\"}");
+    }
+    out.push(b']');
+    out
+}
+
+fn read(document: &[u8], mode: &[u8]) -> usize {
+    let limits = JsonLimits::new(MAX_DOCUMENT_BYTES).unwrap();
+    if mode == b"parse" {
+        return JsonText::parse_with_limits(document, limits).unwrap().as_bytes().len();
+    }
+    let tree = JsonTree::parse_with_limits(document, limits).unwrap();
+    let records = tree.root().items().unwrap();
+    if mode == b"index" { return records.len(); }
+    let mut size = 0;
+    for record in &records {
+        for &name in &["id", "data"] {
+            let value = record.field(name).unwrap();
+            size += match mode {
+                b"owned" => value.string().unwrap().len(),
+                b"borrowed" => borrowed(&value),
+                _ => panic!("unexpected mode"),
+            };
+        }
+    }
+    size
+}
+
+fn control(expected: u8) {
+    let mut input = [0u8; 1];
+    assert_eq!(io::stdin().read(&mut input).unwrap(), 1);
+    assert_eq!(input[0], expected);
+}
+
+/// The protocol of the sampler in ../sync/measure.py.
+fn measure(document: &[u8], mode: &[u8], count: usize) {
+    let expected = read(document, mode);
+    for _ in 0..15 { assert_eq!(read(document, mode), expected); }
+    let mut samples = Vec::with_capacity(count);
+    println!("READY");
+    control(b'G');
+    let start = Instant::now();
+    for _ in 0..count {
+        let tick = Instant::now();
+        assert_eq!(read(document, mode), expected);
+        samples.push(tick.elapsed().as_nanos());
+    }
+    println!("DONE {}", start.elapsed().as_nanos());
+    control(b'S');
+    for ns in samples { println!("{}", ns); }
+}
+
+fn number(value: &[u8]) -> usize { std::str::from_utf8(value).unwrap().parse::<usize>().unwrap() }
+
+/// Arguments: shape, mode, rows, operations. The mode `emit` prints the page and what `owned` reads.
+fn main() {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let shape = args.next_bytes().unwrap();
+    let mode = args.next_bytes().unwrap();
+    let rows = number(args.next_bytes().unwrap());
+    let count = number(args.next_bytes().unwrap());
+    assert!(args.next_bytes().is_none() && rows >= 1 && rows <= 100);
+    let document = page(shape, rows);
+    if mode == b"emit" {
+        println!("{}", std::str::from_utf8(&document).unwrap());
+        println!("{}", read(&document, b"owned"));
+        return;
+    }
+    measure(&document, mode, count);
+}

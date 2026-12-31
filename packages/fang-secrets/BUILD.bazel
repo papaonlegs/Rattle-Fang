@@ -1,0 +1,83 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+cc_library(
+    name = "private_file",
+    srcs = ["private_file.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+)
+
+cc_test(
+    name = "private_file_test",
+    srcs = ["private_file_test.c"],
+    deps = [":private_file"],
+)
+
+# Manual deployment checks only. The metadata inspector is a separate
+# executable, never linked into the probe or the production library.
+cc_binary(
+    name = "mount_inspector",
+    srcs = ["deployment/inspect.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    tags = ["manual"],
+    visibility = ["//visibility:private"],
+)
+
+rattle_binary(
+    name = "mount_probe",
+    root = "deployment/probe.rt",
+    srcs = ["deployment/probe.rt"],
+    deps = [":fang_secrets", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = ["fang_tls_openssl::ffi::*", "fang_secrets::ffi::fang_secret_read_private"],
+    foreign_stack = 524288,
+    fallback = False,
+    tags = ["manual"],
+    visibility = ["//visibility:private"],
+)
+
+rattle_library(
+    name = "fang_secrets",
+    deps = ["@fang_tls_openssl//:fang_tls_openssl", "@rattle//library/std"],
+    cc_deps = [":private_file"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "secrets_test",
+    crate = ":fang_secrets",
+    cc_deps = [],
+    axioms = ["fang_tls_openssl::ffi::*", "fang_secrets::ffi::fang_secret_read_private"],
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+rattle_binary(
+    name = "buffer_bench",
+    root = "bench/main.rt",
+    srcs = ["bench/main.rt", "bench/storage.rt"],
+    deps = [":fang_secrets", "@fang_tls_openssl//:fang_tls_openssl", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = ["fang_tls_openssl::ffi::*", "fang_secrets::ffi::fang_secret_read_private"],
+    foreign_stack = 524288,
+    fallback = False,
+    o3 = True,
+    tags = ["manual"],
+)
+
+# Keep the marker name expected by benchmarks/sync/allocations.py.
+rattle_binary(
+    name = "sync_allocations",
+    root = "bench/counted.rt",
+    srcs = ["bench/counted.rt", "bench/storage.rt"],
+    deps = [":fang_secrets", "@fang_tls_openssl//:fang_tls_openssl", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = ["fang_tls_openssl::ffi::*", "fang_secrets::ffi::fang_secret_read_private"],
+    foreign_stack = 524288,
+    fallback = False,
+    fuel = 0,
+    const_eval = True,
+    tags = ["manual"],
+)

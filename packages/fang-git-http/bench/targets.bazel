@@ -1,0 +1,24 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "transport",
+    root = "server.rt",
+    srcs = ["server.rt", "basic.rt"],
+    deps = [
+        "//forge_access:forge_access",
+        "//forge_git:forge_git",
+        "//forge_git_http:forge_git_http",
+        "@fang//:fang",
+        "@fang_git_http//:fang_git_http",
+        "@fang_process_stream//:fang_process_stream",
+        "@fang_tls_openssl//:fang_tls_openssl",
+        "@rattle//library/std",
+        "@rattle_process//:rattle_process",
+    ],
+    cc_deps = [],
+    proofs = [],
+    axioms = ["fang_tls_openssl::ffi::*", "rattle_process::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+    o3 = True,
+)

@@ -1,0 +1,169 @@
+{
+  "openapi": "3.2.0",
+  "info": {
+    "title": "Buffered record array results",
+    "version": "1"
+  },
+  "paths": {
+    "/zero": {
+      "get": {
+        "operationId": "emptyRecords",
+        "responses": {
+          "200": {
+            "description": "Record result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ZeroRecord"
+                  },
+                  "maxItems": 0
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/echo/{id}": {
+      "post": {
+        "operationId": "echoRecords",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Record"
+                },
+                "maxItems": 2
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Record result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Record"
+                  },
+                  "maxItems": 2
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/one": {
+      "get": {
+        "operationId": "singleRecord",
+        "responses": {
+          "200": {
+            "description": "Record result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Record"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/records": {
+      "get": {
+        "operationId": "listRecords",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 1,
+              "maximum": 2
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Record result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Record"
+                  },
+                  "maxItems": 2
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/done": {
+      "get": {
+        "operationId": "doneRecord",
+        "responses": {
+          "200": {
+            "description": "Completed"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Record": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "active": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "count"
+        ],
+        "additionalProperties": false
+      },
+      "ZeroRecord": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  }
+}

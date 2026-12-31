@@ -4,6 +4,27 @@ use crate::{AuthResponse, Error, TransactionStatus};
 use std::str;
 
 #[total]
+pub(crate) fn commit_admitted(accepted: bool, active: bool, stopped: bool, timely: bool) -> bool
+    ensures {
+        cond result ((accepted ≡ true) × (active ≡ true) × (stopped ≡ false) × (timely ≡ true))
+            ((accepted ≡ false) ⊎ (active ≡ false) ⊎ (stopped ≡ true) ⊎ (timely ≡ false))
+    }
+{
+    accepted && active && !stopped && timely
+}
+
+#[total]
+pub(crate) fn needs_rollback(status: TransactionStatus) -> bool
+    ensures {
+        cond result ((status ≡ types.connection-TransactionStatus.InTransaction)
+            ⊎ (status ≡ types.connection-TransactionStatus.Failed))
+            (status ≡ types.connection-TransactionStatus.Idle)
+    }
+{
+    matches!(status, TransactionStatus::InTransaction | TransactionStatus::Failed)
+}
+
+#[total]
 pub(crate) fn ready(body: &[u8]) -> Result<TransactionStatus, Error>
     ensures { result ≡ specs.ready body.now }
     ensures { elim result [ Ok _ ↦ ⊤ | Err reason ↦ reason ≡ types.Error.Protocol ] }

@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+
+// The same READY/G/DONE/S protocol as benchmarks/sync/measure.py.
+mod guards;
+
+use guards::Gate;
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Instant;
+
+fn control(expected: u8) {
+    io::stdout().flush().unwrap();
+    let mut byte = [0u8; 1];
+    assert_eq!(io::stdin().read(&mut byte).unwrap(), 1);
+    assert_eq!(byte[0], expected);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let clients = args[2].parse::<usize>().unwrap();
+    assert!(matches!(clients, 1 | 4 | 16));
+    let accept = args[3] == "1";
+    assert!(accept || args[3] == "0");
+    let count = args[4].parse::<usize>().unwrap();
+    assert!(count >= clients && count <= 1_048_576 && count % clients == 0);
+    let per_client = count / clients;
+    let gate = Gate::new(&args[1], if accept { clients } else { 1 });
+    let held = if accept { None } else { Some(gate.acquire().unwrap()) };
+    let ready = AtomicUsize::new(0);
+    let mut samples = Vec::with_capacity(clients);
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(clients);
+        for _ in 0..clients {
+            handles.push(scope.spawn(|| {
+                let mut times = Vec::with_capacity(per_client);
+                for _ in 0..256 { assert_eq!(gate.offer(), accept); }
+                ready.fetch_add(1, Ordering::AcqRel);
+                while ready.load(Ordering::Acquire) <= clients { thread::yield_now(); }
+                for _ in 0..per_client {
+                    let tick = Instant::now();
+                    let accepted = gate.offer();
+                    times.push(tick.elapsed().as_nanos());
+                    assert_eq!(accepted, accept);
+                }
+                times
+            }));
+        }
+        while ready.load(Ordering::Acquire) < clients { thread::yield_now(); }
+        println!("READY");
+        control(b'G');
+        let start = Instant::now();
+        ready.fetch_add(1, Ordering::Release);
+        for handle in handles { samples.push(handle.join().unwrap()); }
+        let elapsed = start.elapsed().as_nanos();
+        println!("DONE {}", elapsed);
+        control(b'S');
+    });
+    assert_eq!(gate.active(), if accept { 0 } else { 1 });
+    drop(held);
+    assert_eq!(gate.active(), 0);
+    assert!(gate.offer());
+    assert_eq!(gate.active(), 0);
+    for times in samples {
+        assert_eq!(times.len(), per_client);
+        for elapsed in times { println!("{}", elapsed); }
+    }
+}

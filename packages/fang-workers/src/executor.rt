@@ -1,0 +1,720 @@
+//! Fixed application workers. Each successful submission owns one FIFO entry.
+//! Its cost remains charged until cancellation returns ownership or work ends.
+
+use crate::{Queue, QueuedJob, Refusal, Rejected, math};
+use crate::admission::{self, AdmissionCounts, AdmissionError, Counters};
+use std::io;
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub const MAX_WORKERS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutorConfig {
+    pub workers: usize,
+    pub max_queued: usize,
+    /// Combined charge for queued and running work.
+    pub max_cost: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartError { InvalidConfig, WorkerStart }
+
+pub enum SubmissionError<J> {
+    Refused(Rejected<J>),
+    Contended(J, u64),
+    InvalidTimeout(J, u64),
+}
+
+impl<J> SubmissionError<J> {
+    pub fn into_job(self) -> J {
+        match self {
+            Self::Refused(rejected) => rejected.job,
+            Self::Contended(job, _) | Self::InvalidTimeout(job, _) => job,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutorSnapshot {
+    pub queued: usize,
+    pub queued_cost: u64,
+    pub running: usize,
+    pub running_cost: u64,
+    pub accepted: u64,
+    pub refused: u64,
+    pub finished: u64,
+    pub skipped: u64,
+    pub queue_ns: u64,
+    pub run_ns: u64,
+    pub closed: bool,
+}
+
+pub struct JobContext<'a> {
+    cancelled: &'a AtomicBool,
+    shutdown: &'a AtomicBool,
+    deadline: Instant,
+    wait: Duration,
+}
+
+impl JobContext<'_> {
+    pub fn queue_time(&self) -> Duration { self.wait }
+    pub fn deadline(&self) -> Instant { self.deadline }
+
+    /// Check again before publication and between bounded units of work.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire)
+            || Instant::now() >= self.deadline
+    }
+}
+
+struct Pending<J> {
+    id: u64,
+    submitted: Instant,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    job: J,
+}
+
+struct State<J> {
+    queue: Queue<Pending<J>>,
+    running: usize,
+    running_cost: u64,
+    accepted: u64,
+    finished: u64,
+    skipped: u64,
+    expired: u64,
+    queue_ns: u64,
+    run_ns: u64,
+}
+
+struct Shared<J> {
+    state: Mutex<State<J>>,
+    work: Condvar,
+    // Published under the queue lock only on transitions into or out of
+    // an open, full queue. Readers may refuse here, never grant admission.
+    full: AtomicBool,
+    shutdown: AtomicBool,
+    counters: Counters,
+}
+
+fn deadline(start: Instant, timeout: Duration) -> Option<Instant> {
+    if timeout.is_zero() { None } else { start.checked_add(timeout) }
+}
+
+fn nanos(duration: Duration) -> u64 {
+    duration.as_nanos().min(u64::MAX as u128) as u64
+}
+
+impl<J> Shared<J> {
+    fn snapshot(&self) -> ExecutorSnapshot {
+        let state = self.state.lock().unwrap();
+        let queue = state.queue.snapshot();
+        ExecutorSnapshot {
+            queued: queue.queued_jobs, queued_cost: queue.queued_cost,
+            running: state.running, running_cost: state.running_cost,
+            accepted: state.accepted, refused: self.counters.total(),
+            finished: state.finished, skipped: state.skipped,
+            queue_ns: state.queue_ns, run_ns: state.run_ns, closed: queue.closed,
+        }
+    }
+
+    fn admission(&self) -> AdmissionCounts {
+        let expired = self.state.lock().unwrap().expired;
+        self.counters.read(expired)
+    }
+
+    fn take(&self) -> Option<(QueuedJob<Pending<J>>, Duration)> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(item) = state.queue.pop() {
+                if state.queue.jobs.len() + 1 == state.queue.max_jobs {
+                    self.full.store(false, Ordering::Release);
+                }
+                let wait = item.job.submitted.elapsed();
+                state.queue_ns = state.queue_ns.saturating_add(nanos(wait));
+                state.running += 1;
+                state.running_cost = math::reserve_cost(state.running_cost, item.cost, state.queue.max_cost)
+                    .expect("reserved running cost");
+                return Some((item, wait));
+            }
+            if state.queue.closed { return None; }
+            state = self.work.wait(state).unwrap();
+        }
+    }
+
+    fn finish(&self, cost: u64, ran: bool, expired: bool, elapsed: Duration) {
+        let mut state = self.state.lock().unwrap();
+        state.running = state.running.checked_sub(1).expect("active worker");
+        state.running_cost = math::release_cost(state.running_cost, cost).expect("active cost");
+        if ran {
+            state.finished = state.finished.saturating_add(1);
+            state.run_ns = state.run_ns.saturating_add(nanos(elapsed));
+        } else {
+            state.skipped = state.skipped.saturating_add(1);
+            if expired { state.expired = state.expired.saturating_add(1); }
+        }
+    }
+}
+
+/// Dropping the ticket leaves work scheduled. Cancellation is explicit.
+pub struct Ticket<J> {
+    shared: Arc<Shared<J>>,
+    id: u64,
+    flag: Arc<AtomicBool>,
+}
+
+impl<J> Ticket<J> {
+    /// Recover pending ownership, or signal an already dispatched handler.
+    /// No running charge is released here.
+    pub fn cancel(self) -> Option<J> {
+        self.flag.store(true, Ordering::Release);
+        let mut state = self.shared.state.lock().unwrap();
+        let mut found = None;
+        // One bounded rotation preserves the order of every other entry and
+        // does not run any user destructor under the queue lock.
+        let depth = state.queue.jobs.len();
+        for _ in 0..depth {
+            let item = state.queue.jobs.pop_front().unwrap();
+            if item.job.id == self.id {
+                state.queue.queued_cost = math::release_cost(state.queue.queued_cost, item.cost).unwrap();
+                state.skipped = state.skipped.saturating_add(1);
+                state.queue_ns = state.queue_ns.saturating_add(nanos(item.job.submitted.elapsed()));
+                found = Some(item.job.job);
+            } else {
+                state.queue.jobs.push_back(item);
+            }
+        }
+        if found.is_some() && depth == state.queue.max_jobs {
+            self.shared.full.store(false, Ordering::Release);
+        }
+        drop(state);
+        found
+    }
+}
+
+/// A producer never owns a worker handle and cannot join the pool.
+pub struct Submitter<J> {
+    shared: Arc<Shared<J>>,
+}
+
+impl<J> Clone for Submitter<J> {
+    fn clone(&self) -> Self { Self { shared: self.shared.clone() } }
+}
+
+impl<J> Submitter<J> {
+    /// At most one try-lock. Every failure returns the same job and charge.
+    pub fn try_submit(&self, job: J, cost: u64, timeout: Duration) -> Result<Ticket<J>, SubmissionError<J>> {
+        let counters = &self.shared.counters;
+        let submitted = Instant::now();
+        let Some(deadline) = deadline(submitted, timeout) else {
+            counters.invalid_timeout();
+            return Err(SubmissionError::InvalidTimeout(job, cost));
+        };
+        let result = self.attempt(job, cost, submitted, deadline);
+        match &result {
+            Err(SubmissionError::Refused(rejected)) => counters.refused(rejected.reason),
+            Err(SubmissionError::Contended(..)) => counters.contended(),
+            _ => {}
+        }
+        result
+    }
+
+    /// Retry only while the admission lock is busy, for at most `wait`. The
+    /// job timeout starts here, so the wait spends part of it, and it ends a
+    /// longer wait. `cancelled` runs outside the lock after each busy attempt.
+    /// This call can sleep. Never use it on a thread that must not block.
+    pub fn submit_within<C>(&self, mut job: J, cost: u64, timeout: Duration, wait: Duration, cancelled: C)
+        -> Result<Ticket<J>, AdmissionError<J>>
+    where C: Fn(&J) -> bool {
+        let counters = &self.shared.counters;
+        let submitted = Instant::now();
+        let Some(deadline) = deadline(submitted, timeout) else {
+            counters.invalid_timeout();
+            return Err(AdmissionError::InvalidTimeout(job, cost));
+        };
+        let limit = wait.min(timeout);
+        let mut attempt: u32 = 0;
+        loop {
+            job = match self.attempt(job, cost, submitted, deadline) {
+                Ok(ticket) => return Ok(ticket),
+                Err(SubmissionError::Refused(rejected)) => {
+                    counters.refused(rejected.reason);
+                    return Err(AdmissionError::Refused(rejected));
+                }
+                Err(busy) => busy.into_job(),
+            };
+            counters.busy_attempt();
+            if cancelled(&job) {
+                counters.cancelled();
+                return Err(AdmissionError::Cancelled(job, cost));
+            }
+            let remaining = limit.saturating_sub(submitted.elapsed());
+            if !remaining.is_zero() {
+                match admission::pause(attempt) {
+                    Some(pause) => thread::sleep(pause.min(remaining)),
+                    None => thread::yield_now(),
+                }
+            }
+            // An expired job is returned instead of queued for certain disposal.
+            if remaining.is_zero() || submitted.elapsed() >= timeout {
+                counters.contended();
+                return Err(AdmissionError::TimedOut(job, cost));
+            }
+            attempt = attempt.saturating_add(1);
+        }
+    }
+
+    fn attempt(&self, job: J, cost: u64, submitted: Instant, deadline: Instant)
+        -> Result<Ticket<J>, SubmissionError<J>> {
+        let shared = &self.shared;
+        if shared.full.load(Ordering::Acquire) {
+            return Err(SubmissionError::Refused(Rejected { job, cost, reason: Refusal::Full }));
+        }
+        let Ok(mut state) = shared.state.try_lock() else {
+            return Err(SubmissionError::Contended(job, cost));
+        };
+        let queue = state.queue.snapshot();
+        let id = math::next_id(state.accepted);
+        let reason = if queue.closed || id.is_none() {
+            Some(Refusal::Closed)
+        } else if !math::has_room(queue.queued_jobs, queue.max_jobs) {
+            Some(Refusal::Full)
+        } else if !math::fits(queue.queued_cost, state.running_cost, cost, queue.max_cost) {
+            Some(Refusal::CostLimit)
+        } else { None };
+        if let Some(reason) = reason {
+            return Err(SubmissionError::Refused(Rejected { job, cost, reason }));
+        }
+        let id = id.unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let pending = Pending { id, submitted, deadline, cancel: flag.clone(), job };
+        if let Err(rejected) = state.queue.try_push(pending, cost) {
+            return Err(SubmissionError::Refused(Rejected {
+                job: rejected.job.job, cost, reason: rejected.reason,
+            }));
+        }
+        state.accepted = id;
+        if id == u64::MAX {
+            state.queue.close();
+        } else if state.queue.jobs.len() == state.queue.max_jobs {
+            shared.full.store(true, Ordering::Release);
+        }
+        drop(state);
+        if id == u64::MAX { shared.work.notify_all(); } else { shared.work.notify_one(); }
+        Ok(Ticket { shared: shared.clone(), id, flag })
+    }
+
+    pub fn snapshot(&self) -> ExecutorSnapshot { self.shared.snapshot() }
+    pub fn admission(&self) -> AdmissionCounts { self.shared.admission() }
+}
+
+fn worker<J, H>(shared: Arc<Shared<J>>, handler: Arc<H>)
+where J: Send + 'static, H: Fn(J, &JobContext<'_>) + Send + Sync + 'static {
+    while let Some((item, wait)) = shared.take() {
+        let Pending { cancel, deadline, job, .. } = item.job;
+        let context = JobContext { cancelled: &cancel, shutdown: &shared.shutdown, deadline, wait };
+        let start = Instant::now();
+        let ran = !context.is_cancelled();
+        let expired = !ran && !cancel.load(Ordering::Acquire) && !shared.shutdown.load(Ordering::Acquire);
+        if ran { (*handler)(job, &context); } else { drop(job); }
+        shared.finish(item.cost, ran, expired, start.elapsed());
+    }
+}
+
+pub struct Executor<J> {
+    shared: Arc<Shared<J>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl<J: Send + 'static> Executor<J> {
+    pub fn new<H>(config: ExecutorConfig, handler: H) -> Result<Self, StartError>
+    where H: Fn(J, &JobContext<'_>) + Send + Sync + 'static {
+        Self::start(config, handler, |shared, handler| {
+            thread::Builder::new().spawn(move || worker(shared, handler))
+        })
+    }
+
+    fn start<H, S>(config: ExecutorConfig, handler: H, mut spawn: S) -> Result<Self, StartError>
+    where H: Fn(J, &JobContext<'_>) + Send + Sync + 'static,
+        S: FnMut(Arc<Shared<J>>, Arc<H>) -> io::Result<JoinHandle<()>> {
+        if !math::worker_count(config.workers) { return Err(StartError::InvalidConfig); }
+        let queue = Queue::new(config.max_queued, config.max_cost).ok_or(StartError::InvalidConfig)?;
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                queue, running: 0, running_cost: 0, accepted: 0,
+                finished: 0, skipped: 0, expired: 0, queue_ns: 0, run_ns: 0,
+            }),
+            work: Condvar::new(), full: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false), counters: Counters::new(),
+        });
+        let handler = Arc::new(handler);
+        let mut owner = Self { shared, threads: Vec::with_capacity(config.workers) };
+        // On a partial startup failure Drop wakes and joins the started prefix.
+        for _ in 0..config.workers {
+            let handle = spawn(owner.shared.clone(), handler.clone()).map_err(|_| StartError::WorkerStart)?;
+            owner.threads.push(handle);
+        }
+        Ok(owner)
+    }
+}
+
+impl<J> Executor<J> {
+    pub fn submitter(&self) -> Submitter<J> { Submitter { shared: self.shared.clone() } }
+    pub fn snapshot(&self) -> ExecutorSnapshot { self.shared.snapshot() }
+    pub fn admission(&self) -> AdmissionCounts { self.shared.admission() }
+
+    pub fn drain(mut self) -> ExecutorSnapshot {
+        self.stop(false);
+        self.snapshot()
+    }
+
+    pub fn shutdown(mut self) -> ExecutorSnapshot {
+        self.stop(true);
+        self.snapshot()
+    }
+
+    fn stop(&mut self, cancel: bool) {
+        if self.threads.is_empty() { return; }
+        {
+            let mut state = self.shared.state.lock().unwrap();
+            self.shared.full.store(false, Ordering::Release);
+            state.queue.close();
+            if cancel { self.shared.shutdown.store(true, Ordering::Release); }
+        }
+        self.shared.work.notify_all();
+        while let Some(handle) = self.threads.pop() { handle.join().unwrap(); }
+    }
+}
+
+impl<J> Drop for Executor<J> {
+    fn drop(&mut self) { self.stop(true); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn config() -> ExecutorConfig {
+        ExecutorConfig { workers: 1, max_queued: 2, max_cost: 10 }
+    }
+
+    fn wait<F: Fn() -> bool>(ready: F) {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    // Only the fixture retries a transient try-lock refusal. Jobs are owned
+    // by the submitter throughout the retry.
+    fn admit<J>(sender: &Submitter<J>, mut job: J, cost: u64, timeout: Duration) -> Ticket<J> {
+        let start = Instant::now();
+        loop {
+            match sender.try_submit(job, cost, timeout) {
+                Ok(ticket) => return ticket,
+                Err(SubmissionError::Contended(returned, _)) => job = returned,
+                Err(_) => panic!("unexpected admission refusal"),
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn bounded_workers_and_startup_failure_join() {
+        assert!(!math::worker_count(0));
+        assert!(math::worker_count(MAX_WORKERS));
+        assert!(!math::worker_count(MAX_WORKERS + 1));
+        assert_eq!(math::next_id(u64::MAX), None);
+        assert!(math::fits(1, u64::MAX - 2, 1, u64::MAX));
+        assert!(!math::fits(1, u64::MAX - 2, 2, u64::MAX));
+        let mut settings = config();
+        settings.workers = 0;
+        assert!(matches!(Executor::<u8>::new(settings, |_, _| {}), Err(StartError::InvalidConfig)));
+        settings.workers = 2;
+        let exited = Arc::new(AtomicBool::new(false));
+        let mut started = false;
+        let result = Executor::<u8>::start(settings, |_, _| {}, |shared, handler| {
+            if started { return Err(io::ErrorKind::Other.into()); }
+            started = true;
+            let done = exited.clone();
+            thread::Builder::new().spawn(move || {
+                worker(shared, handler);
+                done.store(true, Ordering::Release);
+            })
+        });
+        assert!(matches!(result, Err(StartError::WorkerStart)));
+        assert!(exited.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn overload_returns_ownership_and_cancellation_refunds_once() {
+        let release = Arc::new(AtomicBool::new(false));
+        let gate = release.clone();
+        let entered = Arc::new(AtomicBool::new(false));
+        let begun = entered.clone();
+        let workers = Executor::new(config(), move |job: String, context| {
+            assert_eq!(job.as_str(), "active");
+            begun.store(true, Ordering::Release);
+            wait(|| gate.load(Ordering::Acquire));
+            assert!(context.is_cancelled());
+        }).unwrap();
+        let sender = workers.submitter();
+        let duration = Duration::from_secs(30);
+        let active = admit(&sender, String::from("active"), 7, duration);
+        wait(|| entered.load(Ordering::Acquire));
+        let guard = workers.shared.state.lock().unwrap();
+        assert!(matches!(sender.try_submit(String::from("busy"), 1, duration),
+            Err(SubmissionError::Contended(_, 1))));
+        drop(guard);
+        assert!(matches!(sender.try_submit(String::from("cost"), 4, duration),
+            Err(SubmissionError::Refused(Rejected { reason: Refusal::CostLimit, .. }))));
+        let pending = admit(&sender, String::from("pending"), 3, duration);
+        let expiring = admit(&sender, String::from("expired"), 0, Duration::from_millis(2));
+        match sender.try_submit(String::from("retry"), 0, duration) {
+            Err(SubmissionError::Refused(rejected)) => {
+                assert_eq!(rejected.reason, Refusal::Full);
+                assert_eq!(rejected.job.as_str(), "retry");
+            }
+            _ => panic!("full queue accepted a job"),
+        }
+        assert_eq!(pending.cancel().unwrap().as_str(), "pending");
+        assert!(active.cancel().is_none());
+        assert_eq!(sender.snapshot().running_cost, 7);
+        assert_eq!(sender.snapshot().queued_cost, 0);
+        thread::sleep(Duration::from_millis(5));
+        release.store(true, Ordering::Release);
+        let done = workers.drain();
+        assert_eq!(done.accepted, 3);
+        assert_eq!(done.refused, 3);
+        assert_eq!(done.finished, 1);
+        assert_eq!(done.skipped, 2);
+        assert_eq!(done.queued + done.running, 0);
+        assert_eq!(done.running_cost + done.queued_cost, 0);
+        assert!(done.queue_ns > 0 && done.run_ns > 0);
+        let counts = sender.admission();
+        assert_eq!((counts.contended, counts.cost_limit, counts.full), (1, 1, 1));
+        assert_eq!((counts.busy_attempts, counts.expired), (0, 1));
+        assert!(expiring.cancel().is_none());
+        assert!(matches!(sender.try_submit(String::from("closed"), 1, duration),
+            Err(SubmissionError::Refused(Rejected { reason: Refusal::Closed, .. }))));
+    }
+
+    #[test]
+    fn full_refusal_preserves_ownership_and_recovers_on_cancel_pop_and_close() {
+        let stage = Arc::new(AtomicUsize::new(0));
+        let observed = stage.clone();
+        let settings = ExecutorConfig { workers: 1, max_queued: 1, max_cost: 10 };
+        let pool = Executor::new(settings, move |job: usize, _| {
+            assert_eq!(observed.fetch_add(1, Ordering::AcqRel), job * 2);
+            if job < 2 { wait(|| observed.load(Ordering::Acquire) == job * 2 + 2); }
+        }).unwrap();
+        let sender = pool.submitter();
+        let timeout = Duration::from_secs(30);
+        drop(admit(&sender, 0, 3, timeout));
+        wait(|| stage.load(Ordering::Acquire) == 1);
+        let queued = admit(&sender, 10, 7, timeout);
+        let startup_retries = sender.snapshot().refused;
+        // The published full state is sufficient for refusal even with the
+        // queue lock held. Invalid timeout still takes precedence.
+        let guard = pool.shared.state.lock().unwrap();
+        assert!(matches!(sender.try_submit(11, 99, Duration::ZERO),
+            Err(SubmissionError::InvalidTimeout(11, 99))));
+        for job in 12..44 {
+            match sender.try_submit(job, 99, timeout) {
+                Err(SubmissionError::Refused(rejected)) => {
+                    assert_eq!(rejected.reason, Refusal::Full);
+                    assert_eq!(rejected.cost, 99);
+                    assert_eq!(rejected.job, job);
+                }
+                _ => panic!("a full queue should not require a lock retry"),
+            }
+        }
+        drop(guard);
+        assert_eq!(queued.cancel(), Some(10));
+        assert!(matches!(sender.try_submit(11, 8, timeout),
+            Err(SubmissionError::Refused(Rejected { reason: Refusal::CostLimit, .. }))));
+        drop(admit(&sender, 1, 7, timeout));
+        stage.store(2, Ordering::Release);
+        wait(|| stage.load(Ordering::Acquire) == 3);
+        drop(admit(&sender, 2, 3, timeout));
+        let closer = thread::spawn(move || pool.drain());
+        wait(|| sender.snapshot().closed);
+        assert!(matches!(sender.try_submit(12, 0, timeout),
+            Err(SubmissionError::Refused(Rejected { reason: Refusal::Closed, .. }))));
+        stage.store(4, Ordering::Release);
+        let end = closer.join().unwrap();
+        assert_eq!(stage.load(Ordering::Acquire), 5);
+        assert_eq!(end.finished, 3);
+        assert_eq!(end.skipped, 1);
+        assert_eq!(end.accepted, 4);
+        assert_eq!(end.refused, startup_retries + 35);
+        assert_eq!(end.running_cost + end.queued_cost, 0);
+    }
+
+    #[test]
+    fn a_bounded_wait_outlasts_a_busy_lock_and_runs_the_job_once() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let count = runs.clone();
+        let held = Duration::from_millis(20);
+        let pool = Executor::new(config(), move |job: usize, context| {
+            assert_eq!(job, 7);
+            assert!(context.queue_time() >= held);
+            count.fetch_add(1, Ordering::AcqRel);
+        }).unwrap();
+        let sender = pool.submitter();
+        let locked = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let holder = &pool.shared.state;
+            let locked = &locked;
+            scope.spawn(move || {
+                let guard = holder.lock().unwrap();
+                locked.store(true, Ordering::Release);
+                thread::sleep(held * 2);
+                drop(guard);
+            });
+            wait(|| locked.load(Ordering::Acquire));
+            let second = Duration::from_secs(1);
+            assert!(sender.submit_within(7, 1, second * 30, second * 10, |_| false).is_ok());
+        });
+        let counts = sender.admission();
+        let done = pool.drain();
+        assert_eq!(runs.load(Ordering::Acquire), 1);
+        assert_eq!((done.accepted, done.finished, done.refused), (1, 1, 0));
+        assert!(counts.busy_attempts > 8);
+        assert_eq!(counts.contended, 0);
+    }
+
+    #[test]
+    fn a_bounded_wait_ends_on_its_limit_the_job_timeout_and_the_callers_check() {
+        let pool = Executor::new(config(), |_: String, _| panic!("no job was admitted")).unwrap();
+        let sender = pool.submitter();
+        let second = Duration::from_secs(1);
+        let short = Duration::from_millis(5);
+        let guard = pool.shared.state.lock().unwrap();
+        // The second case has a longer wait than the job itself may take.
+        for (timeout, limit) in [(second * 30, short), (short, second * 30)] {
+            let start = Instant::now();
+            match sender.submit_within(String::from("late"), 3, timeout, limit, |_| false) {
+                Err(AdmissionError::TimedOut(job, 3)) => assert_eq!(job.as_str(), "late"),
+                _ => panic!("a busy lock admitted or refused the job"),
+            }
+            assert!(start.elapsed() >= short && start.elapsed() < second * 10);
+        }
+        let before = pool.shared.counters.read(0).busy_attempts;
+        assert!(matches!(sender.submit_within(String::from("once"), 3, second, Duration::ZERO, |_| false),
+            Err(AdmissionError::TimedOut(_, 3))));
+        assert_eq!(pool.shared.counters.read(0).busy_attempts, before + 1);
+        let checks = AtomicUsize::new(0);
+        let result = sender.submit_within(String::from("gone"), 3, second * 30, second * 30, |job| {
+            assert_eq!(job.as_str(), "gone");
+            checks.fetch_add(1, Ordering::Relaxed) == 2
+        });
+        assert!(matches!(&result, Err(AdmissionError::Cancelled(_, 3))));
+        assert_eq!(result.err().unwrap().into_job().as_str(), "gone");
+        assert_eq!(checks.load(Ordering::Relaxed), 3);
+        drop(guard);
+        let counts = sender.admission();
+        assert_eq!((counts.contended, counts.cancelled), (3, 1));
+        let done = pool.drain();
+        assert_eq!((done.accepted, done.refused), (0, 4));
+    }
+
+    #[test]
+    fn a_bounded_wait_never_retries_a_refusal_and_causes_stay_apart() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let begun = entered.clone();
+        let gate = release.clone();
+        let settings = ExecutorConfig { workers: 1, max_queued: 1, max_cost: 10 };
+        let pool = Executor::new(settings, move |job: u8, _| {
+            assert_eq!(job, 0);
+            begun.store(true, Ordering::Release);
+            wait(|| gate.load(Ordering::Acquire));
+        }).unwrap();
+        let sender = pool.submitter();
+        let long = Duration::from_secs(30);
+        let offer = |job, cost, timeout| sender.submit_within(job, cost, timeout, long, |_| panic!("no retry"));
+        assert!(sender.submit_within(0, 5, long, long, |_| false).is_ok());
+        wait(|| entered.load(Ordering::Acquire));
+        // The idle worker has left the lock, so every offer gets one attempt.
+        assert!(matches!(offer(1, 6, long),
+            Err(AdmissionError::Refused(Rejected { job: 1, cost: 6, reason: Refusal::CostLimit }))));
+        assert!(matches!(offer(1, 1, Duration::ZERO), Err(AdmissionError::InvalidTimeout(1, 1))));
+        assert!(offer(2, 5, Duration::from_millis(1)).is_ok());
+        // A published full queue is refused without the lock.
+        let guard = pool.shared.state.lock().unwrap();
+        assert!(matches!(offer(3, 1, long),
+            Err(AdmissionError::Refused(Rejected { job: 3, reason: Refusal::Full, .. }))));
+        drop(guard);
+        thread::sleep(Duration::from_millis(5));
+        release.store(true, Ordering::Release);
+        let done = pool.drain();
+        assert!(matches!(offer(4, 1, long),
+            Err(AdmissionError::Refused(Rejected { job: 4, reason: Refusal::Closed, .. }))));
+        let counts = sender.admission();
+        assert_eq!((counts.full, counts.cost_limit, counts.closed), (1, 1, 1));
+        assert_eq!((counts.contended, counts.cancelled, counts.invalid_timeout), (0, 0, 1));
+        assert_eq!(counts.expired, 1);
+        assert_eq!((done.accepted, done.finished, done.skipped, done.refused), (2, 1, 1, 3));
+        assert_eq!(sender.snapshot().refused, 4);
+    }
+
+    #[test]
+    fn cooperative_shutdown_skips_pending_and_joins() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let started = entered.clone();
+        let workers = Executor::new(config(), move |job: u8, context| {
+            assert_eq!(job, 1);
+            started.store(true, Ordering::Release);
+            wait(|| context.is_cancelled());
+        }).unwrap();
+        let sender = workers.submitter();
+        let timeout = Duration::from_secs(30);
+        drop(admit(&sender, 1, 5, timeout));
+        wait(|| entered.load(Ordering::Acquire));
+        drop(admit(&sender, 2, 5, timeout));
+        let done = workers.shutdown();
+        assert!(done.closed);
+        assert_eq!(done.finished, 1);
+        assert_eq!(done.skipped, 1);
+        assert_eq!(sender.admission().expired, 0);
+        assert_eq!(done.running_cost + done.queued_cost, 0);
+    }
+
+    #[test]
+    fn disconnect_racing_dispatch_has_only_one_owner() {
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let count = delivered.clone();
+        let workers = Executor::new(ExecutorConfig { workers: 4, max_queued: 256, max_cost: 256 },
+            move |disconnected: bool, context| {
+                if disconnected || context.is_cancelled() { return; }
+                count.fetch_add(1, Ordering::Relaxed);
+            }).unwrap();
+        let sender = workers.submitter();
+        assert!(matches!(sender.try_submit(false, 1, Duration::ZERO),
+            Err(SubmissionError::InvalidTimeout(false, 1))));
+        let timeout = Duration::from_secs(30);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                let producer = sender.clone();
+                scope.spawn(move || {
+                    for _ in 0..32 {
+                        drop(admit(&producer, false, 1, timeout));
+                        if let Some(job) = admit(&producer, true, 1, timeout).cancel() { assert!(job); }
+                    }
+                });
+            }
+        });
+        let done = workers.drain();
+        assert_eq!(done.accepted, 256);
+        assert_eq!(done.finished + done.skipped, done.accepted);
+        assert_eq!(delivered.load(Ordering::Relaxed), 128);
+        assert_eq!(done.queued + done.running, 0);
+    }
+}

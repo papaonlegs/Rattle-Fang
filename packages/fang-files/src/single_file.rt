@@ -1,0 +1,36 @@
+//! Strict one-file application profile shared by both HTTP adapters.
+//! The HTTP parser supplies already delimited fields. No name selects a path.
+use crate::Error;
+
+const PART_HEADER: usize = 1024;
+
+pub struct SingleFile { boundary: usize }
+
+impl SingleFile {
+    /// Require exactly one Content-Type field at the HTTP boundary.
+    pub fn new(field: &[u8]) -> Result<Self, Error> {
+        let value = field.strip_prefix(b"multipart/form-data; boundary=").ok_or(Error::Invalid)?;
+        if value.is_empty() || value.len() > 70 ||
+            !value.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_') {
+            return Err(Error::Invalid);
+        }
+        Ok(Self { boundary: value.len() })
+    }
+
+    /// Check the original part header block without its terminating CRLF pair.
+    pub fn check(&self, headers: &[u8]) -> Result<(), Error> {
+        // Count the opening delimiter, its CRLF and the final CRLF pair.
+        if headers.len() > PART_HEADER - self.boundary - 8 { return Err(Error::Invalid); }
+        let prefix = b"Content-Disposition: form-data; name=\"file\"; filename=\"";
+        let rest = headers.strip_prefix(prefix).ok_or(Error::Invalid)?;
+        let end = rest.iter().position(|b| *b == b'"').ok_or(Error::Invalid)?;
+        if end == 0 || end > 256 || !rest[..end].iter().all(|b| *b >= 32 && *b <= 126 && *b != b'\\') {
+            return Err(Error::Invalid);
+        }
+        let tail = &rest[end + 1..];
+        if !tail.is_empty() && tail != b"\r\nContent-Type: application/octet-stream" {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+}

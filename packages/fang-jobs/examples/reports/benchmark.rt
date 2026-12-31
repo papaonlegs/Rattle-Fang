@@ -1,0 +1,165 @@
+#![dialect(Rust)]
+
+//! Single-host SQLite contention fixture. Use a fresh file for each run.
+mod eligibility;
+
+use fang_jobs::Config;
+use fang_jobs_sqlite::{claim, enqueue, install, renew, Error};
+use fang_sqlite::{Connection, Transaction, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const JOBS: usize = 1024;
+const CONFIG: Config = Config { capacity: JOBS as i64, lease_seconds: 3600, max_attempts: 2 };
+
+const RETRY_US: u64 = 250;
+
+struct Busy {
+    begin: usize,
+    operation: usize,
+    commit: usize,
+}
+
+struct Samples {
+    claims: Vec<u128>,
+    renewals: Vec<u128>,
+    busy: Busy,
+}
+
+impl Samples {
+    fn new() -> Self {
+        Self {
+            claims: Vec::new(), renewals: Vec::new(),
+            busy: Busy { begin: 0, operation: 0, commit: 0 },
+        }
+    }
+}
+
+// The callbacks here only mutate this SQLite transaction. Never publish
+// their result or repeat an external action while a commit is outstanding.
+fn transact<T: Drop, F: Fn(&mut Transaction<'_>) -> Result<T, Error>>(
+    db: &mut Connection, busy: &mut Busy, operation: F,
+) -> T {
+    let start = Instant::now();
+    loop {
+        match db.transaction() {
+            Err(fang_sqlite::Error::Busy) => busy.begin += 1,
+            Err(error) => panic!("SQLite begin failed {:?}", error),
+            Ok(mut tx) => match operation(&mut tx) {
+                Err(Error::Storage(fang_sqlite::Error::Busy)) => {
+                    tx.rollback().expect("SQLite rollback after busy operation failed");
+                    busy.operation += 1;
+                }
+                Err(error) => panic!("SQLite operation failed {:?}", error),
+                Ok(value) => match tx.commit() {
+                    Ok(()) => return value,
+                    // SQLite BUSY leaves the write uncommitted. The consuming
+                    // guard rolls it back on drop before returning the error.
+                    // A poisoned or still-active connection rejects the next BEGIN.
+                    Err(fang_sqlite::Error::Busy) => busy.commit += 1,
+                    Err(error) => panic!("SQLite commit failed {:?}", error),
+                },
+            },
+        }
+        if start.elapsed().as_secs() >= 30 {
+            panic!("SQLite contention timeout begin={} operation={} commit={}",
+                busy.begin, busy.operation, busy.commit);
+        }
+        // Outside the transaction. Include every retry in the caller's timer.
+        thread::sleep(Duration::from_micros(RETRY_US));
+    }
+}
+
+fn run(mut db: Connection, id: i64, count: usize, eligible: bool, mixed: bool) -> Samples {
+    let mut samples = Samples::new();
+    for step in 0..count {
+        // Each request models a ready worker. Balance demand even with one connection.
+        let platform = if mixed && (step + id as usize) % 2 == 1 { "linux" } else { "windows" };
+        let start = Instant::now();
+        let lease = transact(&mut db, &mut samples.busy, |tx| {
+            if eligible { eligibility::take(tx, id, platform) } else { claim(tx, id) }
+        }).unwrap();
+        samples.claims.push(start.elapsed().as_nanos());
+        let start = Instant::now();
+        transact(&mut db, &mut samples.busy, |tx| renew(tx, lease.attempt));
+        samples.renewals.push(start.elapsed().as_nanos());
+    }
+    samples
+}
+
+fn p99(samples: &mut Vec<u128>) -> u128 {
+    assert_eq!(samples.len(), JOBS);
+    samples.sort_unstable_by(|a, b| a.cmp(b));
+    samples[(99 * JOBS + 99) / 100 - 1]
+}
+
+fn main() {
+    let path = std::env::args().nth(1).unwrap();
+    let workers = std::env::args().nth(2).unwrap().parse::<usize>().unwrap();
+    assert!(workers == 1 || workers == 4 || workers == 16);
+    let mode = std::env::args().nth(3).unwrap_or_else(|| String::from("fifo"));
+    let queue = std::env::args().nth(4).unwrap_or_else(|| String::from("homogeneous"));
+    assert!(mode == "fifo" || mode == "eligible");
+    assert!(queue == "homogeneous" || queue == "mixed");
+    let eligible = mode == "eligible";
+    let mixed = queue == "mixed";
+    let mut db = Connection::file(&path, 0).unwrap();
+    let mut tx = db.transaction().unwrap();
+    eligibility::create(&mut tx).unwrap();
+    install(&mut tx, CONFIG).unwrap();
+    for index in 0..JOBS {
+        let id = enqueue(&mut tx, &[1; 64]).unwrap();
+        let platform = if mixed && index % 2 == 1 { "linux" } else { "windows" };
+        eligibility::attach(&mut tx, id, platform).unwrap();
+    }
+    tx.commit().unwrap();
+
+    let ready = AtomicUsize::new(0);
+    let mut all = Samples::new();
+    let elapsed = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for index in 0..workers {
+            let connection = Connection::file(&path, 0).unwrap();
+            let gate = &ready;
+            handles.push(scope.spawn(move || {
+                gate.fetch_add(1, Ordering::SeqCst);
+                while gate.load(Ordering::SeqCst) <= workers { thread::yield_now(); }
+                run(connection, index as i64 + 1, JOBS / workers, eligible, mixed)
+            }));
+        }
+        while ready.load(Ordering::SeqCst) < workers { thread::yield_now(); }
+        let start = Instant::now();
+        ready.fetch_add(1, Ordering::SeqCst);
+        for handle in handles {
+            let result = handle.join().unwrap();
+            all.busy.begin += result.busy.begin;
+            all.busy.operation += result.busy.operation;
+            all.busy.commit += result.busy.commit;
+            all.claims.extend_from_slice(&result.claims);
+            all.renewals.extend_from_slice(&result.renewals);
+        }
+        start.elapsed().as_nanos()
+    });
+
+    // Validate the committed population outside the timed interval. A missed
+    // or repeated lease cannot count as a successful throughput sample.
+    assert_eq!(db.query("SELECT count(*) FROM fang_jobs WHERE state='leased' AND attempt=1", &[]).unwrap(),
+        vec![vec![Value::Integer(JOBS as i64)]]);
+    db.execute("UPDATE fang_jobs SET deadline=unixepoch() WHERE state='leased'", &[]).unwrap();
+    drop(db);
+    let start = Instant::now();
+    let mut db = Connection::file(&path, 0).unwrap();
+    let mut tx = db.transaction().unwrap();
+    assert_eq!(install(&mut tx, CONFIG), Ok(JOBS as i64));
+    tx.commit().unwrap();
+    let recovery = start.elapsed().as_nanos();
+
+    println!("mode={} queue={} payload_bytes=64", mode, queue);
+    println!("workers={} jobs={} elapsed_ns={} claims_per_second={} busy_begin={}",
+        workers, JOBS, elapsed, JOBS as u128 * 1_000_000_000 / elapsed, all.busy.begin);
+    println!("busy_operation={} busy_commit={} retry_us={} claims={} renewals={}",
+        all.busy.operation, all.busy.commit, RETRY_US, all.claims.len(), all.renewals.len());
+    println!("claim_p99_ns={} renew_p99_ns={} recovery_ns={}",
+        p99(&mut all.claims), p99(&mut all.renewals), recovery);
+}

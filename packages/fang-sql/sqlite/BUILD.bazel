@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "fang_sql_sqlite",
+    deps = ["@fang_sql//:fang_sql", "@fang_sqlite//:fang_sqlite", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)

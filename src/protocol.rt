@@ -1,20 +1,28 @@
+mod binary_headers;
+pub use self::binary_headers::BinaryHeaders;
 mod chunk_data;
 mod edges;
 mod framing;
 mod head_lines;
+#[cfg(test)]
+mod header_tests;
 mod line_bytes;
 mod multipart;
+mod ranges;
 mod unsigned;
+mod validators;
 mod whitespace;
 
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
+pub use self::multipart::{MultipartEvent, MultipartStream, MultipartStreamError};
+pub use self::ranges::ByteRange;
 
-use self::edges::{ows, split_once};
+use self::edges::split_once;
 use self::framing::{Coding, Field, Fields, Name, Verdict};
 use self::head_lines::{Lines, Step};
 use self::line_bytes::{field_value, token};
 use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonLimits, JsonObject, JsonRecordError,
-    JsonText, JsonTree, RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
+    JsonIndexError, JsonText, JsonTree, RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
 use crate::{BodyReader, MAX_STREAM_LIMIT};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -23,6 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use self::whitespace::ows;
 pub(crate) use self::whitespace::trim_ows;
 pub(super) use self::head_lines::LINE_LIMIT;
 pub(crate) use self::unsigned::parse_u64;
@@ -274,6 +283,15 @@ impl Request {
         JsonTree::parse_with_limits(self.body(), limits).map_err(|_| unreadable())
     }
 
+    /// Index an admitted request without retrying rejected input. A valid
+    /// document over 8,192 values returns IndexFull, never a partial tree.
+    pub fn indexed_json(&self, limits: JsonLimits) -> Result<JsonTree<'_>, JsonIndexError> {
+        if !self.has_media_type(b"application/json") {
+            return Err(JsonIndexError::Document(JsonError::MediaType));
+        }
+        JsonTree::checked_index(self.body(), limits)
+    }
+
     fn has_media_type(&self, expected: &[u8]) -> bool {
         let mut found = false;
         for (name, value) in &self.headers {
@@ -292,14 +310,48 @@ impl Request {
         decode_pairs(self.body()).ok_or(INVALID_FORM)
     }
 
+    fn multipart_boundary(&self) -> Result<Vec<u8>, MultipartError> {
+        let Ok(Some(value)) = self.unique_header(b"Content-Type") else { return Err(MultipartError::MediaType); };
+        multipart::boundary(value).ok_or(MultipartError::MediaType)
+    }
+
     /// Copy the ordered parts of a `multipart/form-data` body into memory within `limits`.
     /// Any failure discards every part. Filenames are display text, not paths.
     pub fn multipart(&self, limits: &MultipartLimits) -> Result<Vec<MultipartPart>, MultipartError> {
-        let types = self.header_values(b"Content-Type");
-        if types.len() != 1 { return Err(MultipartError::MediaType); }
-        let boundary = multipart::boundary(types[0]).ok_or(MultipartError::MediaType)?;
+        let boundary = self.multipart_boundary()?;
         multipart::assemble(&boundary, self.body(), limits)
     }
+
+    /// Parse the same media type and copy the limits. Supply body chunks to
+    /// `push` and call `finish` only after a successful end of input.
+    pub fn multipart_stream(&self, limits: &MultipartLimits) -> Result<MultipartStream, MultipartError> {
+        Ok(MultipartStream::new(&self.multipart_boundary()?, limits))
+    }
+
+    /// Borrow the first matching value in wire order, including an empty value.
+    /// Names ignore ASCII case. Use `unique_header` for singleton fields.
+    pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
+        for (field, value) in &self.headers {
+            if field.eq_ignore_ascii_case(name) { return Some(value.as_slice()); }
+        }
+        None
+    }
+
+    /// Borrow one value without splitting comma lists. Absence is Ok(None).
+    /// A second occurrence is an error even when both values are identical.
+    pub fn unique_header(&self, name: &[u8]) -> Result<Option<&[u8]>, RequestError> {
+        let mut found = None;
+        for (field, value) in &self.headers {
+            if field.eq_ignore_ascii_case(name) {
+                if found.is_some() { return Err("repeated header"); }
+                found = Some(value.as_slice());
+            }
+        }
+        Ok(found)
+    }
+
+    /// True for any matching field, including empty and repeated fields.
+    pub fn has_header(&self, name: &[u8]) -> bool { self.header(name).is_some() }
 
     /// Borrow each matching field in wire order, without splitting comma lists.
     pub fn header_values<'a>(&'a self, name: &[u8]) -> Vec<&'a [u8]> {
@@ -308,6 +360,40 @@ impl Request {
             if field.eq_ignore_ascii_case(name) { values.push(value.as_slice()); }
         }
         values
+    }
+
+    /// Test an explicit selected representation's If-None-Match condition.
+    ///
+    /// Call only after selecting an existing representation and evaluating any
+    /// earlier applicable preconditions. For GET and HEAD, a valid matching list
+    /// or sole wildcard returns true; absent, nonmatching, malformed and unsupported
+    /// fields return false. Other methods return false without evaluating the condition.
+    /// The application supplies the current printable-ASCII entity tag, with
+    /// its quotes and optional weak marker. An invalid tag returns a fixed error.
+    /// This read-only query neither sets metadata nor chooses a response status.
+    /// It does not evaluate other conditional fields or Range.
+    pub fn matches_if_none_match(&self, entity_tag: &[u8]) -> Result<bool, RequestError> {
+        let method = self.method();
+        if method != b"GET" && method != b"HEAD" { return Ok(false); }
+        let current = validators::parse_entity_tag(entity_tag).ok_or("invalid entity tag")?;
+        let mut condition = validators::IfNoneMatch::new(current);
+        for (field, value) in &self.headers {
+            if field.eq_ignore_ascii_case(b"If-None-Match") {
+                condition.observe(value.as_slice());
+            }
+        }
+        Ok(condition.decision() == validators::MatchDecision::Matched)
+    }
+
+    /// Select a single GET byte range after applying earlier preconditions,
+    /// including If-None-Match. Supply the complete length and the quoted
+    /// strong ASCII entity tag of the same immutable representation.
+    /// If-Range accepts only that strong tag (up to 256 bytes). HEAD and
+    /// malformed, duplicate or unsupported conditions select the full bytes.
+    /// This opt-in query does not read data or modify response metadata.
+    pub fn byte_range(&self, length: u64, strong_etag: &[u8]) -> ByteRange {
+        if self.method() != b"GET" { return ByteRange::Full; }
+        ranges::select(&self.headers, length, strong_etag)
     }
 
     /// Borrow at most 64 ordered name and value pairs from all `Cookie` fields.
@@ -446,8 +532,11 @@ pub enum Status {
     /// Send `205 Reset Content` with no payload. A non-HEAD response carries
     /// `Content-Length: 0`; a HEAD response omits the length.
     ResetContent,
+    /// Send 206 for a selected representation. Set Content-Range explicitly.
+    PartialContent,
     /// Send `304 Not Modified` without a payload or content length. Fang does not
-    /// evaluate conditional request fields; the application decides when to send it.
+    /// automatically evaluate conditional fields; the application can query
+    /// `Request::matches_if_none_match` and decide when to send it.
     NotModified,
     /// Send `400 Bad Request`.
     BadRequest,
@@ -550,7 +639,7 @@ pub enum Redirect {
     PermanentRedirect,
 }
 
-pub(super) type Producer = Box<dyn Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static>;
+pub(super) type Producer = Box<dyn crate::stream::Produce + Send + Sync + 'static>;
 
 /// An owned response draft with a buffered body or a deferred synchronous producer.
 pub struct Response {
@@ -562,6 +651,7 @@ pub struct Response {
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     header_bytes: usize,
     http2_trailers: Option<Box<Http2Trailers>>,
+    selected_length: Option<u32>,
 }
 
 // The same CORS emission path targets either a synchronous response or
@@ -584,15 +674,64 @@ impl PolicyFieldSink for ResponsePolicy<'_> {
     fn policy_vary(&mut self, name: &[u8]) -> Result<(), RequestError> { self.response.vary(name) }
 }
 
+/// Fixed by the winning completion route, never supplied by a producer.
+#[derive(Clone, Copy)]
+pub enum CompletionChallenge { Bearer, Token }
+
+const COOKIE_ATTRIBUTES: &[u8] = b"; Path=/; Secure; HttpOnly; SameSite=Lax";
+
 // No status, body, request, callbacks or destination. Captured only after
 // the issuer has reserved the logical initialized metadata/wire allowance.
 pub(super) struct CompletionFields {
+    pub(super) challenge: CompletionChallenge,
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     bytes: usize,
 }
 
 impl CompletionFields {
-    pub(super) fn new() -> Self { Self { headers: Vec::new(), bytes: 0 } }
+    pub(super) fn new() -> Self {
+        Self { challenge: CompletionChallenge::Bearer, headers: Vec::new(), bytes: 0 }
+    }
+
+    pub(super) fn registered(challenge: CompletionChallenge, headers: &[(&[u8], &[u8])])
+        -> Result<Self, RequestError> {
+        let mut policy = Self::new();
+        policy.challenge = challenge;
+        for &(name, value) in headers {
+            if completion_reserved(name) { return Err(INVALID_METADATA); }
+            policy.policy_field(name, value)?;
+        }
+        Ok(policy)
+    }
+
+    pub(super) fn apply<S: PolicyFieldSink>(&self, target: &mut S) -> Result<(), ApplicationError> {
+        for (name, value) in &self.headers {
+            target.policy_field(name, value).map_err(|_| ApplicationError::Internal)?;
+        }
+        Ok(())
+    }
+
+    fn challenge_value(&self) -> &'static [u8] {
+        match self.challenge {
+            CompletionChallenge::Bearer => b"Bearer",
+            CompletionChallenge::Token => b"Token",
+        }
+    }
+
+    // Run after the last post-handler, before accepting an early response.
+    // Response::add_header already excludes duplicate field names.
+    pub(super) fn check_early(&self, response: &mut Response) -> Result<(), ApplicationError> {
+        if response.reason != b"401 Unauthorized" { return Ok(()); }
+        let name = b"WWW-Authenticate";
+        let value = self.challenge_value();
+        for (field, current) in &response.headers {
+            if field.eq_ignore_ascii_case(name) {
+                if current.eq_ignore_ascii_case(value) { return Ok(()); }
+                return Err(ApplicationError::Internal);
+            }
+        }
+        response.add_header(name, value).map_err(|_| ApplicationError::Internal)
+    }
 
     fn fits(&self, fields: usize, bytes: usize, name: &[u8], value: &[u8]) -> bool {
         let Some(cost) = name.len().checked_add(value.len()).and_then(|n| n.checked_add(4)) else { return false; };
@@ -645,18 +784,35 @@ impl Response {
 
     // Only the producer's actual final typed status creates a response.
     // Other can alias named statuses, so this first profile accepts named
-    // statuses only. 401 always gets the one fixed Bearer challenge.
+    // statuses only. A 401 gets exactly the selected route's challenge.
     pub(super) fn completion_start(status: Status, policy: &CompletionFields) -> Option<Self> {
         if matches!(&status, Status::Other(_)) { return None; }
         let challenge = matches!(&status, Status::Unauthorized);
         let mut response = Self::new(status, Vec::new())?;
         if challenge {
             let name = b"WWW-Authenticate";
-            let value = b"Bearer";
+            let value = policy.challenge_value();
             if !policy.fits(0, 0, name, value) { return None; }
             response.add_header(name, value).ok()?;
         }
         Some(response)
+    }
+
+    pub(super) fn completion_redirect(policy: &CompletionFields, location: &[u8]) -> Option<Self> {
+        if !policy.fits(0, 0, b"Location", location) { return None; }
+        Self::redirect_with(Redirect::SeeOther, location)
+    }
+
+    pub(super) fn completion_cookie(&mut self, policy: &CompletionFields, name: &[u8], value: &[u8])
+        -> Result<(), RequestError> {
+        // Count the exact initialized Set-Cookie line, including separators,
+        // before passing any bytes to the ordinary validated cookie writer.
+        let cost = b"Set-Cookie: =\r\n".len() + COOKIE_ATTRIBUTES.len();
+        let Some(cost) = cost.checked_add(name.len()).and_then(|n| n.checked_add(value.len()))
+            else { return Err(INVALID_METADATA) };
+        if !crate::pool::completion_metadata_fits(self.headers.len(), self.header_bytes,
+            policy.headers.len(), policy.bytes, cost) { return Err(INVALID_METADATA); }
+        self.set_cookie(name, value)
     }
 
     pub(super) fn completion_body_len(&self) -> usize { self.body.len() }
@@ -690,7 +846,8 @@ impl Response {
     }
 
     pub(super) fn completion_header(&mut self, policy: &CompletionFields, name: &[u8], value: &[u8]) -> Result<(), RequestError> {
-        if completion_reserved(name) || !policy.fits(self.headers.len(), self.header_bytes, name, value) {
+        if completion_reserved(name) || !policy.fits(self.headers.len(), self.header_bytes, name, value)
+            || policy.headers.iter().any(|(field, _)| field.eq_ignore_ascii_case(name)) {
             return Err(INVALID_METADATA);
         }
         self.add_header(name, value)
@@ -765,20 +922,32 @@ impl Response {
         Ok(response)
     }
 
-    /// Create a terminal 200 response. On HTTP/1.1 the worker calls the producer
-    /// after writing the final head. HEAD never calls it; other HTTP/1.0 requests
-    /// receive a fixed 500 instead. Returning an error closes the connection
-    /// without a final chunk or another status. Panicking aborts the process.
+    /// Create a terminal 200 response. After writing the HTTP/1.1 head the
+    /// worker consumes the producer once. HEAD, a discarded draft or a failed
+    /// head write drops it without calling it. HTTP/1.0 GET receives a fixed
+    /// 500. Returning an error closes the connection without a final chunk
+    /// or another status. Panicking aborts the process.
     pub fn stream<F>(producer: F) -> Self
-    where F: Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
+    where F: FnOnce(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
         let mut response = Self::empty_headers(b"200 OK", Vec::new());
-        response.producer = Some(Box::new(producer));
+        response.producer = Some(crate::stream::task(crate::StreamOptions::default(), producer));
         response
+    }
+
+    /// Select a payload-bearing status and optional exact wire length and deadlines.
+    /// This uses the same terminal HTTP/1.1 exchange as stream(). HEAD suppresses
+    /// production and may advertise a declared length. No range selection is implied.
+    pub fn stream_with<F>(status: Status, options: crate::StreamOptions, producer: F) -> Result<Self, RequestError>
+    where F: FnOnce(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
+        if status.forbids_content() || !options.valid() { return Err("invalid stream metadata"); }
+        let mut response = Self::new(status, Vec::new()).ok_or("invalid stream status")?;
+        response.producer = Some(crate::stream::task(options, producer));
+        Ok(response)
     }
 
     /// Create a stream with the SSE media type. Use `send_data` for UTF-8 events.
     pub fn sse<F>(producer: F) -> Self
-    where F: Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
+    where F: FnOnce(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
         let mut response = Self::stream(producer);
         response.insert(b"Content-Type", b"text/event-stream".to_vec());
         response
@@ -811,6 +980,24 @@ impl Response {
         Ok(response)
     }
 
+    /// Declare the length of the equivalent buffered GET for an empty 200 or
+    /// 206 HEAD draft, without loading its bytes. Applies once up to 64 MiB.
+    /// Other methods always frame the actual body. Replacing it clears this hint.
+    pub fn head_length(&mut self, bytes: usize) -> Result<(), RequestError> {
+        if bytes > MAX_BODY_LIMIT || self.selected_length.is_some() || !self.body.is_empty()
+            || (self.reason != b"200 OK" && self.reason != b"206 Partial Content")
+            || self.producer.is_some() || self.upgrade.is_some() || self.deferred.is_some()
+            || self.http2_trailers.is_some() {
+            return Err("invalid HEAD length");
+        }
+        self.selected_length = Some(bytes as u32);
+        Ok(())
+    }
+
+    pub(super) fn selected_length(&self) -> Option<usize> {
+        self.selected_length.map(|bytes| bytes as usize)
+    }
+
     /// Replace the body without changing status or headers. On rejection the draft is unchanged.
     /// Existing metadata, including a JSON content type, is not revalidated.
     pub fn set_body(&mut self, body: Vec<u8>) -> Result<(), RequestError> {
@@ -818,6 +1005,7 @@ impl Response {
             return Err("invalid response body");
         }
         self.body = body;
+        self.selected_length = None;
         self.producer = None;
         Ok(())
     }
@@ -863,6 +1051,7 @@ impl Response {
         let mut copy = Self::empty_headers(self.reason, self.body.as_slice().to_vec());
         for (name, value) in &self.headers { copy.insert(name, value.as_slice().to_vec()); }
         copy.http2_trailers = self.http2_trailers.clone();
+        copy.selected_length = self.selected_length;
         copy
     }
 
@@ -923,6 +1112,7 @@ impl Response {
             Status::Accepted => b"202 Accepted",
             Status::NoContent => NO_CONTENT,
             Status::ResetContent => RESET_CONTENT,
+            Status::PartialContent => b"206 Partial Content",
             Status::NotModified => NOT_MODIFIED,
             Status::BadRequest => b"400 Bad Request",
             Status::Unauthorized => b"401 Unauthorized",
@@ -962,7 +1152,7 @@ impl Response {
     }
 
     fn empty_headers(reason: &'static [u8], body: Vec<u8>) -> Self {
-        Self { reason, body, producer: None, upgrade: None, deferred: None, headers: Vec::new(), header_bytes: 0, http2_trailers: None }
+        Self { reason, body, producer: None, upgrade: None, deferred: None, headers: Vec::new(), header_bytes: 0, http2_trailers: None, selected_length: None }
     }
 
     pub(super) fn method_not_allowed(allow: Vec<u8>) -> Self {
@@ -1062,7 +1252,7 @@ impl Response {
 
     /// Add an unquoted cookie with fixed path and security attributes.
     pub fn set_cookie(&mut self, name: &[u8], value: &[u8]) -> Result<(), RequestError> {
-        let suffix = b"; Path=/; Secure; HttpOnly; SameSite=Lax";
+        let suffix = COOKIE_ATTRIBUTES;
         if !self.fits(b"Set-Cookie", &[name, b"=", value, suffix]) || !method_token(name)
             || !value.iter().all(|b| *b >= 33 && *b <= 126 && !b"\",;\\".contains(b)) {
             return Err(INVALID_METADATA);
@@ -1275,7 +1465,7 @@ impl Chunks {
 }
 
 pub(super) fn valid_host(value: &[u8]) -> bool {
-    let value = edges::trim_ows(value);
+    let value = trim_ows(value);
     if value.is_empty() { return false; }
 
     let mut separator = value.len();
@@ -1324,7 +1514,8 @@ pub(super) fn valid_host(value: &[u8]) -> bool {
 }
 
 impl Fields {
-    fn accept(&mut self, line: &[u8], headers: &mut Vec<(Vec<u8>, Vec<u8>)>, routed: bool, version: Version, allow_upgrade: bool) -> bool {
+    fn accept(&mut self, line: &[u8], headers: &mut Vec<(Vec<u8>, Vec<u8>)>, routed: bool, version: Version,
+        allow_upgrade: bool, expectation: &mut Expectation) -> bool {
         let Some((name, value)) = split_once(line, b':') else { return false };
         if !method_token(name) || !field_value(value) { return false; }
         let field = match framing::classify(name) {
@@ -1333,6 +1524,19 @@ impl Fields {
             Name::TransferEncoding => Field::TransferEncoding(transfer_coding(value)),
             Name::Upgrade => framing::upgrade(trim_ows(value)),
             Name::Trailer => Field::Trailer,
+            // The readiness listener owns this separate precondition. Do not
+            // present a supported Expect as an unrelated field to framing.
+            Name::Expect if !matches!(*expectation, Expectation::Disabled) => {
+                let value = trim_ows(value);
+                if matches!(*expectation, Expectation::Absent) && matches!(version, Version::V11)
+                    && value.eq_ignore_ascii_case(b"100-continue") {
+                    *expectation = Expectation::Continue;
+                    headers.push((name.to_vec(), value.to_vec()));
+                } else {
+                    *expectation = Expectation::Refuse;
+                }
+                return true;
+            }
             Name::Expect => Field::Expect,
             Name::Other => Field::Other,
         };
@@ -1352,7 +1556,11 @@ pub(super) enum Progress {
     Busy(bool),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Expectation { Disabled, Absent, Continue, Refuse }
+
 pub(super) struct Head {
+    pub(super) expectation: Expectation,
     lines: Lines,
     line: Vec<u8>,
     request: Option<(Version, Request)>,
@@ -1380,7 +1588,8 @@ impl Head {
     }
 
     pub(super) fn new(routed: bool) -> Self {
-        Self { lines: Lines::new(), line: Vec::new(), request: None, routed, fields: Fields::new(), allow_upgrade: false }
+        Self { lines: Lines::new(), line: Vec::new(), request: None, routed, fields: Fields::new(),
+            allow_upgrade: false, expectation: Expectation::Disabled }
     }
 
     pub(super) fn enable_upgrade(&mut self) { self.allow_upgrade = true; }
@@ -1411,7 +1620,8 @@ impl Head {
             }
             Step::Field => {
                 let Some((version, request)) = self.request.as_mut() else { return self.reject() };
-                if !self.fields.accept(&self.line, &mut request.headers, self.routed, *version, self.allow_upgrade) {
+                if !self.fields.accept(&self.line, &mut request.headers, self.routed, *version,
+                    self.allow_upgrade, &mut self.expectation) {
                     return self.reject();
                 }
                 Progress::More
@@ -1466,9 +1676,13 @@ fn head_prefix(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], 
     wire
 }
 
-pub(super) fn stream_head(version: Version, response: &Response, is_head: bool) -> Vec<u8> {
+pub(super) fn stream_head(version: Version, response: &Response, is_head: bool, length: Option<usize>) -> Vec<u8> {
     let mut wire = head_prefix(version, response.reason, &response.headers, false);
-    if !is_head { wire.extend_from_slice(b"Transfer-Encoding: chunked\r\n"); }
+    if let Some(size) = length {
+        wire.extend_from_slice(b"Content-Length: ");
+        wire.extend_from_slice(size.to_string().as_bytes());
+        wire.extend_from_slice(b"\r\n");
+    } else if !is_head { wire.extend_from_slice(b"Transfer-Encoding: chunked\r\n"); }
     wire.extend_from_slice(b"\r\n");
     wire
 }
@@ -1490,6 +1704,15 @@ fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], bo
 
 pub(super) fn handler_response(version: Version, response: &Response, method: &[u8], reuse: bool) -> Option<Vec<u8>> {
     if response.has_http2_trailers() { return None; }
+    if method == b"HEAD" {
+        if let Some(size) = response.selected_length() {
+            let mut wire = head_prefix(version, response.reason, &response.headers, reuse);
+            wire.extend_from_slice(b"Content-Length: ");
+            wire.extend_from_slice(size.to_string().as_bytes());
+            wire.extend_from_slice(b"\r\n\r\n");
+            return Some(wire);
+        }
+    }
     serialize(version, response.reason, &response.headers, &response.body, method == b"HEAD", reuse)
 }
 
@@ -2455,7 +2678,9 @@ fn field_value_bytes() {
     for byte in 0u8..=255 {
         let mut fields = Fields::new();
         let line = [b'X', b':', b'a', byte, b'z'];
-        assert_eq!(fields.accept(&line, &mut Vec::new(), false, Version::V10, false), byte == 9 || (byte >= 32 && byte < 127));
+        let mut expectation = Expectation::Disabled;
+        assert_eq!(fields.accept(&line, &mut Vec::new(), false, Version::V10, false, &mut expectation),
+            byte == 9 || (byte >= 32 && byte < 127));
     }
     assert!(matches!(parse(b"GET / HTTP/1.1\r\nHost: \texample.test\t \r\nContent-Length: \t00 \t\r\n\r\n"),
         Progress::Complete(Version::V11, _)));
@@ -2579,6 +2804,28 @@ fn application_statuses_have_exact_status_lines() {
     challenge.add_header(b"WWW-Authenticate", b"Bearer").unwrap();
     assert_eq!(handler_response(Version::V11, &challenge, b"GET", false).unwrap().as_slice(),
         b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n\r\n");
+}
+
+#[test]
+fn selected_bytes_keep_their_length_on_head() {
+    let mut r = Response::binary(Status::PartialContent, b"application/octet-stream", vec![0, 255]).unwrap();
+    r.add_header(b"Content-Range", b"bytes 2-3/7").unwrap();
+    r.add_header(b"Accept-Ranges", b"bytes").unwrap();
+    let get = handler_response(Version::V11, &r, b"GET", false).unwrap();
+    assert!(r.head_length(2).is_err());
+    r.set_body(Vec::new()).unwrap();
+    assert!(r.head_length(MAX_BODY_LIMIT + 1).is_err());
+    r.head_length(2).unwrap();
+    assert!(r.head_length(1).is_err());
+    let head = handler_response(Version::V11, &r, b"HEAD", false).unwrap();
+    assert!(head.starts_with(b"HTTP/1.1 206 Partial Content\r\n"));
+    assert!(head.ends_with(b"Content-Length: 2\r\n\r\n"));
+    assert_eq!(&get[..head.len()], head.as_slice());
+    assert_eq!(&get[head.len()..], &[0, 255]);
+    assert!(handler_response(Version::V11, &r, b"GET", true).unwrap().ends_with(b"Content-Length: 0\r\n\r\n"));
+    r.set_body(vec![1]).unwrap();
+    assert!(r.selected_length().is_none());
+    assert!(Response::no_content().head_length(0).is_err());
 }
 
 #[test]
@@ -3245,4 +3492,118 @@ fn completion_metadata_combined_bounds_and_final_status_wire() {
         assert!(!response.completion_owned(b"x".to_vec()));
         assert!(response.completion_content_type(&fields, b"text/plain").is_err());
     }
+}
+
+#[test]
+fn indexed_json_preserves_document_errors_after_index_exhaustion() {
+    let limits = JsonLimits::standard();
+    let mut request = Request::from_line(b"POST", b"/");
+    request.body = b"[0".to_vec();
+    for _ in 1..8191 { request.body.extend_from_slice(b",0"); }
+    request.body.push(b']');
+    assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::MediaType))));
+    request.headers.push((b"Content-Type".to_vec(), b"application/json".to_vec()));
+    assert_eq!(request.indexed_json(limits).unwrap().root().items().unwrap().len(), 8191);
+    request.body.pop();
+    request.body.extend_from_slice(b",0]");
+    let exact = JsonLimits::new(request.body.len()).unwrap();
+    let short = JsonLimits::new(request.body.len() - 1).unwrap();
+    assert!(matches!(request.indexed_json(exact), Err(JsonIndexError::IndexFull)));
+    assert!(matches!(request.indexed_json(short), Err(JsonIndexError::Document(JsonError::TooLarge))));
+    assert!(matches!(request.json_tree_with_limits(exact), Err(e) if e.kind() == InputErrorKind::Document));
+    request.body.push(b'!');
+    assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::Invalid))));
+    request.body.pop();
+    request.body.pop();
+    request.body.extend_from_slice(b",[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[");
+    assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::TooDeep))));
+    request.body = vec![0xff];
+    assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::Invalid))));
+    request.body = br#"{"params":{"name":1,"\u006eame":2}}"#.to_vec();
+    let tree = request.indexed_json(limits).unwrap();
+    let params = tree.root().field("params").unwrap();
+    assert!(matches!(params.field("name"), Err(e) if e.kind() == InputErrorKind::Duplicate));
+    request.headers.push((b"content-type".to_vec(), b"application/json".to_vec()));
+    assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::MediaType))));
+}
+
+#[test]
+fn indexed_json_validates_the_first_unindexed_member_and_all_its_parents() {
+    let mut request = Request::from_line(b"POST", b"/");
+    request.headers.push((b"Content-Type".to_vec(), b"application/json".to_vec()));
+    let limits = JsonLimits::standard();
+    // Object, array, 8,189 numbers and a final object occupy exactly 8,192
+    // nodes. Its first member is the first value that cannot be indexed.
+    let mut prefix = br#"{"rows":[0"#.to_vec();
+    for _ in 1..8189 { prefix.extend_from_slice(b",0"); }
+    prefix.extend_from_slice(br#",{"last":"#);
+    let tails: &[&[u8]] = &[
+        br#"null}]}"#,
+        br#"{"inner":[{},{"a":1,"\u0061":2}]}}],"more":true}"#,
+    ];
+    for &tail in tails {
+        request.body = prefix.clone();
+        request.body.extend_from_slice(tail);
+        assert!(request.json_with_limits(limits).is_ok());
+        assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::IndexFull)));
+    }
+
+    // The old application fallback validated the whole body a second time.
+    // Compare the public validator with the indexed path in this test only.
+    let broken: &[&[u8]] = &[
+        b"}]}", b"01}]}", br#""\uD800"}]}"#, b"false,}]}", b"null}]",
+        b"[0,]}]}", b"null}}]", br#"null}],"another" 1}"#, b"null}]} []",
+    ];
+    for &tail in broken {
+        request.body = prefix.clone();
+        request.body.extend_from_slice(tail);
+        assert!(matches!(request.json_with_limits(limits), Err(JsonError::Invalid)));
+        assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::Invalid))));
+    }
+
+    request.body = prefix;
+    request.body.extend_from_slice(&[b'['; 30]);
+    assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::TooDeep))));
+    // Whole-input UTF-8 validation precedes grammar, even after a deep prefix.
+    request.body.push(0xff);
+    assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::Invalid))));
+    let short = JsonLimits::new(request.body.len() - 1).unwrap();
+    assert!(matches!(request.indexed_json(short), Err(JsonIndexError::Document(JsonError::TooLarge))));
+    request.headers.clear();
+    assert!(matches!(request.indexed_json(short), Err(JsonIndexError::Document(JsonError::MediaType))));
+}
+
+// Model an application's canonical/legacy choice. Resolve both names before
+// converting either value, including when a present value is null.
+#[cfg(test)]
+fn upload_text(object: crate::JsonValue<'_>) -> Result<Vec<u8>, InputErrorKind> {
+    let canonical = object.optional("data").map_err(|e| e.kind())?;
+    let legacy = object.optional("raw").map_err(|e| e.kind())?;
+    match (canonical, legacy) {
+        (Some(_), Some(_)) => Err(InputErrorKind::Duplicate),
+        (None, None) => Err(InputErrorKind::Missing),
+        (Some(value), None) | (None, Some(value)) => value.string().map_err(|e| e.kind()),
+    }
+}
+
+#[test]
+fn indexed_json_keeps_alias_presence_and_duplicate_precedence() {
+    let mut request = Request::from_line(b"POST", b"/");
+    request.headers.push((b"Content-Type".to_vec(), b"application/json".to_vec()));
+    let cases: &[(&[u8], InputErrorKind)] = &[
+        (br#"{"data":false,"raw":null}"#, InputErrorKind::Duplicate),
+        (br#"{"raw":0,"d\u0061ta":"x"}"#, InputErrorKind::Duplicate),
+        (br#"{"data":1,"\u0064ata":2}"#, InputErrorKind::Duplicate),
+        (br#"{"raw":false,"ignore":{"data":1},"r\u0061w":"x"}"#, InputErrorKind::Duplicate),
+        (br#"{"raw":null}"#, InputErrorKind::WrongType),
+        (br#"{"other":{"data":"nested"}}"#, InputErrorKind::Missing),
+    ];
+    for &(body, kind) in cases {
+        request.body = body.to_vec();
+        let tree = request.indexed_json(JsonLimits::standard()).unwrap();
+        assert_eq!(upload_text(tree.root()), Err(kind));
+    }
+    request.body = br#"{"other":1,"other":2,"r\u0061w":""}"#.to_vec();
+    let tree = request.indexed_json(JsonLimits::standard()).unwrap();
+    assert!(upload_text(tree.root()).unwrap().is_empty());
 }

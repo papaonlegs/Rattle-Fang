@@ -1,0 +1,46 @@
+#![dialect(Rust)]
+
+use fang_log::{Event, Format, Label, Level, Logger, Source};
+use std::backtrace::{Backtrace, BacktraceStatus};
+use std::io;
+
+enum StoreError<'a> {
+    Busy { detail: &'a [u8], source: Source },
+}
+
+fn lookup(detail: Option<&[u8]>) -> Result<(), StoreError<'_>> {
+    match detail {
+        Some(detail) => {
+            let source = Source::new(Label::new("inventory.store").unwrap(), line!()).unwrap();
+            Err(StoreError::Busy { detail, source })
+        },
+        None => Ok(()),
+    }
+}
+
+fn lookup_event(result: Result<(), StoreError<'_>>, timestamp_ms: u64) -> Event {
+    match result {
+        Ok(()) => Event::new(Level::Info, timestamp_ms, Label::new("lookup.ready").unwrap()),
+        Err(StoreError::Busy { detail: _private_detail, source }) => {
+            let mut event = Event::new(Level::Error, timestamp_ms, Label::new("lookup.failed").unwrap());
+            event.request_id = Some(9007199254740993);
+            event.trace_id = Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255]);
+            event.attempt = Some(2);
+            event.elapsed_ms = Some(35);
+            event.retryable = Some(true);
+            event.source = Source::new(Label::new("inventory.lookup").unwrap(), line!());
+            assert!(event.push_cause(Label::new("store.busy").unwrap(), Some(source)));
+            event
+        },
+    }
+}
+
+fn main() -> io::Result<()> {
+    assert_eq!(Backtrace::capture().status(), BacktraceStatus::Disabled);
+    assert_eq!(Backtrace::force_capture().status(), BacktraceStatus::Unsupported);
+    let result = lookup(std::env::var_bytes(b"FANG_LOG_FIXTURE_DETAIL"));
+    let event = lookup_event(result, 1735689600123);
+    let mut logger = Logger::new(io::stdout(), Some(Level::Info), Format::Json);
+    assert!(logger.log(&event)?);
+    logger.flush()
+}

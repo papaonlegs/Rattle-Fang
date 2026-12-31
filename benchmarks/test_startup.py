@@ -103,7 +103,8 @@ class PairTests(unittest.TestCase):
                                                    cpus=options["cpus"]["client"])
                 row = dict(clients=clients, logs=".", diagnostic=options, measurement=measurement,
                            server_peak_rss_bytes=run.observed(1))
-                startup.analyze(row, Path(temp))
+                if measurement["status"] == "passed":
+                    startup.analyze(row, Path(temp))
             return row
 
         for condition, raw, reconnects in (("sync", historical, 4080), ("fixed", fixed, 4095)):
@@ -116,10 +117,15 @@ class PairTests(unittest.TestCase):
         self.assertEqual((load["heartbeat_ns"], load["heartbeat_expirations"], load["connects"]), (None, None, 4095))
         self.assertTrue(load["rate_met"])
         # Each client is accepted only where it belongs.
-        analyzed("fixed", dict(fixed, **timer), client_heartbeat=True)
+        native = dict(fixed, **timer, wire_ns=[1000] * 65536, receive_ns=[500] * 65536,
+                      clock_drift_ns=10, event_loops=len(PLACES["shared"]["client"]))
+        row = analyzed("fixed", native, client_heartbeat=True)
+        self.assertEqual(row["measurement"]["status"], "passed")
         for raw, expected in ((fixed, True), (dict(fixed, **timer), False)):
-            with self.subTest(heartbeat=expected), self.assertRaisesRegex(ValueError, "heartbeat"):
-                analyzed("fixed", raw, client_heartbeat=expected)
+            with self.subTest(heartbeat=expected):
+                measurement = analyzed("fixed", raw, client_heartbeat=expected)["measurement"]
+                self.assertEqual((measurement["status"], measurement["successes"]), ("failed", 65536))
+                self.assertIn("heartbeat", measurement["load"]["reason"])
 
     def test_failed_or_malformed_sample_is_retained_and_fails_the_run(self):
         options = dict(condition="sync", variant="shared-sync", trace=False, stagger_ms=0)

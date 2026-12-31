@@ -1,0 +1,159 @@
+use crate::{Event, Format, Label, Level, Logger, Source, MAX_CAUSES};
+use std::io::{self, Write};
+use std::sync::{Barrier, Mutex};
+use std::thread;
+
+fn label(code: &'static str) -> Label {
+    Label::new(code).unwrap()
+}
+
+fn encoded(event: &Event, format: Format) -> Vec<u8> {
+    let mut logger = Logger::new(Vec::new(), Some(Level::Trace), format);
+    assert!(logger.log(event).unwrap());
+    logger.into_inner()
+}
+
+struct WriterProbe {
+    writes: usize,
+    flushes: usize,
+}
+
+impl Write for WriterProbe {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.writes += 1;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes += 1;
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+#[test]
+fn filtering_observes_each_threshold_and_leaves_the_writer_alone_when_disabled() {
+    let levels = [Level::Trace, Level::Debug, Level::Info, Level::Warn, Level::Error];
+    for (threshold, minimum) in levels.iter().enumerate() {
+        let mut logger = Logger::new(Vec::new(), Some(*minimum), Format::Text);
+        for (index, level) in levels.iter().enumerate() {
+            let event = Event::new(*level, 1, label("test"));
+            assert_eq!(logger.enabled(*level), index >= threshold);
+            assert_eq!(logger.log(&event).unwrap(), index >= threshold);
+        }
+        let bytes = logger.into_inner();
+        assert_eq!(bytes.iter().filter(|byte| **byte == b'\n').count(), levels.len() - threshold);
+    }
+    let mut logger = Logger::new(WriterProbe { writes: 0, flushes: 0 }, None, Format::Json);
+    for level in levels {
+        assert!(!logger.enabled(level));
+        assert!(!logger.log(&Event::new(level, 1, label("test"))).unwrap());
+    }
+    let writer = logger.into_inner();
+    assert_eq!((writer.writes, writer.flushes), (0, 0));
+}
+
+#[test]
+fn catalog_symbols_and_source_lines_enforce_the_format_boundary() {
+    for invalid in ["", "1x", ".x", "_x", "Rate", "x/y", "x y", "x\ny", "x\"y", "x=y", "xé",
+            "abcdefghijklmnopqrstuvwxyz0123456"] {
+        assert!(Label::new(invalid).is_none());
+    }
+    for valid in ["a", "m.v2_ok", "abcdefghijklmnopqrstuvwxyz012345"] {
+        assert!(Label::new(valid).is_some());
+    }
+    assert!(Source::new(label("handler"), 0).is_none());
+    assert!(Source::new(label("handler"), u32::MAX).is_some());
+}
+
+#[test]
+fn text_keeps_caller_fields_and_causes_in_order() {
+    let mut event = Event::new(Level::Error, 7, label("outer"));
+    event.request_id = Some(2);
+    event.trace_id = Some([255; 16]);
+    event.attempt = Some(3);
+    event.elapsed_ms = Some(4);
+    event.retryable = Some(true);
+    event.source = Source::new(label("module"), 123);
+    assert!(event.push_cause(label("inner"), Source::new(label("mod2"), 5)));
+    assert!(event.push_cause(label("leaf"), None));
+    assert_eq!(encoded(&event, Format::Text).as_slice(),
+        b"level=ERROR timestamp_ms=7 code=outer request_id=2 trace_id=ffffffffffffffffffffffffffffffff attempt=3 elapsed_ms=4 retryable=true source=module:123 cause=inner@mod2:5 cause=leaf\n");
+    let empty = Event::new(Level::Debug, 0, label("ready"));
+    assert_eq!(encoded(&empty, Format::Text).as_slice(), b"level=DEBUG timestamp_ms=0 code=ready\n");
+    assert_eq!(encoded(&empty, Format::Json).as_slice(),
+        b"{\"level\":\"DEBUG\",\"timestamp_ms\":0,\"code\":\"ready\",\"causes\":[]}\n");
+}
+
+#[test]
+fn a_full_record_stays_bounded_and_refusing_a_cause_preserves_it() {
+    let longest = label("abcdefghijklmnopqrstuvwxyz012345");
+    let mut event = Event::new(Level::Error, u64::MAX, longest);
+    event.request_id = Some(u64::MAX);
+    event.trace_id = Some([255; 16]);
+    event.attempt = Some(u32::MAX);
+    event.elapsed_ms = Some(u64::MAX);
+    event.retryable = Some(false);
+    let source = Source::new(longest, u32::MAX);
+    event.source = source;
+    assert_eq!(MAX_CAUSES, 4);
+    for _ in 0..MAX_CAUSES {
+        assert!(event.push_cause(longest, source));
+    }
+    let json = encoded(&event, Format::Json);
+    let text = encoded(&event, Format::Text);
+    assert!(json.len() <= 1024 && text.len() <= 1024);
+    assert_eq!(std::str::from_utf8(&text).unwrap().matches(" cause=").count(), MAX_CAUSES);
+    assert!(!event.push_cause(label("extra"), None));
+    assert_eq!(encoded(&event, Format::Json), json);
+    assert_eq!(encoded(&event, Format::Text), text);
+}
+
+#[test]
+fn partial_writes_and_explicit_flush_errors_reach_the_caller() {
+    let event = Event::new(Level::Warn, 1, label("test"));
+    let mut prefix = [0u8; 6];
+    {
+        let mut logger = Logger::new(&mut prefix[..], Some(Level::Info), Format::Text);
+        assert_eq!(logger.log(&event).unwrap_err().kind(), io::ErrorKind::WriteZero);
+    }
+    assert_eq!(&prefix, b"level=");
+    let mut logger = Logger::new(WriterProbe { writes: 0, flushes: 0 }, Some(Level::Warn), Format::Text);
+    assert!(logger.log(&event).unwrap());
+    assert_eq!(logger.flush().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    let writer = logger.into_inner();
+    assert_eq!((writer.writes, writer.flushes), (1, 1));
+}
+
+#[test]
+fn application_mutex_keeps_two_producers_records_intact() {
+    let mut bytes = Vec::new();
+    {
+        let logger = Mutex::new(Logger::new(&mut bytes, Some(Level::Trace), Format::Text));
+        let start = Barrier::new(2);
+        let produce = |code: &'static str| {
+            let event = Event::new(Level::Info, 1, label(code));
+            start.wait();
+            for _ in 0..8 {
+                assert!(logger.lock().unwrap().log(&event).unwrap());
+            }
+        };
+        thread::scope(|scope| {
+            let first = scope.spawn(|| produce("first"));
+            let second = scope.spawn(|| produce("second"));
+            first.join().unwrap();
+            second.join().unwrap();
+        });
+    }
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.ends_with('\n'));
+    let mut first = 0;
+    let mut second = 0;
+    for line in text.lines() {
+        match line {
+            "level=INFO timestamp_ms=1 code=first" => first += 1,
+            "level=INFO timestamp_ms=1 code=second" => second += 1,
+            _ => panic!("unexpected record"),
+        }
+    }
+    assert_eq!((first, second), (8, 8));
+}

@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+
+//! Borrowed MySQL byte parameters and owned UUIDs from BINARY(16) columns.
+mod metadata;
+
+use fang_mysql::{Column, Parameter, Type, Value};
+use fang_uuid::Uuid;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error { UnexpectedColumn, UnexpectedValue, Length }
+
+/// Borrow all sixteen octets for one prepared statement. No field swapping.
+pub fn bind(value: &Uuid) -> Parameter<'_> {
+    Parameter::Bytes(value.as_bytes())
+}
+
+/// Keep an absent UUID distinct from a nil or empty binary value.
+pub fn bind_optional(value: Option<&Uuid>) -> Parameter<'_> {
+    match value {
+        Some(id) => bind(id),
+        None => Parameter::Null(Type::Bytes),
+    }
+}
+
+/// Pass metadata and the field from the same column index. The driver
+/// discards declared width, so the caller still owns schema validation.
+pub fn decode(column: &Column, value: &Value) -> Result<Option<Uuid>, Error> {
+    if !metadata::fixed_string(column.kind) || !metadata::binary(column.collation) || column.unsigned {
+        return Err(Error::UnexpectedColumn);
+    }
+    match value {
+        Value::Null => Ok(None),
+        Value::Bytes(bytes) => Uuid::try_from_bytes(bytes).map(Some).map_err(|_| Error::Length),
+        _ => Err(Error::UnexpectedValue),
+    }
+}
+
+#[test]
+fn preserves_layout_and_distinguishes_null() {
+    let column = Column { name: Vec::new(), kind: 0xfe, collation: 63, unsigned: false };
+    for bytes in [[0u8; 16], [255u8; 16], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]] {
+        let id = Uuid::from_bytes(bytes);
+        let Parameter::Bytes(raw) = bind_optional(Some(&id)) else { panic!("expected byte parameter"); };
+        assert_eq!(raw, bytes.as_slice());
+        assert_eq!(decode(&column, &Value::Bytes(bytes.to_vec())), Ok(Some(id)));
+    }
+    assert!(matches!(bind_optional(None), Parameter::Null(Type::Bytes)));
+    assert_eq!(decode(&column, &Value::Null), Ok(None));
+}
+
+#[test]
+fn rejects_other_storage_classes_even_for_null() {
+    for (kind, collation, unsigned) in [
+        (0xfc, 63, false), (0xfd, 63, false), (0x0f, 63, false), (0xfe, 45, false),
+        (0xfe, 62, false), (0xfe, 64, false), (0xfe, 63, true), (0xff, 63, false),
+    ] {
+        let column = Column { name: Vec::new(), kind, collation, unsigned };
+        assert_eq!(decode(&column, &Value::Null), Err(Error::UnexpectedColumn));
+        assert_eq!(decode(&column, &Value::Bytes(vec![0; 16])), Err(Error::UnexpectedColumn));
+    }
+    let column = Column { name: Vec::new(), kind: 0xfe, collation: 63, unsigned: false };
+    for size in [0usize, 1, 15, 17, 32, 36] {
+        assert_eq!(decode(&column, &Value::Bytes(vec![0; size])), Err(Error::Length));
+    }
+    for value in [Value::Text(vec![b'x'; 16]), Value::I64(0), Value::U64(0)] {
+        assert_eq!(decode(&column, &value), Err(Error::UnexpectedValue));
+    }
+}

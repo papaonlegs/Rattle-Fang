@@ -1,0 +1,209 @@
+//! Two mounts in one process, each with its own digest key, grants and storage.
+//! Labels are public. XOR stands in for the keyed digest of a real application.
+use super::serve;
+use fang::{Request, RequestError, Response, Router, RouterBuilder};
+use fang_auth::{BasicProfile, GIT_BASIC_BYTES, with_basic};
+use fang_git_http::{Access, Denial, Limits};
+use fang_git_http::ready::{Lookup, MAX_LOOKUP_BYTES, Push, Repositories, Task, mount_with_lookup};
+use fang_resilience::{OwnedPermit, PermitPool};
+use fang_workers::{Executor, ExecutorConfig, JobContext};
+use std::io::{self, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+const LOGIN: &str = "sample-login";
+// Digests of the two labels differ only in the last byte, so a shortened
+// lookup would confuse the grants.
+const LAPTOP: &[u8; 32] = b"public-fixture-label-for-grant-A";
+const OFFICE: &[u8; 32] = b"public-fixture-label-for-grant-B";
+
+struct Credential {
+    login: String,
+    digest: [u8; 32],
+    live: Arc<AtomicUsize>,
+}
+
+impl Credential {
+    fn new(login: String, digest: [u8; 32], live: &Arc<AtomicUsize>) -> Self {
+        live.fetch_add(1, Ordering::SeqCst);
+        Self { login, digest, live: live.clone() }
+    }
+}
+
+impl Clone for Credential {
+    fn clone(&self) -> Self { Self::new(self.login.clone(), self.digest, &self.live) }
+}
+
+impl Drop for Credential {
+    fn drop(&mut self) { self.live.fetch_sub(1, Ordering::SeqCst); }
+}
+
+impl PartialEq for Credential {
+    fn eq(&self, other: &Self) -> bool { self.login == other.login && self.digest == other.digest }
+}
+
+impl Eq for Credential {}
+
+impl Lookup for Credential {
+    fn heap_bytes(&self) -> usize { self.login.capacity() }
+}
+
+struct Grant {
+    login: &'static str,
+    digest: [u8; 32],
+    writes: bool,
+    revoked: AtomicBool,
+}
+
+struct Instance {
+    key: [u8; 32],
+    rotated: AtomicBool,
+    grants: Vec<Grant>,
+    repository: &'static str,
+    actor: &'static str,
+    checks: AtomicUsize,
+    live: Arc<AtomicUsize>,
+}
+
+fn digest(key: &[u8; 32], label: &[u8; 32]) -> [u8; 32] {
+    let mut tag = *key;
+    for i in 0..tag.len() { tag[i] ^= label[i]; }
+    tag
+}
+
+impl Instance {
+    fn new(key: [u8; 32], repository: &'static str, actor: &'static str) -> Arc<Self> {
+        let grant = |login: &'static str, label: &[u8; 32], writes: bool|
+            Grant { login, digest: digest(&key, label), writes, revoked: AtomicBool::new(false) };
+        let grants = vec![grant(LOGIN, LAPTOP, true), grant(LOGIN, OFFICE, true), grant("limit", LAPTOP, false)];
+        Arc::new(Self { key, rotated: AtomicBool::new(false), grants, repository, actor,
+            checks: AtomicUsize::new(0), live: Arc::new(AtomicUsize::new(0)) })
+    }
+
+    fn identify(&self, req: &Request) -> Result<Credential, Denial> {
+        let mut scratch = [0; GIT_BASIC_BYTES];
+        with_basic(req, BasicProfile::Git, &mut scratch, |login, label| {
+            if login == b"outage" { return Err(Denial::Unavailable); }
+            let label: &[u8; 32] = label.try_into().map_err(|_| Denial::Unauthorized)?;
+            let text = std::str::from_utf8(login).map_err(|_| Denial::Unauthorized)?;
+            let room = MAX_LOOKUP_BYTES - std::mem::size_of::<Credential>();
+            let capacity = match text { "limit" => room, "excess" => room + 1, _ => text.len() };
+            let mut owned = String::with_capacity(capacity);
+            owned.push_str(text);
+            let mut tag = digest(&self.key, label);
+            if self.rotated.load(Ordering::Acquire) { tag[31] ^= 128; }
+            Ok(Credential::new(owned, tag, &self.live))
+        }).map_err(|_| Denial::Unauthorized)?
+    }
+
+    fn find(&self, key: &Credential, access: Access) -> Result<(String, String), Denial> {
+        for grant in &self.grants {
+            if grant.login != key.login.as_str() || grant.digest != key.digest { continue; }
+            if grant.revoked.load(Ordering::Acquire) { return Err(Denial::Unauthorized); }
+            if matches!(access, Access::Write) && !grant.writes { return Err(Denial::Forbidden); }
+            return Ok((self.repository.to_string(), self.actor.to_string()));
+        }
+        Err(Denial::Unauthorized)
+    }
+}
+
+impl Repositories<(), Credential> for Instance {
+    fn authorize(&self, key: Credential, owner: &str, project: &str, access: Access)
+        -> Result<(String, String), Denial> {
+        if owner != "team" || project != "demo" { return Err(Denial::NotFound); }
+        let decision = self.find(&key, access);
+        // Count finished decisions. A client that sees the count can revoke
+        // the grant without changing the decision that it counted.
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        decision
+    }
+
+    fn begin_push(&self, repository: &str, actor: &str) -> Result<Push<()>, Denial> {
+        assert_eq!(repository, self.repository);
+        assert_eq!(actor, self.actor);
+        Ok(Push { context: (), committer_name: actor.to_string(),
+            committer_email: "push@example.invalid".to_string(), check_objects: true, auto_gc: false })
+    }
+
+    fn report(&self, _: (), _: &[u8]) -> Result<(), RequestError> { Ok(()) }
+}
+
+struct Host {
+    router: Router,
+    workers: Executor<(Task<Credential>, OwnedPermit)>,
+    permits: PermitPool,
+    instance: Arc<Instance>,
+}
+
+fn count<F: Fn() -> usize + Send + Sync + 'static>(builder: &mut RouterBuilder, path: &[u8], read: F) {
+    builder.add_pattern_with_context(b"GET", path, move |_, _| Response::text(&read().to_string()), &[]).unwrap();
+}
+
+impl Host {
+    // Two workers and one queue slot. A fourth permit lets the executor refuse
+    // a task that already holds one. With three, the pool refuses first.
+    fn new(root: &str, instance: Arc<Instance>, permits: usize, timeout: Duration) -> io::Result<Self> {
+        let backend = instance.clone();
+        let config = ExecutorConfig { workers: 2, max_queued: 1, max_cost: 3 };
+        let workers = Executor::new(config, move |job: (Task<Credential>, OwnedPermit), _: &JobContext<'_>| {
+            let (task, permit) = job;
+            task.run(&*backend);
+            drop(permit);
+        }).map_err(|_| io::ErrorKind::Other)?;
+        let submitter = workers.submitter();
+        let permits = PermitPool::new(permits).unwrap();
+        let shared = permits.clone();
+        let mut builder = RouterBuilder::new(&[]);
+        let limits = Limits { max_active: 5, max_push_bytes: 16777216, max_download_bytes: 16777216, timeout };
+        let identifier = instance.clone();
+        mount_with_lookup(&mut builder, root, limits, "Git review", move |req: &Request| identifier.identify(req),
+            false, move |task| {
+                let Some(permit) = shared.try_acquire() else { return false; };
+                submitter.try_submit((task, permit), 1, Duration::from_secs(65)).is_ok()
+            }).unwrap();
+        let state = permits.clone();
+        count(&mut builder, b"/active", move || state.active());
+        let state = instance.clone();
+        count(&mut builder, b"/lookups", move || state.live.load(Ordering::SeqCst));
+        let state = instance.clone();
+        count(&mut builder, b"/checks", move || state.checks.load(Ordering::SeqCst));
+        let name = instance.repository;
+        builder.add_pattern_with_context(b"GET", b"/repository", move |_, _| Response::text(name), &[]).unwrap();
+        let state = instance.clone();
+        builder.add_pattern_with_context(b"POST", b"/revoke", move |_, _| {
+            state.grants[0].revoked.store(true, Ordering::Release);
+            Ok(Response::no_content())
+        }, &[]).unwrap();
+        let state = instance.clone();
+        builder.add_pattern_with_context(b"POST", b"/rotate", move |_, _| {
+            state.rotated.fetch_xor(true, Ordering::AcqRel);
+            Ok(Response::no_content())
+        }, &[]).unwrap();
+        Ok(Self { router: builder.build().unwrap(), workers, permits, instance })
+    }
+}
+
+pub fn run(args: &[String]) -> io::Result<()> {
+    let timeout = Duration::from_secs(20);
+    let hosts = [
+        Host::new(&args[1], Instance::new([0x5a; 32], "storage.git", "account-7"), 4, timeout)?,
+        Host::new(&args[1], Instance::new([0xa5; 32], "second.git", "account-9"), 3, timeout)?,
+    ];
+    let stop = AtomicBool::new(false);
+    let result = std::thread::scope(|scope| {
+        let first = scope.spawn(|| serve(args, &hosts[0].router, &stop, timeout));
+        let second = scope.spawn(|| serve(args, &hosts[1].router, &stop, timeout));
+        let mut command = [0; 1];
+        let _ = io::stdin().read_exact(&mut command);
+        stop.store(true, Ordering::Release);
+        first.join().unwrap().and(second.join().unwrap())
+    });
+    for host in hosts {
+        let Host { workers, permits, instance, .. } = host;
+        workers.shutdown();
+        assert_eq!(permits.active(), 0);
+        assert_eq!(instance.live.load(Ordering::SeqCst), 0);
+    }
+    result
+}

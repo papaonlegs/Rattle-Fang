@@ -1,0 +1,180 @@
+//! Worker ownership extends through process reaping, including cancellation.
+use super::{Link, Lookup, Push, Repositories, Slot, Task};
+use crate::{CONTROL_BYTES, Grant, Operation, backend, cgi, denied, name, project, staging};
+use fang::Status;
+use fang_process_stream::{ProcessStream, process_output};
+use rattle_process::Command;
+use std::mem;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+const BUSY: Status = Status::ServiceUnavailable;
+const FAILURE: Status = Status::BadGateway;
+
+impl<K> Link<K> {
+    fn check(&self, end: Instant) -> Result<(), Status> {
+        if self.closed.load(Ordering::Acquire) || self.signal.is_closed() || self.signal.is_cancelled() ||
+            Instant::try_now().map_err(|_| BUSY)? >= end { return Err(BUSY); }
+        Ok(())
+    }
+
+    fn send(&self, slot: Slot<K>) -> Result<(), Status> {
+        if self.closed.load(Ordering::Acquire) { return Err(BUSY); }
+        *self.slot.lock().map_err(|_| BUSY)? = slot;
+        if !matches!(self.signal.notify(), Ok(true)) { return Err(BUSY); }
+        Ok(())
+    }
+
+    fn take(&self, end: Instant) -> Result<Slot<K>, Status> {
+        let mut slot = self.slot.lock().map_err(|_| BUSY)?;
+        loop {
+            self.check(end)?;
+            if matches!(&*slot, Slot::Bytes(_) | Slot::End(_)) {
+                return Ok(mem::replace(&mut *slot, Slot::Waiting));
+            }
+            let (next, _) = self.wake.wait_timeout(slot, Duration::from_millis(50)).map_err(|_| BUSY)?;
+            slot = next;
+        }
+    }
+
+    fn deadline(&self) -> Result<Instant, Status> {
+        Instant::try_now().map_err(|_| BUSY)?.checked_add(self.limits.timeout).ok_or(BUSY)
+    }
+}
+
+fn receive_options<C>(cmd: &mut Command, push: &Push<C>, limit: usize) -> Result<(), Status> {
+    let name = push.committer_name.as_bytes();
+    let mail = push.committer_email.as_bytes();
+    let valid = |b: &u8| b.is_ascii_alphanumeric() || b"._+-".contains(b);
+    if name.is_empty() || name.len() > 128 || !name.iter().all(|b| valid(b) || *b == b' ') ||
+        mail.len() > 254 || !mail.iter().all(|b| valid(b) || *b == b'@') ||
+        mail.iter().filter(|b| **b == b'@').count() != 1 || mail.starts_with(b"@") || mail.ends_with(b"@") {
+        return Err(BUSY);
+    }
+    cmd.env(b"GIT_COMMITTER_NAME", name).env(b"GIT_COMMITTER_EMAIL", mail)
+        .arg(b"-c").arg(format!("receive.maxInputSize={}", limit).as_bytes())
+        .arg(b"-c").arg(if push.check_objects { b"receive.fsckObjects=true".as_slice() }
+            else { b"receive.fsckObjects=false".as_slice() })
+        .arg(b"-c").arg(if push.auto_gc { b"receive.autogc=true".as_slice() }
+            else { b"receive.autogc=false".as_slice() });
+    Ok(())
+}
+
+impl<K: Lookup> Task<K> {
+    /// Consume exactly once. Keep the application permit in this worker until
+    /// return, including the final callback and child cleanup.
+    pub fn run<C, R: Repositories<C, K>>(self, app: &R) {
+        if let Err(status) = self.execute(app) {
+            let _ = self.link.send(Slot::Error(status));
+        }
+    }
+
+    fn authorize<C, R: Repositories<C, K>>(&self, app: &R) -> Result<Grant, Status> {
+        let (repository, actor) = app.authorize(self.key.clone(), &self.owner, &self.project,
+            self.op.access()).map_err(denied)?;
+        project(repository.as_bytes()).map_err(|_| BUSY)?;
+        name(actor.as_bytes()).map_err(|_| BUSY)?;
+        Ok(Grant { repository, actor })
+    }
+
+    fn receive(&self) -> Result<staging::Input, Status> {
+        let max = match self.op {
+            Operation::Push => self.link.limits.max_push_bytes,
+            Operation::Fetch => CONTROL_BYTES,
+            _ => return Ok(staging::Input::empty()),
+        };
+        let mut stage = staging::Stage::new();
+        let end = self.link.deadline()?;
+        self.link.send(Slot::Accept)?;
+        loop {
+            match self.link.take(end)? {
+                Slot::Bytes(data) => {
+                    stage.append(self.root.as_str(), &data, max)?;
+                    self.link.send(Slot::Ack(data.len()))?;
+                }
+                Slot::End(key) => {
+                    if key != self.key { return Err(Status::Forbidden); }
+                    return stage.finish();
+                }
+                _ => return Err(BUSY),
+            }
+        }
+    }
+
+    fn execute<C, R: Repositories<C, K>>(&self, app: &R) -> Result<(), Status> {
+        let admission = self.link.deadline()?;
+        self.link.check(admission)?;
+        let grant = self.authorize(app)?;
+        self.link.check(admission)?;
+        let input = self.receive()?;
+        let end = self.link.deadline()?;
+        self.link.check(end)?;
+        let path = format!("{}/{}", self.root.as_str(), grant.repository);
+        let meta = std::fs::symlink_metadata(path.as_str()).map_err(|_| Status::NotFound)?;
+        if !meta.is_dir() || meta.is_symlink() { return Err(Status::NotFound); }
+        let direct = matches!(self.op, Operation::Fetch) && backend::direct(&path);
+        let mut cmd = backend::command(&input);
+        if matches!(self.op, Operation::Fetch | Operation::Push) {
+            let fresh = self.authorize(app)?;
+            if fresh.actor != grant.actor || fresh.repository != grant.repository {
+                return Err(Status::Forbidden);
+            }
+        }
+        self.link.check(end)?;
+        let context = if matches!(self.op, Operation::Push) && !input.probe {
+            let push = app.begin_push(&grant.repository, &grant.actor).map_err(denied)?;
+            receive_options(&mut cmd, &push, self.link.limits.max_push_bytes)?;
+            Some(push.context)
+        } else { None };
+        if direct {
+            cmd.arg(b"upload-pack").arg(b"--strict").arg(b"--stateless-rpc").arg(path.as_bytes());
+            if let Some(v) = &self.version { cmd.env(b"GIT_PROTOCOL", v); }
+        } else if matches!(self.op, Operation::Archive) {
+            cmd.arg(b"-C").arg(path.as_bytes()).arg(b"archive").arg(b"--format=zip").arg(b"HEAD");
+        } else {
+            backend::configure_cgi(&mut cmd, self.root.as_str(), &grant, self.op, &input);
+            if let Some(v) = &self.version { cmd.env(b"HTTP_GIT_PROTOCOL", v); }
+        }
+        self.link.check(end)?;
+        let child = cmd.spawn().map_err(|_| BUSY)?;
+        drop(input);
+        if matches!(self.op, Operation::Fetch | Operation::Archive) {
+            let job = ProcessStream::new(child, (), end, self.link.limits.max_download_bytes).map_err(|_| FAILURE)?;
+            return self.stream(job, matches!(self.op, Operation::Fetch) && !direct);
+        }
+        let job = ProcessStream::new(child, (), end, CONTROL_BYTES + cgi::HEADER_BYTES).map_err(|_| FAILURE)?;
+        let raw = job.capture_ready(&self.link.signal).map_err(|_| FAILURE)?;
+        let data = cgi::control(&raw, self.op.media_type())?;
+        if let Some(context) = context { let _ = app.report(context, data); }
+        self.link.send(Slot::Body(data.to_vec()))
+    }
+
+    fn stream(&self, mut job: ProcessStream<()>, cgi: bool) -> Result<(), Status> {
+        let (initial, length) = if cgi {
+            let mut raw = vec![0u8; cgi::HEADER_BYTES];
+            let mut used = 0usize;
+            loop {
+                if used == raw.len() { return Err(FAILURE); }
+                let n = job.read_ready(&self.link.signal, &mut raw[used..]).map_err(|_| FAILURE)?;
+                if n == 0 { return Err(FAILURE); }
+                let from = used.saturating_sub(3);
+                used += n;
+                if let Some(pos) = cgi::boundary(&raw[..used], from) {
+                    let expected = cgi::metadata(&raw[..pos], self.op.media_type())?;
+                    let initial_len = used - pos - 4;
+                    if initial_len > self.link.limits.max_download_bytes ||
+                        expected.map_or(false, |len| len > self.link.limits.max_download_bytes || initial_len > len) {
+                        return Err(FAILURE);
+                    }
+                    break (raw[pos+4..used].to_vec(), expected);
+                }
+            }
+        } else { (Vec::new(), None) };
+        let (output, producer) = process_output(self.link.signal.clone());
+        self.link.send(Slot::Output(output))?;
+        // Past this point only the producer may signal failure. A partial Git
+        // result must close the stream without the success terminator.
+        let _ = job.pump(producer, initial, length);
+        Ok(())
+    }
+}

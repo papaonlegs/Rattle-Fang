@@ -1,0 +1,190 @@
+#![dialect(Rust)]
+
+//! Single-owner request metrics. The caller chooses when to collect and export.
+mod bounds;
+mod wire;
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+pub const MAX_WINDOWS: usize = 256;
+pub const MAX_BATCH: usize = 32;
+pub const MAX_RESPONSE_BYTES: usize = 4096;
+const UPPER_US: [u64; 4] = [1_000, 10_000, 100_000, 1_000_000];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Temporality { Delta, Cumulative }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error { Configuration, Time, Overflow, Full, Closed, Encoding, Transport, Timeout, Response }
+
+/// Static operator configuration only. Keep request data out of both fields.
+#[derive(Clone, Copy)]
+pub struct Resource {
+    pub service: &'static str,
+    pub version: &'static str,
+}
+
+fn configured(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64 &&
+        value.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counts {
+    pub observations_rejected: u64,
+    pub collections_full: u64,
+    pub points_accepted: u64,
+    pub points_dropped: u64,
+    pub failed_batches: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Aggregate {
+    count: u64,
+    sum_us: u64,
+    buckets: [u64; 5],
+}
+
+impl Aggregate {
+    fn empty() -> Self {
+        Self { count: 0, sum_us: 0, buckets: [0; 5] }
+    }
+
+    fn observe(&mut self, duration_us: u64) -> Result<(), Error> {
+        // Both metrics describe exactly the same population. Commit all three
+        // changes together, including the signed OTLP integer counter bound.
+        let count = bounds::add(self.count, 1, i64::MAX as u64).ok_or(Error::Overflow)?;
+        let sum = bounds::add(self.sum_us, duration_us, u64::MAX).ok_or(Error::Overflow)?;
+        let mut bucket = 0;
+        while bucket < UPPER_US.len() && duration_us > UPPER_US[bucket] {
+            bucket += 1;
+        }
+        let next = bounds::add(self.buckets[bucket], 1, u64::MAX).ok_or(Error::Overflow)?;
+        self.buckets[bucket] = next;
+        self.count = count;
+        self.sum_us = sum;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    start_ns: u64,
+    end_ns: u64,
+    values: Aggregate,
+}
+
+pub struct Meter {
+    resource: Resource,
+    temporality: Temporality,
+    start_ns: u64,
+    last_ns: u64,
+    values: Aggregate,
+    dirty: bool,
+    queue: VecDeque<Window>,
+    capacity: usize,
+    closed: bool,
+    counts: Counts,
+}
+
+impl Meter {
+    pub fn new(resource: Resource, temporality: Temporality, start_unix_ns: u64,
+        capacity: usize) -> Result<Self, Error> {
+        if !configured(resource.service) || !configured(resource.version) ||
+            capacity == 0 || capacity > MAX_WINDOWS { return Err(Error::Configuration); }
+        if start_unix_ns == 0 { return Err(Error::Time); }
+        Ok(Self {
+            resource, temporality, start_ns: start_unix_ns, last_ns: start_unix_ns,
+            values: Aggregate::empty(), dirty: false, queue: VecDeque::with_capacity(capacity),
+            capacity, closed: false, counts: Counts { observations_rejected: 0, collections_full: 0,
+                points_accepted: 0, points_dropped: 0, failed_batches: 0 },
+        })
+    }
+
+    /// One completed request, with elapsed time measured by the application.
+    pub fn observe(&mut self, duration_us: u64) -> Result<(), Error> {
+        let result = if self.closed { Err(Error::Closed) } else { self.values.observe(duration_us) };
+        if result.is_err() {
+            self.counts.observations_rejected = self.counts.observations_rejected.saturating_add(1);
+        } else {
+            self.dirty = true;
+        }
+        result
+    }
+
+    /// A refusal leaves the pending aggregate and both time boundaries intact.
+    pub fn collect(&mut self, end_unix_ns: u64) -> Result<(), Error> {
+        if self.closed { return Err(Error::Closed); }
+        if !bounds::chronological(self.last_ns, end_unix_ns) { return Err(Error::Time); }
+        if self.queue.len() >= self.capacity {
+            self.counts.collections_full = self.counts.collections_full.saturating_add(1);
+            return Err(Error::Full);
+        }
+        self.queue.push_back(Window {
+            start_ns: self.start_ns, end_ns: end_unix_ns, values: self.values,
+        });
+        self.last_ns = end_unix_ns;
+        self.dirty = false;
+        if self.temporality == Temporality::Delta {
+            self.start_ns = end_unix_ns;
+            self.values = Aggregate::empty();
+        }
+        Ok(())
+    }
+
+    /// On Full, export a batch and retry close. Successful close permits only drain.
+    pub fn close(&mut self, end_unix_ns: u64) -> Result<(), Error> {
+        if self.closed { return Ok(()); }
+        if self.dirty { self.collect(end_unix_ns)?; }
+        self.closed = true;
+        Ok(())
+    }
+
+    pub fn queued(&self) -> usize { self.queue.len() }
+    pub fn counts(&self) -> Counts { self.counts }
+
+    /// Attempt one FIFO batch. The callback must enforce the supplied timeout
+    /// and return only a bounded HTTP 200 protobuf response. Never replay a
+    /// batch after ambiguous delivery, a partial success or a protocol error.
+    pub fn export<F: FnOnce(&[u8], Duration) -> Result<Vec<u8>, Error>>(
+        &mut self, limit: usize, timeout: Duration, send: F,
+    ) -> Result<usize, Error> {
+        if limit == 0 || limit > MAX_BATCH || timeout.is_zero() ||
+            timeout > Duration::from_secs(60) { return Err(Error::Configuration); }
+        let size = limit.min(self.queue.len());
+        if size == 0 { return Ok(0); }
+        let mut windows = Vec::with_capacity(size);
+        for _ in 0..size {
+            if let Some(window) = self.queue.pop_front() { windows.push(window); }
+        }
+        let points = 2 * size as u64;
+        match self.deliver(&windows, points, timeout, send) {
+            Ok(rejected) => {
+                self.counts.points_accepted = self.counts.points_accepted.saturating_add(points - rejected);
+                self.counts.points_dropped = self.counts.points_dropped.saturating_add(rejected);
+                Ok(size)
+            }
+            Err(error) => {
+                self.counts.points_dropped = self.counts.points_dropped.saturating_add(points);
+                self.counts.failed_batches = self.counts.failed_batches.saturating_add(1);
+                Err(error)
+            }
+        }
+    }
+
+    fn deliver<F: FnOnce(&[u8], Duration) -> Result<Vec<u8>, Error>>(
+        &self, windows: &[Window], points: u64, timeout: Duration, send: F,
+    ) -> Result<u64, Error> {
+        let request = wire::encode(self.resource, self.temporality, windows)
+            .map_err(|_| Error::Encoding)?;
+        let start = Instant::try_now().map_err(|_| Error::Time)?;
+        let response = send(&request, timeout)?;
+        let elapsed = Instant::try_now().map_err(|_| Error::Time)?
+            .checked_duration_since(start).ok_or(Error::Time)?;
+        if elapsed >= timeout { return Err(Error::Timeout); }
+        wire::rejected(&response, points).map_err(|_| Error::Response)
+    }
+}

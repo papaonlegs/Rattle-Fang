@@ -1,0 +1,159 @@
+use crate::snapshot;
+use fang::{App, ApplicationError, BufferedHttpTransport, ByteRange, Request, RequestError, RequestValues,
+    Response, ServerConfig, Status, StreamOptions, StreamWriter, serve_streaming_http1_repeated};
+use fang_files::ranges::{Selection, select};
+use std::io::{self, Read};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const INPUT: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+const BLOCK: usize = 16_384;
+
+struct Transport {
+    input: &'static [u8],
+    output: Vec<u8>,
+}
+
+impl BufferedHttpTransport for Transport {
+    fn read_with_timeout(&mut self, data: &mut [u8], _: Duration) -> io::Result<usize> {
+        let n = self.input.len();
+        data[..n].copy_from_slice(self.input);
+        self.input = b"";
+        Ok(n)
+    }
+
+    fn write_with_timeout(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+        self.output.extend_from_slice(data);
+        Ok(data.len())
+    }
+}
+
+struct Payload {
+    data: Arc<Vec<u8>>,
+}
+
+impl Payload {
+    fn write(self, writer: &mut StreamWriter) -> Result<(), RequestError> {
+        for block in self.data.chunks(BLOCK) { writer.write(block)?; }
+        Ok(())
+    }
+}
+
+fn stream(item: Payload, owned: bool) -> Result<Response, ApplicationError> {
+    let options = StreamOptions { content_length: Some(item.data.len()), ..StreamOptions::default() };
+    let draft = if owned {
+        Response::stream_with(Status::Ok, options, move |writer: &mut StreamWriter| item.write(writer))
+    } else {
+        let pending = Mutex::new(Some(item));
+        Response::stream_with(Status::Ok, options, move |writer: &mut StreamWriter| {
+            let item = pending.lock().map_err(|_| "lock failed")?.take().ok_or("already taken")?;
+            item.write(writer)
+        })
+    };
+    draft.map_err(|_| ApplicationError::Internal)
+}
+
+fn control() {
+    assert_eq!(io::stdin().read(&mut [0u8; 1]).unwrap(), 1);
+}
+
+fn measure<F: FnMut()>(count: usize, counted: bool, mut exchange: F) {
+    for _ in 0..16 { exchange(); }
+    let mut samples = Vec::with_capacity(if counted { 0 } else { count });
+    if !counted {
+        println!("READY");
+        control();
+    }
+    snapshot();
+    let start = Instant::now();
+    for _ in 0..count {
+        let tick = Instant::now();
+        exchange();
+        if !counted { samples.push(tick.elapsed().as_nanos()); }
+    }
+    let elapsed = start.elapsed().as_nanos();
+    snapshot();
+    if !counted {
+        println!("DONE {}", elapsed);
+        control();
+    }
+    for ns in samples { println!("{}", ns); }
+}
+
+fn legacy(request: &Request, length: u64, tag: &[u8]) -> ByteRange {
+    let ranges = request.header_values(b"Range");
+    let conditions = request.header_values(b"If-Range");
+    match select(fang_files::Request::Get, length, &ranges, &conditions, tag) {
+        Selection::Full => ByteRange::Full,
+        Selection::Unsatisfiable => ByteRange::Unsatisfiable,
+        Selection::Partial(window) => ByteRange::Partial { start: window.start, bytes: window.bytes },
+    }
+}
+
+// Keep request parsing out of the selection interval. Compare against
+// the standalone storage selector as used by the original HTTP adapter.
+fn selections(present: bool, core: bool, count: usize, counted: bool, batch: usize) {
+    let mut app = App::new();
+    app.get(b"/", move |request: &Request, _: &mut RequestValues| {
+        let tag = b"\"fixed\"";
+        let mut length = 1_048_576u64;
+        measure(count, counted, || {
+            for _ in 0..batch {
+                length += 1;
+                let actual = if core { request.byte_range(length, tag) } else { legacy(request, length, tag) };
+                let expected = if present { ByteRange::Partial { start: 13, bytes: length - 13 } } else { ByteRange::Full };
+                assert_eq!(actual, expected);
+            }
+        });
+        Ok(Response::no_content())
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let with_range = b"GET / HTTP/1.1\r\nHost: localhost\r\nRange: bytes=13-\r\nIf-Range: \"fixed\"\r\nConnection: close\r\n\r\n";
+    let input = if present { with_range.as_slice() } else { INPUT };
+    let mut io = Transport { input, output: Vec::new() };
+    serve_streaming_http1_repeated(&mut io, &router, peer, &ServerConfig::default(), 1, || true).unwrap();
+    assert!(io.output.starts_with(b"HTTP/1.1 204 "));
+}
+
+pub fn run(counted: bool) {
+    let args: Vec<String> = std::env::args().collect();
+    let kind = args[1].as_str();
+    let mode = args[2].as_str();
+    let size = args[3].parse::<usize>().unwrap();
+    let count = args[4].parse::<usize>().unwrap();
+    assert!(count > 0 && count <= 100_000);
+    assert!(if counted { args.len() == 6 && args[5] == "--counters" } else { args.len() == 5 });
+    if let Some(width) = kind.strip_prefix("selection:") {
+        let batch = width.parse::<usize>().unwrap();
+        assert!(batch > 0 && batch <= 64 && (!counted || batch == 1));
+        assert!(size <= 1 && matches!(mode, "legacy" | "core"));
+        selections(size == 1, mode == "core", count, counted, batch);
+        return;
+    }
+    let plain = kind == "buffered";
+    let owned = mode == "owned";
+    assert!((plain && size == 64 && mode == "control")
+        || (kind == "stream" && (owned || mode == "mutex") && matches!(size, 64 | 1_048_576)));
+    let mut bytes = Vec::with_capacity(size);
+    for index in 0..size { bytes.push((index % 251) as u8); }
+    let mut expected = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", size).into_bytes();
+    expected.extend_from_slice(&bytes);
+    let data = Arc::new(bytes);
+    let mut app = App::new();
+    app.get(b"/", move |_: &Request, _: &mut RequestValues| {
+        if plain { return Response::new(Status::Ok, data.as_slice().to_vec()).ok_or(ApplicationError::Internal); }
+        stream(Payload { data: data.clone() }, owned)
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig::default();
+    let mut io = Transport { input: b"", output: Vec::with_capacity(expected.len()) };
+    measure(count, counted, || {
+        io.input = INPUT;
+        io.output.clear();
+        serve_streaming_http1_repeated(&mut io, &router, peer, &config, 1, || true).unwrap();
+        assert!(io.output == expected);
+    });
+}

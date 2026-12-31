@@ -1,0 +1,112 @@
+//! Refusal counts by cause and the schedule of a bounded admission wait.
+
+use crate::{Refusal, Rejected};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+const YIELDS: u32 = 8;
+const FIRST_PAUSE_US: u64 = 50;
+const LONGEST_PAUSE_US: u64 = 1000;
+
+/// Why a bounded admission returned the job. The job was not scheduled.
+pub enum AdmissionError<J> {
+    /// The queue answered. Waiting would not change a closed queue and could
+    /// hide overload, so a refusal is never retried.
+    Refused(Rejected<J>),
+    /// The admission lock stayed busy until the wait or the job timeout ended.
+    TimedOut(J, u64),
+    /// The caller's check ended the wait.
+    Cancelled(J, u64),
+    InvalidTimeout(J, u64),
+}
+
+impl<J> AdmissionError<J> {
+    pub fn into_job(self) -> J {
+        match self {
+            Self::Refused(rejected) => rejected.job,
+            Self::TimedOut(job, _) | Self::Cancelled(job, _) | Self::InvalidTimeout(job, _) => job,
+        }
+    }
+}
+
+/// Admission outcomes by cause. The first six add up to
+/// `ExecutorSnapshot::refused`. Concurrent submissions can fall between reads
+/// of two fields. All counters except `expired` wrap modulo 2^64.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmissionCounts {
+    pub full: u64,
+    pub cost_limit: u64,
+    pub closed: u64,
+    /// The admission lock was busy on a single attempt or for a whole wait.
+    pub contended: u64,
+    pub cancelled: u64,
+    pub invalid_timeout: u64,
+    /// Attempts inside bounded waits that found the lock busy. A later
+    /// attempt may have scheduled the job.
+    pub busy_attempts: u64,
+    /// Accepted jobs whose deadline passed before a handler started.
+    /// `ExecutorSnapshot::skipped` includes them.
+    pub expired: u64,
+}
+
+pub(super) struct Counters {
+    full: AtomicU64,
+    cost_limit: AtomicU64,
+    closed: AtomicU64,
+    contended: AtomicU64,
+    cancelled: AtomicU64,
+    invalid_timeout: AtomicU64,
+    busy_attempts: AtomicU64,
+}
+
+fn count(counter: &AtomicU64) { counter.fetch_add(1, Ordering::Relaxed); }
+
+impl Counters {
+    pub(super) fn new() -> Self {
+        Self {
+            full: AtomicU64::new(0), cost_limit: AtomicU64::new(0), closed: AtomicU64::new(0),
+            contended: AtomicU64::new(0), cancelled: AtomicU64::new(0),
+            invalid_timeout: AtomicU64::new(0), busy_attempts: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn refused(&self, reason: Refusal) {
+        count(match reason {
+            Refusal::Full => &self.full,
+            Refusal::CostLimit => &self.cost_limit,
+            Refusal::Closed => &self.closed,
+        });
+    }
+
+    pub(super) fn contended(&self) { count(&self.contended); }
+    pub(super) fn cancelled(&self) { count(&self.cancelled); }
+    pub(super) fn invalid_timeout(&self) { count(&self.invalid_timeout); }
+    pub(super) fn busy_attempt(&self) { count(&self.busy_attempts); }
+
+    pub(super) fn read(&self, expired: u64) -> AdmissionCounts {
+        AdmissionCounts {
+            full: self.full.load(Ordering::Relaxed),
+            cost_limit: self.cost_limit.load(Ordering::Relaxed),
+            closed: self.closed.load(Ordering::Relaxed),
+            contended: self.contended.load(Ordering::Relaxed),
+            cancelled: self.cancelled.load(Ordering::Relaxed),
+            invalid_timeout: self.invalid_timeout.load(Ordering::Relaxed),
+            busy_attempts: self.busy_attempts.load(Ordering::Relaxed),
+            expired,
+        }
+    }
+
+    pub(super) fn total(&self) -> u64 {
+        let counts = self.read(0);
+        counts.full.wrapping_add(counts.cost_limit).wrapping_add(counts.closed)
+            .wrapping_add(counts.contended).wrapping_add(counts.cancelled)
+            .wrapping_add(counts.invalid_timeout)
+    }
+}
+
+/// The holder needs the lock only briefly, so the first retries give up the
+/// CPU. A holder that lost its CPU for longer needs a real pause.
+pub(super) fn pause(attempt: u32) -> Option<Duration> {
+    let step = attempt.checked_sub(YIELDS)?;
+    Some(Duration::from_micros((FIRST_PAUSE_US << step.min(5)).min(LONGEST_PAUSE_US)))
+}

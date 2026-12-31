@@ -1,0 +1,63 @@
+use crate::{rss_legacy_http, rss_optimized_http, snapshot, COUNTED, json_path, postgres_path};
+use crate::measurement::{arguments, control, startup, released};
+use fang::{ApplicationError, CompletionConfig, ConcurrentConfig,
+    RouterBuilder, Server, ServerConfig, Status};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn http(size: usize, fast: bool) -> io::Result<()> {
+    let mut routes = RouterBuilder::new(&[]);
+    routes.add_pattern_with_completion(b"GET", b"/body", size, move |_, _, mut sender| {
+        let data = vec![b'x'; size];
+        if !sender.set_status(Status::Ok) { return Err(ApplicationError::Internal); }
+        let accepted = if fast { rss_optimized_http::body(&mut sender, data) } else { rss_legacy_http::body(&mut sender, data) };
+        if !accepted || !sender.publish().unwrap() { return Err(ApplicationError::Internal); }
+        Ok(())
+    }, &[]).unwrap();
+    let router = routes.build().unwrap();
+    let mut config = ServerConfig::default();
+    config.response_body_limit = size;
+    let server = Server::bind("127.0.0.1:0", config)?;
+    let address = server.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let watcher = scope.spawn(|| {
+            if COUNTED {
+                control();
+                snapshot();
+                println!("ARMED");
+            }
+            let _ = io::stdin().read(&mut [0u8; 1]);
+            if COUNTED { snapshot(); }
+            stop.store(true, Ordering::Release);
+        });
+        println!("READY {}", address.port());
+        let result = server.run_concurrent_with_completion(&router, &stop,
+            ConcurrentConfig { workers: 1, queue_capacity: 2, drain_timeout: Duration::ZERO },
+            CompletionConfig { extra_count: 2, initialized_bytes: 2 * (16512 + 2 * size) });
+        watcher.join().unwrap();
+        result
+    })
+}
+
+pub(crate) fn run() -> io::Result<()> {
+    let args = arguments();
+    let kind = args.kind;
+    let n = args.n;
+    if kind == b"http" {
+        assert!(!args.rss_phases);
+        assert!(matches!(n, 1024 | 65536 | 1048576));
+        return http(n, args.fast);
+    }
+    assert!(matches!(n, 1 | 10 | 100 | 1000));
+    startup(&args);
+    if kind == b"json" {
+        json_path::run(n, args.fast, args.count, args.counters, args.rss_phases);
+    } else {
+        postgres_path::run(kind, n, args.fast, args.count, args.counters, args.rss_phases);
+    }
+    released(&args);
+    Ok(())
+}

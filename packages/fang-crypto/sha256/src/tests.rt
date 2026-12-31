@@ -1,0 +1,87 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[test]
+fn standard_messages_and_lifecycle() {
+    let mut empty = Sha256::new(0).unwrap();
+    empty.update(b"").unwrap();
+    assert_eq!(empty.finish().unwrap(), [
+        0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14,
+        0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+        0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c,
+        0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+    ]);
+    assert_eq!(empty.finish(), Err(Error::Closed));
+    assert_eq!(empty.update(b""), Err(Error::Closed));
+    let mut abc = Sha256::new(3).unwrap();
+    abc.update(b"a").unwrap();
+    abc.update(b"bc").unwrap();
+    assert_eq!(abc.bytes(), 3);
+    assert_eq!(abc.finish().unwrap(), [
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+        0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+        0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+    ]);
+    let mut million = Sha256::new(1_000_000).unwrap();
+    let part = [b'a'; 1000];
+    for _ in 0..1000 { million.update(&part).unwrap(); }
+    assert_eq!(million.finish().unwrap(), [
+        0xcd, 0xc7, 0x6e, 0x5c, 0x99, 0x14, 0xfb, 0x92,
+        0x81, 0xa1, 0xc7, 0xe2, 0x84, 0xd7, 0x3e, 0x67,
+        0xf1, 0x80, 0x9a, 0x48, 0xa4, 0x97, 0x20, 0x0e,
+        0x04, 0x6d, 0x39, 0xcc, 0xc7, 0x11, 0x2c, 0xd0,
+    ]);
+}
+
+#[test]
+fn one_shot_agreement_and_bounds() {
+    let data = vec![0x5au8; MAX_CHUNK + 1];
+    for n in [1usize, 55, 56, 63, 64, 65, 127, 128, 129, MAX_CHUNK] {
+        let expected = sha256(&data[..n]).unwrap();
+        for split in [0, n / 2, n - 1, n] {
+            let mut state = Sha256::new(n as u64).unwrap();
+            state.update(&data[..split]).unwrap();
+            state.update(&data[split..n]).unwrap();
+            assert_eq!(state.finish().unwrap(), expected);
+        }
+    }
+    assert!(matches!(Sha256::new(MAX_TOTAL + 1), Err(Error::Limit)));
+    let mut state = Sha256::new(MAX_TOTAL).unwrap();
+    assert_eq!(state.update(&data), Err(Error::Limit));
+    assert_eq!(state.finish(), Err(Error::Closed));
+    let mut small = Sha256::new(4).unwrap();
+    small.update(b"123").unwrap();
+    assert_eq!(small.update(b"45"), Err(Error::Limit));
+    assert_eq!(small.bytes(), 3);
+    assert_eq!(small.finish(), Err(Error::Closed));
+}
+
+#[test]
+fn abandoned_and_stale_handles() {
+    for _ in 0..300 { drop(Sha256::new(8).unwrap()); }
+    let old = ffi::fang_digest_begin();
+    assert_ne!(old, 0);
+    ffi::fang_digest_cancel(old);
+    let mut fresh = Sha256::new(8).unwrap();
+    assert!(!ffi::fang_digest_update(old, b"x"));
+    ffi::fang_digest_cancel(old);
+    fresh.update(b"abc").unwrap();
+    assert_eq!(fresh.finish().unwrap(), sha256(b"abc").unwrap());
+}
+
+#[test]
+fn repeated_large_input_with_one_reused_buffer() {
+    let chunk = vec![0x31u8; MAX_CHUNK];
+    let limit = 16 * MAX_CHUNK as u64;
+    let mut full = Sha256::new(limit).unwrap();
+    let mut split = Sha256::new(limit).unwrap();
+    for _ in 0..16 {
+        full.update(&chunk).unwrap();
+        split.update(&chunk[..65]).unwrap();
+        split.update(&chunk[65..]).unwrap();
+    }
+    assert_eq!(split.bytes(), limit);
+    assert_eq!(full.finish().unwrap(), split.finish().unwrap());
+}

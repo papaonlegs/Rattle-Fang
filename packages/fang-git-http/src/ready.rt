@@ -1,0 +1,355 @@
+//! Git Smart HTTP for HTTP/1 readiness drivers. Only the worker touches storage
+//! and subprocesses. Application-owned scheduling also allows sharing a permit
+//! with a separate archive route without a new production dependency.
+mod worker;
+
+use super::{Access, CONTROL_BYTES, Denial, Limits, Operation, denied, name, private_with, project, protocol, staging};
+use fang::{ApplicationError as Error, BinaryAdmission, BinaryHeaders, BinaryProgress,
+    BinaryReply, BinarySignal, BinaryStream, BodyLimits, Request, RequestError,
+    Response, RouterBuilder, Status, StreamOptions};
+use fang_process_stream::ProcessOutput;
+use std::mem;
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// Called on the readiness thread. Parse into a non-secret lookup key, never
+/// block or retain plaintext. Called again after the worker stages the upload.
+pub type Identify = fn(&Request) -> Result<u64, Denial>;
+
+/// Largest lookup that a mount accepts, inline fields and owned heap memory together.
+pub const MAX_LOOKUP_BYTES: usize = 1024;
+
+/// An owned value that finds a credential on the worker, such as a login and a
+/// complete keyed digest. Never include the plaintext credential. Fang passes it
+/// only to authorize, never to Git. The worker clones and compares it. Either
+/// thread can drop it, so a destructor must not block.
+pub trait Lookup: Clone + Eq + Send + 'static {
+    /// All heap memory that this value owns, or zero when every field is inline.
+    /// Fang adds the inline size and answers 503 above MAX_LOOKUP_BYTES.
+    fn heap_bytes(&self) -> usize;
+}
+
+impl Lookup for u64 {
+    fn heap_bytes(&self) -> usize { 0 }
+}
+
+type Identifier<K> = Arc<dyn Fn(&Request) -> Result<K, Denial> + Send + Sync>;
+
+fn bounded<K: Lookup>(key: K) -> Result<K, Status> {
+    if key.heap_bytes().saturating_add(mem::size_of::<K>()) > MAX_LOOKUP_BYTES {
+        return Err(Status::ServiceUnavailable);
+    }
+    Ok(key)
+}
+
+/// Context is passed straight back to the application, never sent to Git.
+pub struct Push<C> {
+    pub context: C,
+    pub committer_name: String,
+    pub committer_email: String,
+    pub check_objects: bool,
+    pub auto_gc: bool,
+}
+
+/// Worker-side policy. Check the credential, rights and current repository
+/// binding together. Return the bare repository basename and stable actor.
+/// K is the value that the mount's identifier returns.
+pub trait Repositories<C, K = u64> {
+    /// Called before admission and again after staging, each time with its own key.
+    fn authorize(&self, key: K, owner: &str, project: &str, access: Access)
+        -> Result<(String, String), Denial>;
+    fn begin_push(&self, repository: &str, actor: &str) -> Result<Push<C>, Denial>;
+    /// Inspect individual accepted refs before persisting activity. Failure
+    /// does not alter the Git reply or dispatch a second receive-pack.
+    fn report(&self, context: C, result: &[u8]) -> Result<(), RequestError>;
+}
+
+/// One owned task per admitted RPC. Run once on a bounded application worker.
+/// Dropping it without a run releases the key and the mount's active slot.
+pub struct Task<K = u64> {
+    _charge: super::Slot,
+    root: Arc<String>,
+    owner: String,
+    project: String,
+    key: K,
+    op: Operation,
+    version: Option<Vec<u8>>,
+    link: Arc<Link<K>>,
+}
+
+enum Slot<K> {
+    Waiting,
+    Accept,
+    Bytes(Vec<u8>),
+    Ack(usize),
+    End(K),
+    Error(Status),
+    Body(Vec<u8>),
+    Output(ProcessOutput),
+}
+
+struct Link<K> {
+    signal: BinarySignal,
+    slot: Mutex<Slot<K>>,
+    wake: Condvar,
+    closed: AtomicBool,
+    limits: Limits,
+}
+
+struct Transfer<K> {
+    identify: Identifier<K>,
+    challenge: Arc<String>,
+    media: &'static [u8],
+    link: Arc<Link<K>>,
+    output: Option<ProcessOutput>,
+    needs_check: bool,
+}
+
+impl<K> Drop for Transfer<K> {
+    fn drop(&mut self) {
+        self.link.closed.store(true, Ordering::Release);
+        self.link.wake.notify_one();
+    }
+}
+
+impl<K> Link<K> {
+    fn poll<T, F: FnOnce(&mut Slot<K>) -> Result<T, Error>>(&self, pending: T, f: F) -> Result<T, Error> {
+        let mut slot = match self.slot.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::WouldBlock) => {
+                if !matches!(self.signal.notify(), Ok(true)) { return Err(Error::ServiceUnavailable); }
+                return Ok(pending);
+            }
+            Err(_) => return Err(Error::Internal),
+        };
+        let answer = f(&mut *slot);
+        let sent = matches!(&*slot, Slot::Bytes(_) | Slot::End(_));
+        drop(slot);
+        if sent { self.wake.notify_one(); }
+        answer
+    }
+}
+
+impl<K: Lookup> BinaryStream for Transfer<K> {
+    fn work_timeout(&self) -> Option<Duration> { Some(self.link.limits.timeout) }
+
+    fn admit(&mut self) -> Result<BinaryAdmission, Error> {
+        self.link.poll(BinaryAdmission::Pending, |slot| {
+            match slot {
+                Slot::Error(_) => {
+                    let Slot::Error(status) = mem::replace(slot, Slot::Waiting) else { return Err(Error::Internal); };
+                    Ok(BinaryAdmission::Refuse(private_with(Err(status), self.challenge.as_bytes())?))
+                }
+                Slot::Waiting => Ok(BinaryAdmission::Pending),
+                _ => Ok(BinaryAdmission::Accept),
+            }
+        })
+    }
+
+    fn consume(&mut self, data: &[u8]) -> Result<BinaryProgress, Error> {
+        self.link.poll(BinaryProgress::Pending, |slot| {
+            match slot {
+                Slot::Accept => {
+                    if !self.needs_check { return Err(Error::BadRequest); }
+                    *slot = Slot::Bytes(data[..data.len().min(65536)].to_vec());
+                    Ok(BinaryProgress::Pending)
+                }
+                Slot::Ack(size) => {
+                    let n = *size;
+                    *slot = Slot::Accept;
+                    Ok(BinaryProgress::Bytes(n))
+                }
+                Slot::Waiting | Slot::Bytes(_) => Ok(BinaryProgress::Pending),
+                _ => Err(Error::ServiceUnavailable),
+            }
+        })
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, Error> { Err(Error::Internal) }
+
+    fn reply_request(&mut self, req: &Request) -> Result<BinaryReply, Error> {
+        let output = &mut self.output;
+        let check = &mut self.needs_check;
+        let identify = &self.identify;
+        let challenge = self.challenge.as_bytes();
+        let media = self.media;
+        let timeout = self.link.limits.timeout;
+        self.link.poll(BinaryReply::Pending, |slot| {
+            match slot {
+                Slot::Waiting | Slot::End(_) => return Ok(BinaryReply::Pending),
+                Slot::Accept if *check => {
+                    *check = false;
+                    match identify(req).map_err(denied).and_then(bounded) {
+                        Ok(key) => *slot = Slot::End(key),
+                        Err(status) => return Ok(BinaryReply::Buffered(private_with(Err(status), challenge)?)),
+                    }
+                    return Ok(BinaryReply::Pending);
+                }
+                _ => {}
+            }
+            let response = match mem::replace(slot, Slot::Waiting) {
+                Slot::Error(status) => Err(status),
+                Slot::Body(data) => Ok(Response::binary(Status::Ok, media, data)?),
+                Slot::Output(producer) => {
+                    *output = Some(producer);
+                    return Ok(BinaryReply::Stream(Status::Ok, StreamOptions {
+                        content_length: None, idle_timeout: Some(timeout), total_timeout: Some(timeout), cancel: None,
+                    }));
+                }
+                _ => return Err(Error::Internal),
+            };
+            Ok(BinaryReply::Buffered(private_with(response, challenge)?))
+        })
+    }
+
+    fn headers(&mut self, headers: &mut BinaryHeaders) -> Result<(), Error> {
+        headers.content_type(self.media).map_err(|_| Error::Internal)?;
+        headers.add_header(b"Cache-Control", b"private, no-store").map_err(|_| Error::Internal)
+    }
+
+    fn produce(&mut self, bytes: &mut [u8]) -> Result<BinaryProgress, Error> {
+        self.output.as_mut().ok_or(Error::Internal)?.produce(bytes)
+    }
+}
+
+struct Mount<K, F> {
+    root: Arc<String>,
+    identify: Identifier<K>,
+    challenge: Arc<String>,
+    limits: Limits,
+    submit: F,
+    active: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[derive(Clone, Copy)]
+enum Route { Discover, Fetch, Push, Archive }
+
+fn select(req: &Request, route: Route) -> Result<Operation, Status> {
+    if let Some(value) = req.unique_header(b"Content-Encoding").map_err(|_| Status::UnsupportedMediaType)? {
+        if !value.eq_ignore_ascii_case(b"identity") { return Err(Status::UnsupportedMediaType); }
+    }
+    if !matches!(route, Route::Discover) && req.raw_query().is_some() { return Err(Status::BadRequest); }
+    if matches!(route, Route::Discover | Route::Archive) {
+        if req.has_header(b"Transfer-Encoding") ||
+            req.header(b"Content-Length").map_or(false, |len| len != b"0") { return Err(Status::BadRequest); }
+        if matches!(route, Route::Archive) { return Ok(Operation::Archive); }
+        return match req.raw_query() {
+            Some(b"service=git-upload-pack") => Ok(Operation::Discover(Access::Read)),
+            Some(b"service=git-receive-pack") => Ok(Operation::Discover(Access::Write)),
+            _ => Err(Status::NotFound),
+        };
+    }
+    let (op, expected): (Operation, &[u8]) = match route {
+        Route::Fetch => (Operation::Fetch, b"application/x-git-upload-pack-request"),
+        _ => (Operation::Push, b"application/x-git-receive-pack-request"),
+    };
+    if !matches!(req.unique_header(b"Content-Type"), Ok(Some(value)) if value.eq_ignore_ascii_case(expected)) {
+        return Err(Status::UnsupportedMediaType);
+    }
+    Ok(op)
+}
+
+impl<K: Lookup, F: Fn(Task<K>) -> bool> Mount<K, F> {
+    fn schedule(&self, req: &Request, route: Route, link: &Arc<Link<K>>) -> Result<Operation, Status> {
+        let key = (self.identify)(req).map_err(denied).and_then(bounded)?;
+        let owner = name(req.param(b"owner").ok_or(Status::NotFound)?)?;
+        let logical = project(req.param(b"project").ok_or(Status::NotFound)?)?;
+        let op = select(req, route)?;
+        let version = protocol(req)?.map(|v| v.to_vec());
+        let running = self.active.fetch_add(1, Ordering::AcqRel);
+        let charge = super::Slot(self.active.clone());
+        if running >= self.limits.max_active { return Err(Status::ServiceUnavailable); }
+        let task = Task { _charge: charge, root: self.root.clone(), owner: owner.to_string(),
+            project: logical.to_string(), key, op, version, link: link.clone() };
+        if !(self.submit)(task) { return Err(Status::ServiceUnavailable); }
+        Ok(op)
+    }
+
+    fn start(&self, req: &Request, route: Route, signal: BinarySignal) -> Result<Transfer<K>, Error> {
+        let link = Arc::new(Link { signal, wake: Condvar::new(), closed: AtomicBool::new(false),
+            limits: self.limits, slot: Mutex::new(Slot::Waiting) });
+        let (media, needs_check): (&'static [u8], bool) = match self.schedule(req, route, &link) {
+            Ok(op) => (op.media_type(), matches!(op, Operation::Fetch | Operation::Push)),
+            Err(status) => {
+                *link.slot.lock().map_err(|_| Error::Internal)? = Slot::Error(status);
+                (b"text/plain", false)
+            }
+        };
+        Ok(Transfer { identify: self.identify.clone(), challenge: self.challenge.clone(), link,
+            output: None, media, needs_check })
+    }
+}
+
+/// Register discovery, both Git RPCs and optionally /:owner/:project/archive.
+/// The callback must either move the task to a bounded executor immediately
+/// and return true or drop it and return false. Discard the builder on error.
+pub fn mount<F>(builder: &mut RouterBuilder, root: &str, limits: Limits, realm: &str,
+    identify: Identify, archive: bool, submit: F) -> Result<(), RequestError>
+where F: Fn(Task) -> bool + Send + Sync + 'static {
+    mount_with_lookup(builder, root, limits, realm, identify, archive, submit)
+}
+
+/// Like mount, with an identifier that owns this mount's application state and
+/// returns an owned lookup. It runs on the readiness thread under the same rules
+/// as Identify. An inline type above MAX_LOOKUP_BYTES fails registration.
+pub fn mount_with_lookup<K, I, F>(builder: &mut RouterBuilder, root: &str, limits: Limits, realm: &str,
+    identify: I, archive: bool, submit: F) -> Result<(), RequestError>
+where K: Lookup, I: Fn(&Request) -> Result<K, Denial> + Send + Sync + 'static,
+    F: Fn(Task<K>) -> bool + Send + Sync + 'static {
+    if mem::size_of::<K>() > MAX_LOOKUP_BYTES || !limits.valid() || !staging::private_root(root) ||
+        realm.is_empty() || realm.len() > 96 ||
+        !realm.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(b)) {
+        return Err("invalid ready Git configuration");
+    }
+    let server = Arc::new(Mount { root: Arc::new(root.to_string()), limits, identify: Arc::new(identify), submit,
+        challenge: Arc::new(format!("Basic realm=\"{}\"", realm)),
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)) });
+    let paths: &[(&[u8], &[u8], Route, usize)] = &[
+        (b"GET", b"/:owner/:project/info/refs", Route::Discover, 1),
+        (b"POST", b"/:owner/:project/git-upload-pack", Route::Fetch, CONTROL_BYTES),
+        (b"POST", b"/:owner/:project/git-receive-pack", Route::Push, limits.max_push_bytes),
+        (b"GET", b"/:owner/:project/archive", Route::Archive, 1),
+    ];
+    for &(method, path, route, bytes) in paths {
+        if matches!(route, Route::Archive) && !archive { continue; }
+        let mount = server.clone();
+        builder.add_pattern_with_binary(method, path, BodyLimits { bytes, time: limits.timeout },
+            move |req, _, signal| mount.start(req, route, signal), &[])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[derive(Clone, PartialEq, Eq)]
+struct Sample<T> { inline: T, heap: usize }
+
+#[cfg(test)]
+impl<T: Clone + Eq + Send + 'static> Lookup for Sample<T> {
+    fn heap_bytes(&self) -> usize { self.heap }
+}
+
+#[test]
+fn a_lookup_is_limited_by_its_inline_and_heap_bytes_together() {
+    assert!(bounded(u64::MAX).is_ok());
+    let room = MAX_LOOKUP_BYTES - mem::size_of::<Sample<[u8; 32]>>();
+    assert!(bounded(Sample { inline: [7u8; 32], heap: room }).is_ok());
+    for heap in [room + 1, usize::MAX] {
+        assert!(matches!(bounded(Sample { inline: [7u8; 32], heap }), Err(Status::ServiceUnavailable)));
+    }
+}
+
+#[test]
+fn registration_refuses_a_type_that_can_never_fit() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = format!("{}/repositories", std::env::var("TEST_TMPDIR").unwrap());
+    std::fs::create_dir(root.as_str()).unwrap();
+    std::fs::set_permissions(root.as_str(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let limits = Limits { max_active: 1, max_push_bytes: 1, max_download_bytes: 1, timeout: Duration::from_secs(1) };
+    let mut fits = RouterBuilder::new(&[]);
+    assert!(mount_with_lookup(&mut fits, &root, limits, "Git",
+        |_: &Request| Ok(Sample { inline: [0u8; 1016], heap: 0 }), false, |_| false).is_ok());
+    let mut exceeds = RouterBuilder::new(&[]);
+    assert!(mount_with_lookup(&mut exceeds, &root, limits, "Git",
+        |_: &Request| Ok(Sample { inline: [0u8; 1017], heap: 0 }), false, |_| false).is_err());
+}

@@ -1,5 +1,60 @@
 #![dialect(Rattle)]
 
+use crate::{Health, Replay, Safety};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Timer { Hold, Probe, Reopen }
+
+// Only open and half-open phases carry a timer. An expired probe window
+// reopens even on completion. A cooldown only advances on admission.
+#[total]
+pub(crate) fn timer(now: u64, until: u64, probing: bool, admitting: bool) -> Timer
+    ensures {
+        result ≡ cond (ltb now until) types.math-Timer.Hold
+            (cond probing types.math-Timer.Reopen (cond admitting types.math-Timer.Probe types.math-Timer.Hold))
+    }
+{
+    if now < until { return Timer::Hold; }
+    if probing { return Timer::Reopen; }
+    if admitting { Timer::Probe } else { Timer::Hold }
+}
+
+#[total]
+pub(crate) fn allows_replay(safety: Safety, health: Health, replay: Replay) -> bool
+    ensures {
+        result ≡ elim health [
+            types.Health.Success ↦ false
+          | types.Health.Neutral ↦ false
+          | types.Health.Failure ↦ elim safety [
+                types.Safety.NeverReplay ↦ false
+              | types.Safety.ReadOnlyIdempotent ↦ elim replay [
+                    types.Replay.Permanent ↦ false | _ ↦ true ]
+              | types.Safety.IdempotentNonAmbiguousOnly ↦ elim replay [
+                    types.Replay.TransientBeforeSend ↦ true
+                  | types.Replay.DefinitiveRetryableReply ↦ true
+                  | _ ↦ false ]
+            ]
+        ]
+    }
+{
+    if !matches!(health, Health::Failure) { return false; }
+    match safety {
+        Safety::NeverReplay => false,
+        Safety::ReadOnlyIdempotent => !matches!(replay, Replay::Permanent),
+        Safety::IdempotentNonAmbiguousOnly =>
+            matches!(replay, Replay::TransientBeforeSend | Replay::DefinitiveRetryableReply),
+    }
+}
+
+// A retry must leave time for work. Mathematical addition never wraps.
+#[total]
+pub(crate) fn retry_time(now: u64, delay: u64, deadline: u64) -> Option<u64>
+    ensures { result ≡ cond (ltb (now + delay) deadline) (Some (now + delay)) None }
+{
+    let start = (now as u128) + (delay as u128);
+    if start < deadline as u128 { Some(start as u64) } else { None }
+}
+
 // These bounded scalar transitions are used directly by the runtime owner.
 #[total]
 pub(crate) fn reserve(live: u32, capacity: u32) -> Option<u32>

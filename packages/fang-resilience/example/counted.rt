@@ -1,0 +1,43 @@
+#![dialect(Rust)]
+
+mod guards;
+use guards::Gate;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static MARKERS: AtomicUsize = AtomicUsize::new(0);
+
+// GDB counts only the requests between two calls to this named symbol.
+#[inline(never)]
+fn snapshot() {
+    MARKERS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args[1] == "calibrate" {
+        snapshot();
+        let mut data = Vec::<u8>::with_capacity(257);
+        let zeros = vec![0u8; 4096];
+        data.reserve_exact(513);
+        snapshot();
+        assert_eq!(data.capacity(), 513);
+        assert_eq!(zeros.len(), 4096);
+    } else {
+        let accept = args[2] == "1";
+        assert!(accept || args[2] == "0");
+        let n = args[3].parse::<usize>().unwrap();
+        assert!(n == 8 || n == 16);
+        let gate = Gate::new(&args[1], 1);
+        let held = if accept { None } else { Some(gate.acquire().unwrap()) };
+        assert_eq!(gate.offer(), accept);
+        snapshot();
+        for _ in 0..n { assert_eq!(gate.offer(), accept); }
+        snapshot();
+        assert_eq!(gate.active(), if accept { 0 } else { 1 });
+        drop(held);
+        assert_eq!(gate.active(), 0);
+        assert!(gate.offer());
+        assert_eq!(gate.active(), 0);
+    }
+    assert_eq!(MARKERS.load(Ordering::Relaxed), 2);
+}

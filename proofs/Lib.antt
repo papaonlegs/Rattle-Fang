@@ -9,6 +9,7 @@ pub mod LineBytes
 pub mod HeadLines
 pub mod Html
 pub mod InputErrors
+pub mod JsonStrings
 pub mod Mime
 pub mod TextInput
 pub mod TrustedProxies
@@ -30,6 +31,7 @@ from Rattle.fang.crate.proofs.Cors use any_appended, distinct_appended, first_fi
     same_but_case, sole_field, sole_is_one
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
 from Rattle.fang.crate.proofs.Html use escaped_is_no_shorter
+from Rattle.fang.crate.proofs.JsonStrings use nothing_is_left, other_byte_ends, plain_byte_goes_on
 from Rattle.fang.crate.proofs.Mime use last_dot, no_dot_before, same_but_case_is_tested
 from Rattle.fang.crate.proofs.TrustedProxies use difference_shows_prefix, entry_after_comma_is_nearest, goes_on,
     last_field_ends_the_list, nothing_has_a_comma, one_more_without_comma, only_entry_is_nearest, stops_at_malformed,
@@ -53,6 +55,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-closing-rest-def
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_credit-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-line_bytes-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_state-admission-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-identity-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-extra_budget-extra_policy-default_tactic
@@ -60,6 +63,9 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as mime-lookup-media_type-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as input_error-report-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as json_record-summary-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-length24-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-stream31-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-frame_end-default_tactic
 
 pub ruleset protocol-edges-default_tactic = (auto, get_elem?-eq-none)
 
@@ -68,6 +74,7 @@ byte_copy = all_equal {R = Equal} same
 
 pub ruleset protocol-head_lines-default_tactic = (auto, next_plain_byte)
 pub ruleset html-escaping-default_tactic = (auto, append-nil, append_assoc, escaped_is_no_shorter)
+pub ruleset json_scan-default_tactic = (auto, nothing_is_left, other_byte_ends, plain_byte_goes_on)
 pub ruleset mime-lookup-last_extension-default_tactic = (auto, last_dot, no_dot_before)
 
 pub protocol-head_lines-impl-Lines-run-returns {𝓁} : needs.protocol-head_lines-impl-Lines-run-returns-goal {𝓁}

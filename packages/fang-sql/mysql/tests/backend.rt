@@ -1,0 +1,165 @@
+#![dialect(Rust)]
+
+//! Disposable verified-TLS sessions only. All application data is synthetic.
+use fang_mysql::{Config, Connection, Error, Parameter, Reply, Value as Cell};
+use fang_sql::{Column, Compare, Id, Predicate, Set, Statement, Table, Type, Value, render_mysql};
+use fang_sql_mysql::execute;
+use std::fs::File;
+use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+const READ_SQL: &str = "SELECT `id`, `label` FROM `plans` WHERE `id` = ? LIMIT ?";
+const LABEL: &str = "O'Brien ? 雪";
+const RENDERS: usize = 8192;
+const QUERIES: usize = 32;
+
+fn id(name: &str) -> Id<'_> { Id::new(name).unwrap() }
+
+fn rows(reply: Reply) -> Vec<Vec<Cell>> {
+    let Reply::Rows(set) = reply else { panic!("expected result set"); };
+    set.rows
+}
+
+fn write(db: &mut Connection, stmt: &Statement<'_>) -> Result<(), Error> {
+    let plan = render_mysql(stmt).unwrap();
+    let Reply::Done(done) = execute(db, &plan)? else { return Err(Error::Protocol); };
+    assert_eq!(done.affected, 1);
+    Ok(())
+}
+
+// Both arms pass the actual output through the same observable check.
+#[inline(never)]
+fn observe_render(sql: &str, parameters: &[Value<'_>], verified: &AtomicUsize) {
+    assert_eq!(sql, READ_SQL);
+    assert!(parameters == &[Value::I64(5), Value::I64(1)]);
+    verified.fetch_add(1, Ordering::Relaxed);
+}
+
+fn render_time(stmt: &Statement<'_>, generated: bool) -> u128 {
+    let verified = AtomicUsize::new(0);
+    let start = Instant::now();
+    for _ in 0..RENDERS {
+        if generated {
+            let plan = render_mysql(stmt).unwrap();
+            observe_render(plan.sql(), plan.parameters(), &verified);
+        } else {
+            // Same owned SQL and parameter descriptors as the generated plan.
+            let sql = String::from(READ_SQL);
+            let parameters = vec![Value::I64(5), Value::I64(1)];
+            observe_render(sql.as_str(), &parameters, &verified);
+        }
+    }
+    let elapsed = start.elapsed().as_nanos();
+    assert_eq!(verified.load(Ordering::Relaxed), RENDERS);
+    elapsed
+}
+
+fn execute_time(db: &mut Connection, stmt: &Statement<'_>, generated: bool) -> Result<u128, Error> {
+    let plan = render_mysql(stmt).unwrap();
+    assert_eq!(plan.sql(), READ_SQL);
+    assert!(plan.parameters() == &[Value::I64(5), Value::I64(1)]);
+    let expected = vec![vec![Cell::I64(5), Cell::Text(LABEL.as_bytes().to_vec())]];
+    let start = Instant::now();
+    for _ in 0..QUERIES {
+        let reply = if generated {
+            execute(db, &plan)?
+        } else {
+            db.execute(READ_SQL, &[Parameter::I64(5), Parameter::I64(1)])?
+        };
+        assert_eq!(rows(reply), expected);
+    }
+    Ok(start.elapsed().as_nanos())
+}
+
+fn compare(db: &mut Connection, table: Table<'_>, predicates: &[Predicate<'_>]) -> Result<(), Error> {
+    let columns = [Column::named(id("id")), Column::named(id("label"))];
+    let stmt = Statement::Select {
+        table, columns: &columns, joins: &[], predicates, order: &[], limit: Some(1),
+    };
+    for round in 1..=4 {
+        for generated in [round % 2 == 0, round % 2 != 0] {
+            let render_ns = render_time(&stmt, generated);
+            let execute_ns = execute_time(db, &stmt, generated)?;
+            let mode = if generated { "generated" } else { "manual" };
+            println!("round={} mode={} renders={} render_ns={} queries={} execute_ns={}",
+                round, mode, RENDERS, render_ns, QUERIES, execute_ns);
+        }
+    }
+    Ok(())
+}
+
+fn exercise(db: &mut Connection, benchmark: bool) -> Result<(), Error> {
+    db.execute("CREATE TEMPORARY TABLE plans (
+        id BIGINT PRIMARY KEY, label VARCHAR(100) CHARACTER SET utf8mb4, payload VARBINARY(32),
+        enabled TINYINT, delta INT, note VARCHAR(16)) ENGINE=InnoDB", &[])?;
+    let table = Table::named(id("plans"));
+    let key = Column::named(id("id"));
+    let note = Column::named(id("note"));
+    let predicates = [Predicate::Compare(key, Compare::Eq, Value::I64(5))];
+    let values = [
+        Set { column: id("id"), value: Value::I64(5) },
+        Set { column: id("label"), value: Value::Text(LABEL) },
+        Set { column: id("payload"), value: Value::Bytes(&[0, 255]) },
+        Set { column: id("enabled"), value: Value::Bool(true) },
+        Set { column: id("delta"), value: Value::I32(-4) },
+        Set { column: id("note"), value: Value::Null(Type::Text) },
+    ];
+    db.begin()?;
+    write(db, &Statement::Insert { table, values: &values })?;
+    assert!(db.in_transaction());
+    db.commit()?;
+
+    let columns = [key, Column::named(id("label")), Column::named(id("payload")),
+        Column::named(id("enabled")), Column::named(id("delta")), note];
+    let filters = [predicates[0], Predicate::IsNull(note)];
+    let plan = render_mysql(&Statement::Select {
+        table, columns: &columns, joins: &[], predicates: &filters, order: &[], limit: Some(1),
+    }).unwrap();
+    let expected = vec![vec![Cell::I64(5), Cell::Text(LABEL.as_bytes().to_vec()),
+        Cell::Bytes(vec![0,255]), Cell::I64(1), Cell::I64(-4), Cell::Null]];
+    assert_eq!(rows(execute(db, &plan)?), expected);
+
+    let changes = [
+        Set { column: id("note"), value: Value::Text("ready") },
+        Set { column: id("payload"), value: Value::Null(Type::Bytes) },
+        Set { column: id("delta"), value: Value::Null(Type::I32) },
+    ];
+    let update = Statement::Update { table, values: &changes, predicates: &predicates };
+    db.begin()?;
+    write(db, &update)?;
+    assert!(rows(execute(db, &plan)?).is_empty());
+    db.rollback()?;
+    assert_eq!(rows(execute(db, &plan)?), expected);
+
+    write(db, &update)?;
+    let all = render_mysql(&Statement::Select {
+        table, columns: &columns, joins: &[], predicates: &predicates, order: &[], limit: None,
+    }).unwrap();
+    assert_eq!(rows(execute(db, &all)?), vec![vec![Cell::I64(5), Cell::Text(LABEL.as_bytes().to_vec()),
+        Cell::Null, Cell::I64(1), Cell::Null, Cell::Text(b"ready".to_vec())]]);
+    if benchmark { compare(db, table, &predicates)?; }
+    write(db, &Statement::Delete { table, predicates: &predicates })?;
+    assert!(rows(execute(db, &all)?).is_empty());
+    Ok(())
+}
+
+fn main() -> Result<(), Error> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 4 && args.len() != 5 { return Err(Error::InvalidInput); }
+    let benchmark = args.len() == 5;
+    if benchmark && args[4] != "--bench" { return Err(Error::InvalidInput); }
+    let mut password = Vec::new();
+    File::open(args[1].as_str()).map_err(|_| Error::Io)?
+        .take(1025).read_to_end(&mut password).map_err(|_| Error::Io)?;
+    let address = "127.0.0.1:13306".parse().map_err(|_| Error::InvalidInput)?;
+    let config = Config::new(address, "localhost", &args[2], "fang", "fang", &password)?;
+    let timeout = Duration::from_secs(8);
+    let mut db = Connection::connect(&config, timeout, timeout)?;
+    let version = rows(db.execute("SELECT VERSION()", &[])?);
+    assert!(matches!(&version[0][0], Cell::Text(bytes) if bytes.starts_with(args[3].as_bytes())));
+    let tls = rows(db.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'", &[])?);
+    assert!(matches!(&tls[0][1], Cell::Text(bytes) if !bytes.is_empty()));
+    println!("Verified database version {} and TLS session", args[3]);
+    exercise(&mut db, benchmark)
+}

@@ -1,0 +1,43 @@
+
+// Entry point of the allocation target. The two markers enclose one read of a page.
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static MARKERS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(never)]
+fn snapshot() {
+    MARKERS.fetch_add(1, Ordering::Relaxed);
+}
+
+// The same three requests as benchmarks/sync/counted.rt.
+fn calibrate() {
+    snapshot();
+    let mut data = Vec::<u8>::with_capacity(257);
+    let zeros = vec![0u8; 4096];
+    data.reserve_exact(513);
+    assert_eq!(data.capacity(), 513);
+    assert_eq!(zeros.len(), 4096);
+    drop(data);
+    drop(zeros);
+    snapshot();
+}
+
+fn main() {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let shape = args.next_bytes().unwrap();
+    if shape == b"calibrate" {
+        calibrate();
+    } else {
+        let mode = args.next_bytes().unwrap();
+        let document = page(shape, number(args.next_bytes().unwrap()));
+        let expected = read(&document, mode);
+        snapshot();
+        let size = read(&document, mode);
+        snapshot();
+        assert_eq!(size, expected);
+        println!("READ {}", size);
+    }
+    assert!(args.next_bytes().is_none());
+    assert_eq!(MARKERS.load(Ordering::Relaxed), 2);
+}

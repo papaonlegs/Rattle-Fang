@@ -1,0 +1,126 @@
+#![dialect(Rattle)]
+
+// Pure scalar transition contracts for the existing HTTP/2 session owner.
+// The caller owns its stream/history vectors, applies a successful admission
+// exactly once, and retains the existing error scope for malformed IDs.
+#[total]
+pub(crate) fn advance_highest(highest: u32, id: u32, seen: usize, limit: usize) -> Option<u32>
+    ensures { result ≡ cond (ltb highest id && ltb seen limit && leb id 2147483647 && eqb (id % 2) 1) (Some id) None }
+    ensures {
+        elim result [
+            None ↦ (id ≤ highest) ⊎ (limit ≤ seen) ⊎ (2147483647 < id) ⊎ ¬ (id % 2 ≡ 1)
+          | Some next ↦ (next ≡ id) × (highest < next) × (0 < next) × (next ≤ 2147483647)
+              × (next % 2 ≡ 1) × (seen + 1 ≤ limit)
+        ]
+    }
+{
+    if id <= highest || seen >= limit || id > 0x7fff_ffff || id % 2 != 1 { return None; }
+    Some(id)
+}
+
+#[total]
+pub(crate) fn can_open(draining: bool, admit: bool, active: usize, limit: usize) -> bool
+    ensures { result ≡ (not draining && admit && ltb active limit) }
+    ensures { result ≡ true → active + 1 ≤ limit }
+{
+    !draining && admit && active < limit
+}
+
+// Only the selected counter is changed by the caller. It supplies the normal
+// or terminal capacity independently; these functions do not own queue frames.
+#[total]
+pub(crate) fn reserve_position(used: usize, limit: usize) -> Option<usize>
+    ensures { result ≡ cond (ltb used limit) (Some (used + 1)) None }
+    ensures {
+        elim result [
+            None ↦ limit ≤ used
+          | Some next ↦ (next ≡ used + 1) × (next ≤ limit)
+        ]
+    }
+{
+    if used >= limit { return None; }
+    Some(used + 1)
+}
+
+#[total]
+pub(crate) fn release_position(used: usize) -> Option<usize>
+    ensures { result ≡ cond (ltb 0 used) (Some (used - 1)) None }
+    ensures {
+        elim result [
+            None ↦ used ≡ 0
+          | Some next ↦ next + 1 ≡ used
+        ]
+    }
+{
+    if used == 0 { return None; }
+    Some(used - 1)
+}
+
+// The two private owner buckets are configured respectively as
+// 256 tokens/s with burst 64, and 64 tokens/s with burst 32. The stored
+// tokens are thousandths of a token; the burst is scaled likewise.
+// Guard the scalar input so the contract is total even for a fabricated
+// state, and keep multiplication by a fixed small rate in each branch.
+#[total]
+pub(crate) fn refill(last: u64, now: u64, tokens: u64, rate: u64, burst: u64) -> Option<u64>
+    ensures {
+        result ≡ cond (ltb now last || ltb burst tokens) None
+            (cond (eqb rate 256 && eqb burst 64000)
+                (Some (min (tokens + min (now - last) burst * 256) burst))
+                (cond (eqb rate 64 && eqb burst 32000)
+                    (Some (min (tokens + min (now - last) burst * 64) burst))
+                    None))
+    }
+    ensures {
+        elim result [
+            None ↦ tokens ≡ tokens
+          | Some amount ↦ amount ≤ burst
+        ]
+    }
+{
+    if now < last || tokens > burst { return None; }
+    let elapsed = (now - last).min(burst);
+    if rate == 256 && burst == 64000 {
+        Some((tokens + elapsed * 256).min(burst))
+    } else if rate == 64 && burst == 32000 {
+        Some((tokens + elapsed * 64).min(burst))
+    } else {
+        None
+    }
+}
+
+#[total]
+pub(crate) fn spend_token(tokens: u64) -> Option<u64>
+    ensures { result ≡ cond (leb 1000 tokens) (Some (tokens - 1000)) None }
+    ensures {
+        elim result [
+            None ↦ tokens < 1000
+          | Some remaining ↦ remaining + 1000 ≡ tokens
+        ]
+    }
+{
+    if tokens < 1000 { return None; }
+    Some(tokens - 1000)
+}
+
+// Processing an already admitted stream monotonically advances this scalar.
+// Dispatch eligibility, exact once and stream ownership belong to the owner.
+#[total]
+pub(crate) fn processed_high_water(current: u32, id: u32) -> u32
+    ensures { result ≡ cond (ltb current id) id current }
+    ensures { (current ≤ result) × (id ≤ result) }
+{
+    if current < id { id } else { current }
+}
+
+#[total]
+pub(crate) fn freeze_cutoff(frozen: Option<u32>, processed: u32) -> u32
+    ensures {
+        elim frozen [
+            None ↦ result ≡ processed
+          | Some previous ↦ result ≡ previous
+        ]
+    }
+{
+    match frozen { Some(previous) => previous, None => processed }
+}

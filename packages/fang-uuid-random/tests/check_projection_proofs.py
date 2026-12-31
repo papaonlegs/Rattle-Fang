@@ -9,6 +9,14 @@ import tempfile
 
 PACKAGE = Path(__file__).resolve().parents[1]
 CODEC = Path("src/entropy_fields.rt")
+NATIVE_TESTS = frozenset("fang_uuid_random::" + name for name in (
+    "actual_provider_smoke", "explicit_rejection_and_failure_propagation",
+    "exact_projection_without_high_bit_leakage",
+    "projection_retains_each_of_the_74_bits_in_its_own_field",
+    "batch_admission_before_provider", "batch_exact_projection_and_one_call",
+    "batch_provider_failure_publishes_no_values", "batch_ceiling_and_real_provider",
+    "v4_layout_preserves_every_other_bit", "v4_propagates_provider_error",
+))
 CASES = (
     ("(a % 16) as u16", "(a % 15) as u16"),
     ("(a % 16) as u16", "(a % 32) as u16"),
@@ -37,7 +45,55 @@ def build(directory, negative=False):
     return completed
 
 
-def positive_native(directory):
+def require_native(run):
+    count = len(NATIVE_TESTS)
+    summary = f"{count} passed, 0 failed"
+    observed = []
+    summaries = []
+    for line in run.stdout.splitlines():
+        if re.match(r"^\s*(?:ok|failed|skipped|ignored)\b", line, re.IGNORECASE):
+            case = re.fullmatch(r"ok[ \t]+(fang_uuid_random::\S+)", line)
+            if not case or summaries:
+                raise AssertionError("unexpected native test result")
+            observed.append(case[1])
+        elif re.match(r"^\s*\d+\s+passed\b", line, re.IGNORECASE):
+            summaries.append(line)
+    if (run.returncode != 0 or len(observed) != count or set(observed) != NATIVE_TESTS
+            or summaries != [summary]):
+        raise AssertionError(f"expected exactly {count} named native tests and {summary!r}")
+
+
+def native_controls(run):
+    """Damage the real successful transcript without compiling another binary."""
+    first = re.search(r"^ok[ \t]+fang_uuid_random::\S+$", run.stdout, re.MULTILINE)
+    if first is None:
+        raise AssertionError("missing native control anchor")
+    line = first.group()
+    count = len(NATIVE_TESTS)
+    summary = f"{count} passed, 0 failed"
+    bad = (
+        ("missing", run.stdout.replace(line, "", 1), 0),
+        ("duplicate", run.stdout.replace(line, line + "\n" + line, 1), 0),
+        ("extra", run.stdout.replace(line, line + "\nok fang_uuid_random::extra", 1), 0),
+        ("substitution", run.stdout.replace(line, "ok fang_uuid_random::extra", 1), 0),
+        ("failed", run.stdout.replace(line, line.replace("ok", "failed", 1), 1), 0),
+        ("extra failure", run.stdout + "\nfailed fang_uuid_random::extra\n", 0),
+        ("stale total", run.stdout.replace(summary, f"{count - 1} passed, 0 failed", 1), 0),
+        ("failure count", run.stdout.replace(summary, f"{count} passed, 1 failed", 1), 0),
+        ("missing summary", run.stdout.replace(summary, "", 1), 0),
+        ("duplicate summary", run.stdout + "\n" + summary + "\n", 0),
+        ("failed command", run.stdout, 1),
+    )
+    for name, output, status in bad:
+        try:
+            require_native(subprocess.CompletedProcess(run.args, status, output))
+        except AssertionError:
+            continue
+        raise AssertionError("accepted corrupt native control: " + name)
+    print(f"Rejected {len(bad)} corrupt copies of native results", flush=True)
+
+
+def positive_native(directory, label):
     command = [
         "bazel", "test",
         "--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"],
@@ -50,19 +106,9 @@ def positive_native(directory):
         stderr=subprocess.STDOUT, text=True, timeout=600,
     )
     print(completed.stdout, flush=True)
-    expected = {"fang_uuid_random::" + name for name in (
-        "actual_provider_smoke", "explicit_rejection_and_failure_propagation",
-        "exact_projection_without_high_bit_leakage",
-        "projection_retains_each_of_the_74_bits_in_its_own_field",
-        "batch_admission_before_provider", "batch_exact_projection_and_one_call",
-        "batch_provider_failure_publishes_no_values", "batch_ceiling_and_real_provider",
-    )}
-    observed = re.findall(r"^ok\s+(fang_uuid_random::\S+)$", completed.stdout, re.MULTILINE)
-    summaries = re.findall(r"^(\d+) passed, (\d+) failed$", completed.stdout, re.MULTILINE)
-    if (completed.returncode != 0 or set(observed) != expected
-            or len(observed) != len(expected) or summaries != [(str(len(expected)), "0")]):
-        raise AssertionError("positive native projection did not execute all eight tests")
-    print("All eight actual native projection/provider tests passed", flush=True)
+    require_native(completed)
+    native_controls(completed)
+    print(f"{label} passed all {len(NATIVE_TESTS)} native tests", flush=True)
 
 
 def replace_one(source, old, new):
@@ -213,7 +259,7 @@ def main():
                              encoding="utf-8")
             if build(root).returncode != 0:
                 raise AssertionError("equivalent projection did not prove")
-            positive_native(root)
+            positive_native(root, "Equivalent projection")
             for index, (old, new) in enumerate(CASES):
                 codec.write_text(replace_one(original, old, new), encoding="utf-8")
                 run = build(root, negative=True)
@@ -224,7 +270,7 @@ def main():
             codec.write_text(original, encoding="utf-8")
             if build(root).returncode != 0:
                 raise AssertionError("restored original entropy projection did not prove")
-            positive_native(root)
+            positive_native(root, "Restored projection")
         finally:
             codec.write_text(original, encoding="utf-8")
             subprocess.run(["bazel", "shutdown"], cwd=root, check=False, timeout=60)

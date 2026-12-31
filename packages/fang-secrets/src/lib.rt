@@ -1,0 +1,112 @@
+#![dialect(Rust)]
+
+//! Single-owner secret buffers and explicit local startup-file loading.
+mod ffi;
+
+use fang_tls_openssl::cleanse;
+
+pub const MAX_BYTES: usize = 1_048_576;
+const MAX_PATH: usize = 4095;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Length { Exact(usize), AtMost(usize) }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Newline { Preserve, StripOneLf }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error { Policy, Length, Read, Decode }
+
+/// No formatting, implicit copy, resize, or access to unused storage.
+pub struct Secret {
+    storage: Vec<u8>,
+    used: usize,
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) { cleanse(self.storage.as_mut_slice()); }
+}
+
+impl Secret {
+    pub fn bytes(&self) -> &[u8] { &self.storage[..self.used] }
+
+    /// The writer gets one extra sentinel byte. It must report overflow
+    /// or use that byte if the decoded value exceeds the requested capacity.
+    pub fn decode<F: FnOnce(&mut [u8]) -> Result<usize, Error>>(
+        length: Length, writer: F,
+    ) -> Result<Self, Error> {
+        Self::fill(length, Newline::Preserve, writer)
+    }
+
+    pub fn copy_from(input: &[u8], length: Length) -> Result<Self, Error> {
+        Self::decode(length, |out| {
+            if input.len() >= out.len() { return Err(Error::Length); }
+            out[..input.len()].copy_from_slice(input);
+            Ok(input.len())
+        })
+    }
+
+    /// Explicit Linux policy. The path must be an absolute local path selected
+    /// by the application, under a trusted, stable directory hierarchy.
+    pub fn read_private(path: &str, length: Length, newline: Newline) -> Result<Self, Error> {
+        if path.len() > MAX_PATH || !path.starts_with("/") || path.as_bytes().contains(&0) {
+            return Err(Error::Policy);
+        }
+        Self::fill(length, newline, |out| {
+            let count = ffi::fang_secret_read_private(path.as_bytes(), out);
+            if count == 0 { return Err(Error::Read); }
+            Ok(count as usize)
+        })
+    }
+
+    fn fill<F: FnOnce(&mut [u8]) -> Result<usize, Error>>(
+        length: Length, newline: Newline, writer: F,
+    ) -> Result<Self, Error> {
+        let max = match length { Length::Exact(n) => n, Length::AtMost(n) => n };
+        if max == 0 || max > MAX_BYTES { return Err(Error::Policy); }
+        let limit = if newline == Newline::StripOneLf { max + 1 } else { max };
+        let mut secret = Self { storage: vec![0; limit + 1], used: 0 };
+        let mut n = writer(secret.storage.as_mut_slice())?;
+        if n == 0 || n > limit { return Err(Error::Length); }
+        if newline == Newline::StripOneLf && secret.storage[n - 1] == b'\n' { n -= 1; }
+        if n == 0 || n > max || (matches!(length, Length::Exact(_)) && n != max) {
+            return Err(Error::Length);
+        }
+        cleanse(&mut secret.storage[n..]);
+        secret.used = n;
+        Ok(secret)
+    }
+}
+
+#[test]
+fn binary_policy_and_partial_decode() {
+    assert_eq!(Secret::copy_from(b"a\0\n", Length::Exact(3)).unwrap().bytes(), b"a\0\n");
+    assert!(matches!(Secret::copy_from(b"", Length::AtMost(2)), Err(Error::Length)));
+    assert!(matches!(Secret::copy_from(b"a", Length::Exact(2)), Err(Error::Length)));
+    assert!(matches!(Secret::copy_from(b"abc", Length::AtMost(2)), Err(Error::Length)));
+    assert!(matches!(Secret::copy_from(b"a", Length::AtMost(0)), Err(Error::Policy)));
+    let failed = Secret::decode(Length::Exact(3), |out| {
+        out[0] = 9;
+        Err(Error::Decode)
+    });
+    assert!(matches!(failed, Err(Error::Decode)));
+    assert!(matches!(Secret::decode(Length::AtMost(2), |out| {
+        out.copy_from_slice(b"abc");
+        Ok(out.len())
+    }), Err(Error::Length)));
+    assert!(matches!(Secret::read_private("local", Length::Exact(3), Newline::Preserve),
+        Err(Error::Policy)));
+}
+
+#[test]
+fn strip_exactly_one_line_feed_before_length_check() {
+    let value = Secret::fill(Length::Exact(2), Newline::StripOneLf, |out| {
+        out[..3].copy_from_slice(b"x\n\n");
+        Ok(3)
+    }).unwrap();
+    assert_eq!(value.bytes(), b"x\n");
+    assert!(matches!(Secret::fill(Length::AtMost(1), Newline::StripOneLf, |out| {
+        out[0] = b'\n';
+        Ok(1)
+    }), Err(Error::Length)));
+}

@@ -1,0 +1,122 @@
+use crate::{Cause, Event, Format, Source};
+
+fn key(out: &mut String, format: Format, name: &str) {
+    match format {
+        Format::Text => {
+            out.push(' ');
+            out.push_str(name);
+            out.push('=');
+        }
+        Format::Json => {
+            out.push_str(",\"");
+            out.push_str(name);
+            out.push_str("\":");
+        }
+    }
+}
+
+// Every string is either a validated catalog label or a package-generated token.
+fn token(out: &mut String, format: Format, value: &str) {
+    if let Format::Json = format { out.push('"'); }
+    out.push_str(value);
+    if let Format::Json = format { out.push('"'); }
+}
+
+fn trace_hex(bytes: [u8; 16]) -> String {
+    let digits = b"0123456789abcdef";
+    let mut text = String::with_capacity(32);
+    for byte in bytes {
+        text.push(digits[(byte >> 4) as usize] as char);
+        text.push(digits[(byte & 15) as usize] as char);
+    }
+    text
+}
+
+fn source(out: &mut String, format: Format, location: Source) {
+    match format {
+        Format::Text => {
+            out.push_str(location.module.0);
+            out.push(':');
+            out.push_str(&location.line.to_string());
+        }
+        Format::Json => {
+            out.push_str("{\"module\":");
+            token(out, format, location.module.0);
+            key(out, format, "line");
+            out.push_str(&location.line.to_string());
+            out.push('}');
+        }
+    }
+}
+
+fn cause(out: &mut String, format: Format, entry: Cause) {
+    match format {
+        Format::Text => {
+            key(out, format, "cause");
+            out.push_str(entry.code.0);
+            if let Some(location) = entry.source {
+                out.push('@');
+                source(out, format, location);
+            }
+        }
+        Format::Json => {
+            out.push_str("{\"code\":");
+            token(out, format, entry.code.0);
+            if let Some(location) = entry.source {
+                key(out, format, "source");
+                source(out, format, location);
+            }
+            out.push('}');
+        }
+    }
+}
+
+pub(super) fn line(format: Format, event: &Event) -> String {
+    let mut out = match format {
+        Format::Text => String::from("level="),
+        Format::Json => String::from("{\"level\":"),
+    };
+    token(&mut out, format, event.level.name());
+    key(&mut out, format, "timestamp_ms");
+    out.push_str(&event.timestamp_ms.to_string());
+    key(&mut out, format, "code");
+    token(&mut out, format, event.code.0);
+    if let Some(id) = event.request_id {
+        key(&mut out, format, "request_id");
+        token(&mut out, format, &id.to_string());
+    }
+    if let Some(bytes) = event.trace_id {
+        key(&mut out, format, "trace_id");
+        token(&mut out, format, &trace_hex(bytes));
+    }
+    if let Some(attempt) = event.attempt {
+        key(&mut out, format, "attempt");
+        out.push_str(&attempt.to_string());
+    }
+    if let Some(elapsed) = event.elapsed_ms {
+        key(&mut out, format, "elapsed_ms");
+        out.push_str(&elapsed.to_string());
+    }
+    if let Some(retryable) = event.retryable {
+        key(&mut out, format, "retryable");
+        out.push_str(if retryable { "true" } else { "false" });
+    }
+    if let Some(location) = event.source {
+        key(&mut out, format, "source");
+        source(&mut out, format, location);
+    }
+
+    if let Format::Json = format {
+        key(&mut out, format, "causes");
+        out.push('[');
+    }
+    for (index, entry) in event.causes.iter().flatten().enumerate() {
+        if let Format::Json = format {
+            if index != 0 { out.push(','); }
+        }
+        cause(&mut out, format, *entry);
+    }
+    if let Format::Json = format { out.push_str("]}"); }
+    out.push('\n');
+    out
+}

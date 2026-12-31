@@ -1,10 +1,35 @@
 # Fang resilience policies (experimental)
 
-An independent, opt-in Rattle package for application-owned outbound calls. It does not depend on Fang, an HTTP client, database driver, network transport, random-number library, or a scheduler. It is not a generally reliable retrying client, service discovery system or distributed circuit breaker. Nothing is enabled in the ordinary framework.
+An independent, opt-in Rattle package for incoming transfer limits and application-owned outbound calls. Its only library dependency is the Rattle standard library. The application owns the transport, scheduling and mapping of overload to an HTTP response. Nothing is enabled in the ordinary framework.
+
+## Incoming transfers
+
+Construct a `PermitPool` once for a budget and clone its handle into the participating routes. Keep unrelated work on separate pools. This [placement decision](ADMISSION.md) compares six consumers.
+
+```rust
+use fang_resilience::PermitPool;
+
+let git = PermitPool::new(1).unwrap();
+let archive = git.clone();
+let files = PermitPool::new(1).unwrap();
+let rpc = git.try_acquire().unwrap();
+assert!(archive.try_acquire().is_none());
+let upload = files.try_acquire().unwrap();
+drop(rpc);
+assert_eq!(archive.active(), 0);
+assert_eq!(files.active(), 1);
+drop(upload);
+```
+
+`new` accepts capacities from 1 through `u32::MAX`. Each pool owns one reference-counted atomic counter and an immutable limit. `active()` is a snapshot, unsuitable for a check followed by a reservation. Call `try_acquire()` directly. A full observation returns `None` immediately. An atomic update lost to another thread is retried. There is no queue, sleep, fairness or bounded-step guarantee. A service can map refusal to 503 for shared capacity or 429 for a caller-specific limit.
+
+Move the non-cloneable `OwnedPermit` with its protected resources. It is `Send + 'static` and survives the issuing handles. Reserve once before setup. On successful handoff the response or cleanup owner takes that same permit. On refusal clean up any returned resources before dropping the permit. A deadline, cancellation signal or closed client socket does not release it. Arrange for child reaping, descriptor closure and any deferred work to finish before destruction. Forgetting the permit leaks capacity. A lease timer cannot safely reclaim it.
+
+The [independent process consumer](transfer/README.md) demonstrates this lifetime on loopback. The [inbound benchmark](example/ADMISSION.md) covers successful and refused work separately. The pool makes no outbound retry, circuit or health decisions. The outbound attempt below borrows its operation and must remain within that lifetime.
 
 ## Build and use
 
-Use the repository's pinned Rattle revision and Bazel 9.3.1. The [package workflow](../../.github/workflows/fang-resilience.yml) builds the independent package, proof-enabled tests, and a separate consumer workspace. The consumer uses an independent loopback peer written with Python's standard library. Run verification on the project's standard hosted GitHub Linux runner only.
+Use the repository's pinned Rattle revision and Bazel 9.3.1 on an approved Linux runner. The [package workflow](../../.github/workflows/fang-resilience.yml) builds the independent package, proof-enabled tests, and a separate consumer workspace. The consumer uses an independent loopback peer written with Python's standard library.
 
 ```rust
 use fang_resilience::{Config, PolicySet, Safety, Health, Replay, Decision};
@@ -53,4 +78,46 @@ The caller supplies circuit-health classification separately from replay status.
 
 A passive `snapshot()` returns current observed circuit state, physical in-flight count, observed retry tokens and bounded saturating endpoint counters. It retains no request paths, endpoint names, payloads, exception strings or user labels, and invokes no application callbacks under the mutex. Applications may export these counters separately. The counters are not an atomic global snapshot across multiple endpoint indices.
 
+`PolicySet::visit_metrics` copies one snapshot per endpoint, releases the
+mutex and calls the exporter in ascending index order. The visitor runs
+synchronously on the calling thread. Keep export work bounded. For example,
+sum the current number of physical attempts across at most 64 endpoints.
+
+```rust
+let mut active = 0u64;
+policies.visit_metrics(|_, sample| {
+    active += sample.in_flight as u64;
+});
+```
+
+The [timer, replay and retry-time contracts](src/math.rt) distinguish an
+expired probe window from an expired cooldown, specify every combination
+of operation safety, observed health and replay classification, and admit
+a retry start only strictly before the deadline. The [loopback example](example/main.rt)
+holds a real connection across an outage and starts recovery on another
+thread. A delayed success from the previous generation releases its slot.
+The next caller must still be refused until the single live probe finishes.
+The independent [peer](tests/peer.py) expects exactly nine requests,
+including one ambiguous write. The metrics visitor checks the same total
+and zero outstanding permits.
+
 Production code calls small total Rattle scalar transitions for capacity reservation/release, capped addition, probe quota, nonnegative remaining time and checked absolute deadline arithmetic. Two further contracts cover the actual guard that excludes stale tickets from circuit-state changes and the threshold decision used for opening and recovery. They specify those decisions, not the entire mutable state machine. The pure state machine's deterministic fixtures cover threshold/reset, stale completion, half-open probes and expiry, token refill/bounds, clock failure and replay/jitter rules. The separately linked consumer and real loopback peer check actual downstream EOF, timeout, circuit state/recovery, exact wire request counts, bounded replay and a coordinated concurrent bulkhead. Proof-enabled builds and the demonstrated scalar contracts do not prove the entire state machine, mutex/OS behavior, remote execution, fairness, transport deadlines or a no-overhead claim for an enabled policy. There are no changes to Fang's default runtime path or mandatory dependencies. Exact hosted results must be reviewed before claiming verification.
+
+## Measure healthy-call overhead
+
+On the pinned GitHub Ubuntu runner, from `example`, use
+
+```sh
+bazel build --override_module="rattle=$RATTLE_WORKSPACE" //:policy_overhead
+timeout 60s ./bazel-bin/policy_overhead > "$RUNNER_TEMP/policy-overhead.csv"
+```
+
+The [paired measurement](example/overhead.rt) runs one warmup then ten
+alternating pairs in one optimized binary. Each arm performs 100,000
+calls to the same non-inlined atomic increment on a single thread. Both arms check each returned counter value. The enabled arm wraps each increment
+in a fresh five-second operation with bulkhead, circuit and successful
+completion, without retries. The disabled arm bypasses policy calls.
+Divide elapsed nanoseconds by operations for each row and retain the
+individual pairs with the runner image and commit. Network, contention,
+service latency and retry costs are outside this measurement.
+The [Debian comparison](../../benchmarks/optional/resilience.md) reports paired elapsed time for this local operation.

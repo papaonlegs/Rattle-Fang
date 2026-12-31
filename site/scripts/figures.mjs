@@ -13,9 +13,9 @@ function image(title, width, height, content) {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img">
 <title>${escape(title)}</title>
 <style>
-  svg { background:#fff; --ink:#192f2c; --soft:#47645e; --rule:#e4eeea; --a:#047857; --b:#2563b6; --c:#96530b }
+  svg { background:#fff; --ink:#192f2c; --soft:#47645e; --rule:#e4eeea; --a:#047857; --b:#2563b6; --c:#96530b; --d:#8846ad }
   @media (prefers-color-scheme:dark) {
-    svg { background:#14201d; --ink:#f2faf7; --soft:#b5cbc4; --rule:#30433f; --a:#57d8a6; --b:#82baff; --c:#ffc474 }
+    svg { background:#14201d; --ink:#f2faf7; --soft:#b5cbc4; --rule:#30433f; --a:#57d8a6; --b:#82baff; --c:#ffc474; --d:#d8a6ff }
   }
   text { font:15px system-ui,sans-serif; fill:var(--ink); font-variant-numeric:tabular-nums }
   .label { font-weight:650 }
@@ -24,6 +24,7 @@ function image(title, width, height, content) {
   .s0 { fill:var(--a) }
   .s1 { fill:var(--b) }
   .s2 { fill:var(--c) }
+  .s3 { fill:var(--d) }
 </style>
 ${content}
 </svg>\n`;
@@ -95,10 +96,14 @@ function bars(title, series, metrics, rows, { sharedScale = false } = {}) {
 }
 
 function comparison(title, source) {
-  const rows = table(source, '| Payload | Mode | Clients | Fang req/s | Gin req/s | Req/s Δ | Fang/Gin P99 ms | P99 Δ |');
-  return bars(title, ['Fang', 'Gin'], ['Requests/s ↑', 'P99 latency (ms) ↓'],
-    rows.map(([payload, mode, clients, fang, gin, , p99]) => ({
-      label: `${payload} · ${clients}`, detail: mode, values: [[fang, gin], p99.split(' / ')],
+  const series = ['Fang', 'Gin', 'Axum', 'Keratine'];
+  const header = ['Payload', 'Mode', 'Clients',
+    ...series.map((name) => `${name} req/s`), ...series.map((name) => `${name} P99 ms`)];
+  const rows = table(source, `| ${header.join(' | ')} |`);
+  return bars(title, series, ['Requests/s ↑', 'P99 latency (ms) ↓'],
+    rows.map(([payload, mode, clients, ...values]) => ({
+      label: `${payload} · ${clients}`, detail: mode,
+      values: [values.slice(0, series.length), values.slice(series.length)],
     })));
 }
 
@@ -202,12 +207,12 @@ export const figures = new Map([
 
   ['routine', {
     page: 'benchmarks',
-    alt: 'Routine medians by payload, client count and connection mode. Higher throughput and lower P99 are preferable.',
+    alt: 'Throughput and P99 latency of Fang, Gin, Axum and Keratine with one and sixteen clients. Each group uses the same payload and connection mode.',
     render: (source) => comparison('Routine workload · 1 and 16 clients', source),
   }],
   ['extended', {
     page: 'benchmarks',
-    alt: 'Extended medians by payload, client count and connection mode. The 256-client plaintext result stretches the P99 scale.',
+    alt: 'Throughput and P99 latency of the four HTTP servers with 64, 256 and 1,024 clients. Higher throughput and lower P99 are preferable.',
     render: (source) => comparison('Extended workload · 64 to 1,024 clients', source),
   }],
   ['sync-traffic', {

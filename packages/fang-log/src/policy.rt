@@ -1,0 +1,13 @@
+#![dialect(Rattle)]
+
+/// Bytes admitted by both wire formats. The first byte must be a lowercase letter.
+#[total]
+pub(super) fn symbol_byte(byte: u8, first: bool) -> bool
+    ensures {
+        result ≡ ((leb 97 byte && leb byte 122)
+            || (not first && ((leb 48 byte && leb byte 57) || eqb byte 46 || eqb byte 95)))
+    }
+{
+    (byte >= b'a' && byte <= b'z') ||
+        (!first && ((byte >= b'0' && byte <= b'9') || byte == b'.' || byte == b'_'))
+}

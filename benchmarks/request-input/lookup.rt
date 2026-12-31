@@ -1,0 +1,144 @@
+#![dialect(Rust)]
+
+use fang::{App, Request, RequestValues, Response};
+use fang_auth::{BASIC_BYTES, BasicError, BasicProfile, GIT_BASIC_BYTES, with_basic};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+static MARKERS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(never)]
+fn snapshot() { MARKERS.fetch_add(1, Ordering::Relaxed); }
+
+fn calibrate() {
+    snapshot();
+    let mut data = Vec::<u8>::with_capacity(257);
+    let zeros = vec![0u8; 4096];
+    data.reserve_exact(513);
+    assert_eq!(data.capacity(), 513);
+    assert_eq!(zeros.len(), 4096);
+    drop(data);
+    drop(zeros);
+    snapshot();
+}
+
+fn control() { assert_eq!(io::stdin().read(&mut [0u8; 1]).unwrap(), 1); }
+
+fn score(value: Option<&[u8]>) -> usize {
+    match value {
+        None => 0,
+        Some(b"a,b") => 1,
+        _ => panic!("unexpected field value"),
+    }
+}
+
+fn lookup(request: &Request, kind: &str, borrowed: bool, name: &[u8]) -> usize {
+    if borrowed {
+        return match kind {
+            "first" => score(request.header(name)),
+            "unique" => match request.unique_header(name) { Ok(v) => score(v), Err(_) => 2 },
+            "has" => if request.has_header(name) { 1 } else { 0 },
+            _ => panic!("unknown lookup"),
+        };
+    }
+    let fields = request.header_values(name);
+    match kind {
+        "first" => score(fields.first().copied()),
+        "unique" => if fields.len() > 1 { 2 } else { score(fields.first().copied()) },
+        "has" => if fields.is_empty() { 0 } else { 1 },
+        _ => panic!("unknown lookup"),
+    }
+}
+
+fn basic(request: &Request, profile: BasicProfile, scratch: &mut [u8]) -> usize {
+    let result = with_basic(request, profile, scratch, |username, password| {
+        assert!(username == b"u" && password == b"p");
+    });
+    match result {
+        Ok(()) => 1,
+        Err(BasicError::Missing) => 0,
+        Err(BasicError::Repeated) => 2,
+        Err(BasicError::Malformed) => 3,
+        Err(BasicError::ScratchTooSmall) => panic!("short benchmark buffer"),
+    }
+}
+
+fn measure<F: Fn(usize) -> usize>(count: usize, diagnostic: bool, expected: usize, operation: F) {
+    for i in 0..16 { assert_eq!(operation(i), expected); }
+    let mut samples = Vec::with_capacity(if diagnostic { 0 } else { count });
+    if !diagnostic {
+        println!("READY");
+        control();
+    }
+    snapshot();
+    let start = Instant::now();
+    for i in 0..count {
+        let tick = Instant::now();
+        assert_eq!(operation(i), expected);
+        if !diagnostic { samples.push(tick.elapsed().as_nanos()); }
+    }
+    let elapsed = start.elapsed().as_nanos();
+    snapshot();
+    if !diagnostic {
+        println!("DONE {}", elapsed);
+        control();
+        for ns in samples { println!("{}", ns); }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args[1] == "calibrate" {
+        calibrate();
+        return;
+    }
+    let count = args[4].parse::<usize>().unwrap();
+    assert!(count > 0 && count <= 100000);
+    let diagnostic = args.len() == 6 && args[5] == "--counters";
+    let authentication = args[1].as_str() == "basic";
+    let fields = match (authentication, args[3].as_str()) {
+        (_, "0") => "",
+        (false, "1") => "x-Check: a,b\r\n",
+        (false, "2") => "x-Check: a,b\r\nX-CHECK: second\r\n",
+        (true, "1") => "Authorization: Basic dTpw\r\n",
+        (true, "2") => "Authorization: Basic dTpw\r\nauthorization: Basic dTpw\r\n",
+        (true, "3") => "Authorization: Basic dTpw!AAA\r\n",
+        _ => panic!("unknown fixture"),
+    };
+    let expected = if authentication || args[1].as_str() == "unique" {
+        args[3].parse::<usize>().unwrap()
+    } else if fields.is_empty() {
+        0
+    } else {
+        1
+    };
+    let wire = format!("GET / HTTP/1.1\r\nHost: local\r\n{}{}\r\n", "X-Other: v\r\n".repeat(12), fields);
+    let mut app = App::new();
+    app.get(b"/", move |request: &Request, _: &mut RequestValues| {
+        if authentication {
+            match args[2].as_str() {
+                "application" => measure(count, diagnostic, expected,
+                    |_| basic(request, BasicProfile::Application, &mut [0; BASIC_BYTES])),
+                "git" => measure(count, diagnostic, expected,
+                    |_| basic(request, BasicProfile::Git, &mut [0; GIT_BASIC_BYTES])),
+                _ => panic!("unknown profile"),
+            }
+        } else {
+            let borrowed = match args[2].as_str() {
+                "borrowed" => true,
+                "vector" => false,
+                _ => panic!("unknown arm"),
+            };
+            measure(count, diagnostic, expected, |i| {
+                let name: &[u8] = if i % 2 == 0 { b"X-Check" } else { b"x-check" };
+                lookup(request, args[1].as_str(), borrowed, name)
+            });
+        }
+        Ok(Response::no_content())
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let reply = fang::testing::exchange(&router, wire.as_bytes()).unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 204 "));
+    assert_eq!(MARKERS.load(Ordering::Relaxed), 2);
+}

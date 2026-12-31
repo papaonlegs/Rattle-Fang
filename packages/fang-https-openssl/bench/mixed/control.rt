@@ -1,0 +1,20 @@
+#![dialect(Rust)]
+
+mod ordinary;
+use fang::{Server, ServerConfig};
+use std::io;
+use std::sync::atomic::AtomicBool;
+use std::thread;
+
+fn main() -> io::Result<()> {
+    let stop = AtomicBool::new(false);
+    let router = ordinary::builder().build().unwrap();
+    let server = Server::bind("127.0.0.1:0", ServerConfig::default())?;
+    ordinary::ready(server.local_addr()?.port())?;
+    thread::scope(|scope| {
+        let serving = scope.spawn(|| server.run_concurrent(&router, &stop, ordinary::pool()));
+        let result = ordinary::shutdown(&stop);
+        serving.join().unwrap()?;
+        result
+    })
+}

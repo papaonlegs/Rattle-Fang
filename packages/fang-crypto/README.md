@@ -24,3 +24,15 @@ The private key buffer is cleansed on drop, including a failed generate, with no
 Use the separately versioned module and [shared optional OpenSSL backend](../fang-openssl-backend/README.md) through the existing adapter. The default private signed-source OpenSSL 3.5.10 and explicit reviewed system compatibility selection share the same adapter API and exact conditional imports. Host support and security-update policy are documented by that backend. Pinned Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1. The source module is not published to a registry; a consuming root can use the [independent consumer module](consumer/MODULE.bazel) as a local override example. No extra cryptographic library, Rattle FFI contract or core dependency is added.
 
 The [native size-admission helpers](src/policy.rt) state exact key, message and tag-size predicates in production-used proof contracts. The HMAC wrapper invokes only the existing adapter HMAC, randomness, equality and cleanse functions. The conditional verdict of a linked consumer includes the full existing adapter crate's ten foreign contracts (including unused TLS, SHA-256 and PBKDF2), not only the four callsites. The explicit exact allowlist does not introduce any new foreign symbol; its assumptions include no retained borrowed pointers and initialized outputs. No Rattle theorem proves OpenSSL, cryptographic strength, random entropy, constant time, system behavior or total secret erasure. Finite tests use the published full-length [RFC 4868 AUTH256-1](https://www.rfc-editor.org/rfc/rfc4868#section-2.7.2.1) and [RFC 4231 cases 6–7](https://www.rfc-editor.org/rfc/rfc4231#section-4.7) fixed vectors, invalid inputs, wrong keys/messages/tags, generated keys, concurrency and an independent module consumer. The [hosted run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51343134232/job/158619255973) at exact `7c14c6fe05ffe2446a4143aca743d7eeb272e93f` proved the three production-used admission contracts, passed all three named vector/negative/concurrent tests and the independent version-pinned module consumer, whose actual conditional verdict names the ten existing adapter contracts. The [workflow](../../.github/workflows/fang-crypto.yml) checks the [explicit symbol ledger](expected-axioms.txt) against the independent verdict. No new foreign symbol is accepted. This historical evidence does not establish a cryptographic theorem.
+
+## Authenticated records
+
+See the [opt-in AES-256-GCM target](aes_gcm/README.md) for a small-record
+candidate with separate provider imports. Review and verification of this
+target are pending. The HMAC target above keeps its existing dependency graph.
+
+## Incremental file integrity
+
+Use [the opt-in digest target](sha256/README.md) to process bounded chunks.
+Its separate experimental provider interface requires review. The HMAC
+target and its verification history above are unchanged.

@@ -1,0 +1,66 @@
+#![dialect(Rust)]
+
+//! Optional bounded incremental integrity digest.
+mod ffi;
+#[cfg(test)]
+mod tests;
+
+pub use fang_tls_openssl::sha256;
+pub const MAX_CHUNK: usize = 1_048_576;
+pub const MAX_TOTAL: u64 = u64::MAX / 8;
+pub const DIGEST_BYTES: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error { Limit, Closed, Provider }
+
+/// One opaque context. Failures are terminal, including over-limit updates.
+pub struct Sha256 {
+    id: u64,
+    count: u64,
+    limit: u64,
+}
+
+impl Sha256 {
+    pub fn new(limit: u64) -> Result<Self, Error> {
+        if limit > MAX_TOTAL { return Err(Error::Limit); }
+        let id = ffi::fang_digest_begin();
+        if id == 0 { return Err(Error::Provider); }
+        Ok(Self { id, count: 0, limit })
+    }
+
+    pub fn bytes(&self) -> u64 { self.count }
+
+    pub fn update(&mut self, data: &[u8]) -> Result<(), Error> {
+        if self.id == 0 { return Err(Error::Closed); }
+        if data.len() > MAX_CHUNK || data.len() as u64 > self.limit - self.count {
+            self.close();
+            return Err(Error::Limit);
+        }
+        if !data.is_empty() && !ffi::fang_digest_update(self.id, data) {
+            self.close();
+            return Err(Error::Provider);
+        }
+        self.count += data.len() as u64;
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> Result<[u8; 32], Error> {
+        if self.id == 0 { return Err(Error::Closed); }
+        let mut bytes = [0; DIGEST_BYTES];
+        let ok = ffi::fang_digest_finish(self.id, &mut bytes);
+        self.id = 0;
+        if !ok { return Err(Error::Provider); }
+        Ok(bytes)
+    }
+
+    fn close(&mut self) {
+        if self.id != 0 {
+            ffi::fang_digest_cancel(self.id);
+            self.id = 0;
+        }
+    }
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) { self.close(); }
+}

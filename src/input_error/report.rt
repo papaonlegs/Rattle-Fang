@@ -2,7 +2,8 @@
 
 //! Which errors are kept, and the status and the `error` code that report them.
 
-use crate::{InputError, InputErrorKind, JsonArray, JsonError, JsonWriter, Status};
+use super::list::ErrorList;
+use crate::{InputError, InputErrorKind, JsonError, JsonWriter, Status};
 
 pub(super) const ERROR_LIMIT: usize = 32;
 
@@ -74,7 +75,7 @@ pub(super) fn one(error: &InputError) -> Result<(Status, Vec<u8>), JsonError>
     Ok((status(is_rule(error.kind)), body))
 }
 
-/// The status and the body for a list of errors, in order.
+/// The status for all errors and the body for the first ones that fit, in order.
 pub(super) fn several(errors: &[InputError]) -> Result<(Status, Vec<u8>), JsonError>
     ensures {
         elim result [
@@ -83,13 +84,11 @@ pub(super) fn several(errors: &[InputError]) -> Result<(Status, Vec<u8>), JsonEr
         ]
     }
 {
-    let mut list = JsonArray::new();
+    let mut list = ErrorList::new();
     let mut only_rules = true;
     for error in errors {
         if !is_rule(error.kind) { only_rules = false; }
-        let item = object(error)?;
-        list = list.object(item)?;
+        list = list.add(object(error))?;
     }
-    let body = JsonWriter::new().array("errors", list)?.finish();
-    Ok((status(only_rules), body))
+    Ok((status(only_rules), list.finish()))
 }

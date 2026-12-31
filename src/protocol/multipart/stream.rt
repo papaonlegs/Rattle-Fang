@@ -1,0 +1,209 @@
+//! Report bounded parts without retaining their payload. Both multipart
+//! readers use the same delimiter state machine and header parser.
+
+use super::{FrameState, Framer, HEAD_END, MultipartError, MultipartLimits, PART_HEAD_LIMIT, part_head};
+
+/// All slices live only for this callback. The header block excludes the
+/// terminating CRLF pair. Filenames are untrusted display bytes.
+pub enum MultipartEvent<'a> {
+    Begin {
+        name: &'a [u8],
+        filename: Option<&'a [u8]>,
+        content_type: Option<&'a [u8]>,
+        headers: &'a [u8],
+    },
+    Data(&'a [u8]),
+    End,
+}
+
+/// A sink error ends delivery immediately and carries the caller's reason.
+#[derive(Debug)]
+pub enum MultipartStreamError<E> {
+    Input(MultipartError),
+    Sink(E),
+}
+
+/// Retains one delimiter, a bounded part header and counters. No reference
+/// to the request, an input block or the sink survives a call.
+pub struct MultipartStream {
+    framer: Framer,
+    part: Part,
+    failed: bool,
+}
+
+struct Part {
+    headers: Vec<u8>,
+    started: bool,
+    remaining: usize,
+    limits: MultipartLimits,
+    // Framing takes precedence until the current delimiter line completes.
+    // Never deliver over-budget bytes while waiting for that line.
+    pending: Option<MultipartError>,
+}
+
+impl Part {
+    fn begin<E, F: FnMut(MultipartEvent<'_>) -> Result<(), E>>(&mut self, sink: &mut F) -> Result<(), E> {
+        let headers = &self.headers[..self.headers.len() - HEAD_END.len()];
+        let head = match part_head(headers) {
+            Ok(value) => value,
+            Err(error) => {
+                self.pending = Some(error);
+                return Ok(());
+            }
+        };
+        let (count, bytes) = if head.filename.is_some() {
+            (&mut self.limits.files, self.limits.file_bytes)
+        } else {
+            (&mut self.limits.fields, self.limits.field_bytes)
+        };
+        if *count == 0 {
+            self.pending = Some(MultipartError::Limit);
+            return Ok(());
+        }
+        *count -= 1;
+        self.started = true;
+        self.remaining = bytes.min(self.limits.total_bytes);
+        sink(MultipartEvent::Begin {
+            name: &head.name,
+            filename: head.filename.as_deref(),
+            content_type: head.content_type.as_deref(),
+            headers,
+        })
+    }
+
+    fn feed<E, F: FnMut(MultipartEvent<'_>) -> Result<(), E>>(&mut self, input: &[u8], sink: &mut F)
+        -> Result<(), E> {
+        if self.pending.is_some() { return Ok(()); }
+        let mut offset = 0;
+        while !self.started && offset < input.len() {
+            self.headers.push(input[offset]);
+            offset += 1;
+            if self.headers.ends_with(HEAD_END) {
+                self.begin(sink)?;
+                if self.pending.is_some() { return Ok(()); }
+            } else if self.headers.len() == PART_HEAD_LIMIT + HEAD_END.len() {
+                self.pending = Some(MultipartError::Limit);
+                return Ok(());
+            }
+        }
+        let data = &input[offset..];
+        let count = data.len().min(self.remaining);
+        if count != 0 {
+            sink(MultipartEvent::Data(&data[..count]))?;
+            self.remaining -= count;
+            self.limits.total_bytes -= count;
+        }
+        if count < data.len() { self.pending = Some(MultipartError::Limit); }
+        Ok(())
+    }
+
+    fn end<E, F: FnMut(MultipartEvent<'_>) -> Result<(), E>>(&mut self, sink: &mut F)
+        -> Result<(), MultipartStreamError<E>> {
+        if let Some(error) = self.pending.take() { return Err(MultipartStreamError::Input(error)); }
+        if !self.started {
+            let error = if self.headers.len() > PART_HEAD_LIMIT { MultipartError::Limit } else { MultipartError::Malformed };
+            return Err(MultipartStreamError::Input(error));
+        }
+        self.started = false;
+        self.headers.clear();
+        sink(MultipartEvent::End).map_err(MultipartStreamError::Sink)
+    }
+}
+
+impl MultipartStream {
+    pub(crate) fn new(boundary: &[u8], limits: &MultipartLimits) -> Self {
+        let part = Part {
+            headers: Vec::with_capacity(PART_HEAD_LIMIT + HEAD_END.len()),
+            started: false,
+            remaining: 0,
+            limits: MultipartLimits {
+                fields: limits.fields, files: limits.files, field_bytes: limits.field_bytes,
+                file_bytes: limits.file_bytes, total_bytes: limits.total_bytes,
+            },
+            pending: None,
+        };
+        Self { framer: Framer::new(boundary), part, failed: false }
+    }
+
+    /// Supply only new bytes. A part emits Begin, zero or more nonempty Data
+    /// slices and End. Stage all output until a successful finish. An error
+    /// permanently ends this parser. Drop it on cancellation or input failure.
+    pub fn push<E, F: FnMut(MultipartEvent<'_>) -> Result<(), E>>(&mut self, input: &[u8], sink: &mut F)
+        -> Result<(), MultipartStreamError<E>> {
+        if self.failed { return Err(MultipartStreamError::Input(MultipartError::Malformed)); }
+        self.failed = true;
+        let initial = self.framer.position;
+        if input.len() > usize::MAX - initial { return Err(MultipartStreamError::Input(MultipartError::Limit)); }
+        // A possible delimiter crossing the block boundary is already a
+        // prefix of framer.delimiter. Replay it only if the match breaks.
+        let mut carried = match self.framer.state {
+            FrameState::Content(n) if self.framer.part_start.is_some() => n,
+            _ => 0,
+        };
+        let mut start = 0;
+        for (index, &byte) in input.iter().enumerate() {
+            let opening = self.framer.part_start.is_none();
+            if carried != 0 {
+                if let FrameState::Content(n) = self.framer.state {
+                    if byte != self.framer.delimiter[n] {
+                        self.part.feed(&self.framer.delimiter[..carried], sink).map_err(MultipartStreamError::Sink)?;
+                        carried = 0;
+                    }
+                }
+            }
+            let ended = self.framer.push(byte).map_err(MultipartStreamError::Input)?;
+            if let Some((_, end)) = ended {
+                if end > initial {
+                    self.part.feed(&input[start..end - initial], sink).map_err(MultipartStreamError::Sink)?;
+                }
+                self.part.end(sink)?;
+                start = index + 1;
+                carried = 0;
+            } else if opening {
+                start = index + 1;
+            }
+        }
+        // Hold the entire candidate suffix until its next byte is known.
+        let held = match self.framer.state {
+            FrameState::Content(n) => n,
+            FrameState::Delimiter => self.framer.delimiter.len(),
+            FrameState::PartLf | FrameState::CloseDash => self.framer.delimiter.len() + 1,
+            FrameState::Closed | FrameState::FinalLf | FrameState::Done => input.len(),
+        };
+        let end = input.len().saturating_sub(held);
+        if end > start { self.part.feed(&input[start..end], sink).map_err(MultipartStreamError::Sink)?; }
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Some application profiles require the optional final CRLF.
+    pub fn has_final_crlf(&self) -> bool { !self.failed && matches!(self.framer.state, FrameState::Done) }
+
+    /// Call at EOF. Reject a missing close, incomplete CRLF or previous failure.
+    pub fn finish(self) -> Result<(), MultipartError> {
+        if !self.failed && self.framer.finished() { Ok(()) } else { Err(MultipartError::Malformed) }
+    }
+}
+
+#[test]
+fn parser_buffers_stay_fixed_while_the_sink_receives_a_mebibyte() {
+    let limits = MultipartLimits { fields: 0, files: 1, field_bytes: 0, file_bytes: 1048576, total_bytes: 1048576 };
+    let mut parser = MultipartStream::new(b"b", &limits);
+    let head = parser.part.headers.capacity();
+    let delimiter = parser.framer.delimiter.capacity();
+    let mut size = 0;
+    let mut sink = |event: MultipartEvent<'_>| {
+        if let MultipartEvent::Data(bytes) = event { size += bytes.len(); }
+        Ok::<(), ()>(())
+    };
+    parser.push(b"--b\r\nContent-Disposition: form-data; name=f; filename=x\r\n\r\n", &mut sink).unwrap();
+    let block = [b'x'; 4096];
+    for _ in 0..256 {
+        parser.push(&block, &mut sink).unwrap();
+        assert_eq!(parser.part.headers.capacity(), head);
+        assert_eq!(parser.framer.delimiter.capacity(), delimiter);
+    }
+    parser.push(b"\r\n--b--", &mut sink).unwrap();
+    parser.finish().unwrap();
+    assert_eq!(size, 1048576);
+}

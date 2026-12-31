@@ -1,0 +1,235 @@
+//! One application publisher per HTTP/1 readiness stream.
+use crate::{ApplicationError, BinaryHeaders, BinaryProgress, BinaryReply, BinarySignal,
+    BinaryStream, Request, Status, StreamOptions};
+use crate::stream::{event_size, line_parts};
+use std::collections::VecDeque;
+use std::io;
+use std::sync::{Arc, Mutex, TryLockError, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// The earlier of the idle and total deadlines wins. An event larger than
+/// the listener's write unit spans multiple HTTP chunks.
+#[derive(Clone, Copy)]
+pub struct EventLimits {
+    /// 1..=256 queued events, up to 1 MiB of encoded data in total.
+    pub pending: usize,
+    /// 8..=16384 bytes per encoded event, including any ID line, field prefixes and LFs.
+    pub event_bytes: usize,
+    /// Renewed only by successful transport writes, including the response head.
+    pub idle: Duration,
+    /// Absolute write budget starting before the first response head write.
+    pub lifetime: Duration,
+}
+
+impl EventLimits {
+    fn options(&self) -> StreamOptions {
+        StreamOptions { idle_timeout: Some(self.idle), total_timeout: Some(self.lifetime),
+            ..StreamOptions::default() }
+    }
+
+    fn valid(&self) -> bool {
+        self.pending > 0 && self.pending <= 256 && self.event_bytes >= 8
+            && self.event_bytes <= 16384 && self.pending * self.event_bytes <= 1048576
+            && self.options().valid()
+    }
+}
+
+/// The value of an SSE `id` field, which a browser returns in `Last-Event-ID`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct EventId<'a>(&'a str);
+
+impl<'a> EventId<'a> {
+    /// Accept 1..=256 printable ASCII bytes without a leading or trailing space.
+    /// CR, LF and NUL cannot occur in the field. Fang refuses or trims the other
+    /// excluded bytes in a request. An empty ID would erase the client's cursor.
+    pub fn new(id: &'a str) -> Option<Self> {
+        let bytes = id.as_bytes();
+        let valid = !bytes.is_empty() && bytes.len() <= 256 && bytes.iter().all(|b| *b >= 32 && *b <= 126)
+            && !bytes.starts_with(b" ") && !bytes.ends_with(b" ");
+        if valid { Some(Self(id)) } else { None }
+    }
+}
+
+struct Queue {
+    events: Mutex<VecDeque<Vec<u8>>>,
+    finished: AtomicBool,
+    limits: EventLimits,
+}
+
+/// Busy, Full and TooLarge reject without enqueueing. Closed is terminal.
+/// It can occur after insertion, so the last event might already be on the wire.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EventError { Busy, Full, TooLarge, Closed }
+
+/// Move to an external coordinator. Drop to finish after the accepted FIFO.
+/// An old handle does not keep the connection or its event buffers alive.
+pub struct EventSender {
+    queue: Weak<Queue>,
+    signal: BinarySignal,
+}
+
+impl EventSender {
+    pub fn is_closed(&self) -> bool { self.signal.is_closed() || self.signal.is_cancelled() }
+
+    /// Enqueue one UTF-8 data event. Never wait for capacity or socket I/O.
+    pub fn send_data(&mut self, text: &str) -> Result<(), EventError> {
+        self.enqueue(None, text, BinarySignal::notify)
+    }
+
+    /// Enqueue one data event that moves the client's cursor to `id` once its
+    /// final blank line arrives. The ID line counts against `event_bytes`.
+    pub fn send_event(&mut self, id: EventId<'_>, text: &str) -> Result<(), EventError> {
+        self.enqueue(Some(id), text, BinarySignal::notify)
+    }
+
+    fn enqueue<F: FnMut(&BinarySignal) -> io::Result<bool>>(&mut self, id: Option<EventId<'_>>, text: &str,
+        notify: F) -> Result<(), EventError> {
+        if self.is_closed() { return Err(EventError::Closed); }
+        let queue = self.queue.upgrade().ok_or(EventError::Closed)?;
+        let mut rest = text.as_bytes();
+        let prefix = id.map_or(0, |id| b"id: ".len() + id.0.len() + 1);
+        let size = queue.limits.event_bytes.checked_sub(prefix).and_then(|left| event_size(rest, left))
+            .ok_or(EventError::TooLarge)?;
+        let mut event = Vec::with_capacity(prefix + size);
+        if let Some(id) = id {
+            event.extend_from_slice(b"id: ");
+            event.extend_from_slice(id.0.as_bytes());
+            event.push(b'\n');
+        }
+        loop {
+            let (line, next) = line_parts(rest);
+            event.extend_from_slice(b"data: ");
+            event.extend_from_slice(line);
+            event.push(b'\n');
+            match next { Some(tail) => rest = tail, None => break }
+        }
+        event.push(b'\n');
+        let result = {
+            let mut events = match queue.events.try_lock() {
+                Ok(events) => events,
+                Err(TryLockError::WouldBlock) => return Err(EventError::Busy),
+                Err(_) => return Err(self.abort()),
+            };
+            if events.len() == queue.limits.pending {
+                Err(EventError::Full)
+            } else {
+                events.push_back(event);
+                Ok(())
+            }
+        };
+        // The driver can observe a busy lock and park. Wake after releasing
+        // it even on Full, so the existing head cannot be stranded.
+        self.wake(notify)?;
+        result
+    }
+
+    // Retry an interrupted write once, without reinserting or holding the
+    // queue lock. A second failure must not strand the owner until expiry.
+    fn wake<F: FnMut(&BinarySignal) -> io::Result<bool>>(&self, mut notify: F) -> Result<(), EventError> {
+        let result = match notify(&self.signal) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => notify(&self.signal),
+            other => other,
+        };
+        match result {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(EventError::Closed),
+            Err(_) => Err(self.abort()),
+        }
+    }
+
+    fn abort(&self) -> EventError {
+        // A live lease latches cancellation before its wake write. Even if
+        // that write fails, the owner checks the latch between polling turns.
+        // Retracting the event is unsafe once the driver can observe it.
+        let _ = self.signal.cancel();
+        EventError::Closed
+    }
+
+    /// Ask the owner to discard outstanding delivery. Previously written
+    /// bytes can still reach the peer.
+    pub fn cancel(self) { let _ = self.signal.cancel(); }
+}
+
+impl Drop for EventSender {
+    fn drop(&mut self) {
+        if self.is_closed() { return; }
+        if let Some(queue) = self.queue.upgrade() {
+            queue.finished.store(true, Ordering::Release);
+            let _ = self.wake(BinarySignal::notify);
+        }
+    }
+}
+
+/// Register through RouterBuilder::add_pattern_with_binary on GET and
+/// explicitly on HEAD. The registration callback must return promptly.
+pub struct ReadyEvents<F> {
+    queue: Arc<Queue>,
+    signal: BinarySignal,
+    open: Option<F>,
+    offset: usize,
+}
+
+impl<F: FnOnce(EventSender) -> Result<(), ApplicationError>> ReadyEvents<F> {
+    /// Reject nonempty input before subscribing. HEAD never issues a publisher.
+    pub fn new(request: &Request, signal: BinarySignal, limits: EventLimits, open: F)
+        -> Result<Self, ApplicationError> {
+        if !limits.valid() { return Err(ApplicationError::Internal); }
+        // Reject known payloads before binary admission can send 100 Continue.
+        // For chunked framing the first decoded span is the earliest evidence.
+        if let Some(length) = request.header(b"Content-Length") {
+            if crate::content_length::decode(length) != Some(0) { return Err(ApplicationError::BadRequest); }
+        }
+        let open = match request.method() {
+            b"GET" => Some(open),
+            b"HEAD" => None,
+            _ => return Err(ApplicationError::BadRequest),
+        };
+        let queue = Arc::new(Queue {
+            events: Mutex::new(VecDeque::with_capacity(limits.pending)),
+            finished: AtomicBool::new(false), limits,
+        });
+        Ok(Self { queue, signal, open, offset: 0 })
+    }
+}
+
+impl<F: FnOnce(EventSender) -> Result<(), ApplicationError>> BinaryStream for ReadyEvents<F> {
+    fn consume(&mut self, _: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        Err(ApplicationError::BadRequest)
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        if let Some(open) = self.open.take() {
+            open(EventSender { queue: Arc::downgrade(&self.queue), signal: self.signal.clone() })?;
+        }
+        Ok(BinaryReply::Stream(Status::Ok, self.queue.limits.options()))
+    }
+
+    fn headers(&mut self, headers: &mut BinaryHeaders) -> Result<(), ApplicationError> {
+        headers.content_type(b"text/event-stream").map_err(|_| ApplicationError::Internal)
+    }
+
+    fn produce(&mut self, output: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        let mut events = match self.queue.events.try_lock() {
+            Ok(events) => events,
+            Err(TryLockError::WouldBlock) => return Ok(BinaryProgress::Pending),
+            Err(_) => return Err(ApplicationError::Internal),
+        };
+        let Some(event) = events.front() else {
+            if self.queue.finished.load(Ordering::Acquire) { return Ok(BinaryProgress::Bytes(0)); }
+            return Ok(BinaryProgress::Pending);
+        };
+        let n = output.len().min(event.len() - self.offset);
+        if n == 0 { return Err(ApplicationError::Internal); }
+        output[..n].copy_from_slice(&event[self.offset..self.offset + n]);
+        self.offset += n;
+        if self.offset == event.len() {
+            events.pop_front();
+            self.offset = 0;
+        }
+        Ok(BinaryProgress::Bytes(n))
+    }
+}
+
+#[cfg(test)]
+mod tests;

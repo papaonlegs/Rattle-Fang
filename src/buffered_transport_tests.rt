@@ -473,3 +473,21 @@ fn streaming_transport_rejects_bad_writes_and_never_terminates_a_failed_stream()
     assert!(serve_streaming_http1_repeated(&mut failed, &router, peer, &config, 1, || true).is_err());
     assert_eq!(failed.output.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n");
 }
+
+#[test]
+fn fixed_stream_counts_payload_across_fragmented_writes() {
+    let mut app = App::new();
+    app.get(b"/", |_: &Request, _: &mut RequestValues| {
+        let options = crate::StreamOptions { content_length: Some(10), ..crate::StreamOptions::default() };
+        Response::stream_with(Status::from_code(451).unwrap(), options, |w: &mut crate::StreamWriter| {
+            w.write(b"\0\xff123")?;
+            w.write(b"45678")
+        }).map_err(|_| crate::ApplicationError::Internal)
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let mut io = Fragmented { input: b"GET / HTTP/1.1\r\nHost:x\r\n\r\n", offset: 0, output: Vec::new() };
+    crate::serve_streaming_http1_repeated(&mut io, &router, peer, &ServerConfig::default(), 1, || true).unwrap();
+    assert_eq!(io.output.as_slice(),
+        b"HTTP/1.1 451 Unavailable For Legal Reasons\r\nConnection: close\r\nContent-Length: 10\r\n\r\n\0\xff12345678");
+}

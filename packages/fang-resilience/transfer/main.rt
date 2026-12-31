@@ -1,0 +1,144 @@
+#![dialect(Rust)]
+
+//! Loopback-only admission fixture. Each route owns a clone of its budget.
+//! Slow cleanup is controlled by a separate request for deterministic tests.
+use fang::{App, ApplicationError, ConcurrentConfig, Request, RequestError, RequestValues,
+    Response, ServerConfig, Status};
+use fang_process_stream::ProcessStream;
+use fang_resilience::{OwnedPermit, PermitPool};
+use rattle_process::{Command, Group, Stdio};
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const LIMIT: usize = 64 * 1024 * 1024;
+
+struct Cleanup {
+    pid: i32,
+    delay: Option<Arc<AtomicUsize>>,
+    _permit: OwnedPermit,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        // ProcessStream has already reaped the child. Model another resource
+        // owned by this transfer whose cleanup may still be in progress.
+        if let Some(stage) = &self.delay {
+            assert_eq!(stage.swap(1, Ordering::AcqRel), 0);
+        }
+        println!("cleanup {}", self.pid);
+        io::stdout().flush().unwrap();
+        if let Some(stage) = &self.delay {
+            let start = Instant::now();
+            while stage.load(Ordering::Acquire) != 2 {
+                assert!(start.elapsed() < Duration::from_secs(15));
+                thread::sleep(Duration::from_millis(1));
+            }
+            stage.store(0, Ordering::Release);
+        }
+        // _permit is dropped after this method returns.
+    }
+}
+
+fn produce(mode: &[u8], permit: OwnedPermit, cancel: Arc<AtomicBool>, stage: Arc<AtomicUsize>)
+    -> Result<Response, RequestError> {
+    let mut command = match mode {
+        b"ok" => {
+            let mut print = Command::new(b"/usr/bin/printf");
+            print.arg(b"abc");
+            print
+        }
+        b"disconnect" => Command::new(b"/usr/bin/yes"),
+        b"timeout" | b"cancel" | b"setup" | b"reject" | b"abandon" | b"head" => {
+            let mut sleep = Command::new(b"/usr/bin/sleep");
+            sleep.arg(b"20");
+            sleep
+        }
+        _ => return Err("unsupported fixture mode"),
+    };
+    let length = if mode == b"timeout" { Duration::from_secs(1) } else { Duration::from_secs(12) };
+    let deadline = Instant::now().checked_add(length).ok_or("deadline")?;
+    let output = if mode == b"setup" { Stdio::Null } else { Stdio::Pipe };
+    let child = command.stdin(Stdio::Pipe).stdout(output).stderr(Stdio::Null)
+        .group(Group::NewGroup).spawn().map_err(|_| "spawn")?;
+    let delay = if matches!(mode, b"cancel" | b"disconnect") { Some(stage) } else { None };
+    let owner = Cleanup { pid: child.id(), delay, _permit: permit };
+    let stream = ProcessStream::new(child, owner, deadline, LIMIT);
+    if mode == b"setup" {
+        // Reject a live child without a stdout pipe before creating a producer.
+        assert!(stream.is_err());
+        return Ok(Response::no_content());
+    }
+    let mut stream = stream?;
+    if mode == b"cancel" {
+        cancel.store(false, Ordering::Release);
+        stream = stream.with_cancellation(cancel);
+    }
+    if mode == b"reject" {
+        // The next owner refuses this producer's impossible exact length.
+        assert!(stream.response(Vec::new(), Some(LIMIT + 1)).is_err());
+        return Ok(Response::no_content());
+    }
+    let expected = if mode == b"ok" { Some(3) } else { None };
+    let draft = stream.response(Vec::new(), expected)?;
+    if mode == b"abandon" {
+        drop(draft);
+        return Ok(Response::no_content());
+    }
+    Ok(draft)
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    let git = PermitPool::new(1).unwrap();
+    let files = PermitPool::new(1).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stage = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    for path in [b"/git".as_slice(), b"/discovery", b"/archive", b"/file"] {
+        for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+            let budget = if path == b"/file" { files.clone() } else { git.clone() };
+            let flag = cancel.clone();
+            let cleanup = stage.clone();
+            app.route(method, path, move |req: &Request, _: &mut RequestValues| {
+                let Some(permit) = budget.try_acquire() else {
+                    return Response::new(Status::ServiceUnavailable, Vec::new())
+                        .ok_or(ApplicationError::Internal);
+                };
+                produce(req.raw_query().unwrap_or(b"ok"), permit, flag.clone(), cleanup.clone())
+                    .map_err(|_| ApplicationError::Internal)
+            })?;
+        }
+    }
+    app.get(b"/health", |_: &Request, _: &mut RequestValues| Response::text("ok"))?;
+    let observed = stage.clone();
+    app.get(b"/state", move |_: &Request, _: &mut RequestValues| {
+        Response::text(&format!("{} {} {}", git.active(), files.active(),
+            observed.load(Ordering::Acquire)))
+    })?;
+    app.post(b"/cancel", move |_: &Request, _: &mut RequestValues| {
+        cancel.store(true, Ordering::Release);
+        Ok(Response::no_content())
+    })?;
+    app.post(b"/release", move |_: &Request, _: &mut RequestValues| {
+        if stage.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Err(ApplicationError::Internal);
+        }
+        Ok(Response::no_content())
+    })?;
+    let end = stop.clone();
+    app.post(b"/stop", move |_: &Request, _: &mut RequestValues| {
+        end.store(true, Ordering::Release);
+        Ok(Response::no_content())
+    })?;
+    app.configure(ServerConfig { write_timeout: Duration::from_secs(4), ..ServerConfig::default() });
+    let server = app.bind("127.0.0.1:0")?;
+    println!("{}", server.local_addr()?.port());
+    io::stdout().flush()?;
+    server.run_concurrent(&stop, ConcurrentConfig {
+        workers: 3, queue_capacity: 4, drain_timeout: Duration::from_secs(2),
+    })
+}

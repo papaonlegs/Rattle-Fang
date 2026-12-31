@@ -1,4 +1,5 @@
 import copy
+import itertools
 import json
 import runpy
 import resource
@@ -556,19 +557,38 @@ class FangOnlyTests(unittest.TestCase):
     def test_fang_only_metadata_never_queries_foreign_binaries_or_rustc(self):
         with tempfile.TemporaryDirectory() as temp, \
                 patch("run.subprocess.run") as run, \
-                patch("run.subprocess.check_output", return_value="test\n") as output, \
+                patch("run.subprocess.check_output", return_value="fang-http-client 1 linux epoll test\n") as output, \
                 patch("run.platform.uname") as uname, \
                 patch.dict("run.os.environ", {"RATTLE_COMMIT": "test"}):
             uname.return_value._asdict.return_value = {"system": "Linux"}
             binaries = {"fang": Path(temp) / "fang", "client": Path(temp) / "client"}
             result = metadata([0, 1], binaries, Path(temp))
-        run.assert_called_once()
-        self.assertEqual(run.call_args.args[0], ["go", "version", "-m", binaries["client"]])
+            self.assertEqual((Path(temp) / result["client_build_info"]).read_text(), result["client_version"] + "\n")
+        run.assert_not_called()
+        self.assertEqual(result["client_cpu_count"], 2)
+        self.assertNotIn("go_version", result)
         self.assertEqual([call.args[0] for call in output.call_args_list],
-                         [["git", "rev-parse", "HEAD"], ["bazel", "--version"], ["go", "version"]])
+                         [["git", "rev-parse", "HEAD"], ["bazel", "--version"], [binaries["client"], "--version"]])
         self.assertNotIn("rustc_version", result)
         self.assertNotIn("axum_version", result)
         self.assertNotIn("gin_version", result)
+
+    def test_only_go_images_are_examined_by_go(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch("run.subprocess.run") as run, \
+                patch("run.subprocess.check_output", return_value="fang-http-client 1 linux epoll test\n") as output, \
+                patch("run.platform.uname") as uname, \
+                patch.dict("run.os.environ", {"RATTLE_COMMIT": "test"}):
+            uname.return_value._asdict.return_value = {"system": "Linux"}
+            native = {"client": Path(temp) / "client", "gin": Path(temp) / "gin"}
+            metadata([0, 1], native, Path(temp))
+            self.assertEqual(run.call_args.args[0], ["go", "version", "-m", native["gin"]])
+            output.return_value = "old\n"
+            with self.assertRaisesRegex(ValueError, "client version"):
+                metadata([0, 1], native, Path(temp))
+            result = metadata([0, 1], {"client": native["client"]}, Path(temp), historical_go_client=True)
+            self.assertEqual(run.call_args.args[0], ["go", "version", "-m", native["client"]])
+            self.assertNotIn("client_version", result)
 
 
 class LatencyTests(unittest.TestCase):
@@ -787,6 +807,42 @@ class ClientResultTests(unittest.TestCase):
             with self.subTest(successes=successes, errors=errors, connections=connections), self.assertRaises(ValueError):
                 self.check(raw(successes, errors, connections), clients=2, per_client=5, batch=2)
 
+    def test_completed_clients_need_all_their_connections(self):
+        # Three clients with five requests each and up to two on a connection. Two need three connections each, and the
+        # third fails at its connect or at its first request.
+        raw = client_raw(latency_ns=[1000] * 10, errors=["reset"])
+        for connections in (6, 7):
+            self.check(dict(raw, connections=connections), clients=3, per_client=5, batch=2)
+        for connections in (5, 8):
+            with self.subTest(connections=connections), self.assertRaisesRegex(ValueError, f"{connections} connections"):
+                self.check(dict(raw, connections=connections), clients=3, per_client=5, batch=2)
+
+    def test_every_possible_outcome_of_the_client_is_accepted(self):
+        def outcomes(per_client, batch, limit):
+            """Successes, errors and connections of one worker, for a failure at every step and for none."""
+            done = connections = 0
+            while done < per_client:
+                yield done, 1, connections  # The connect fails.
+                connections += 1
+                count = min(per_client - done, limit)
+                yield from ((done + request, 1, connections) for request in range(count))
+                done, limit = done + count, batch
+            yield done, 0, connections
+
+        for clients, per_client, batch, rated in itertools.product((1, 2, 3), range(1, 7), range(1, 5), (False, True)):
+            workers = [set(outcomes(per_client, batch, batch - worker * batch // min(clients, batch) % batch if rated else batch))
+                       for worker in range(clients)]
+            for successes, errors, connections in {tuple(map(sum, zip(*each))) for each in itertools.product(*workers)}:
+                raw = client_raw(latency_ns=[1000] * successes, errors=["reset"] * errors, connections=connections)
+                if rated:
+                    dials = [int(batch == 1 or (request > 0 and
+                             (request + worker * batch // min(clients, batch)) % batch == 0))
+                             for worker in range(clients) for request in range(per_client)]
+                    raw.update(blocked_ns=[0] * successes, late_ns=[0] * successes, dial_ns=dials[:successes])
+                with self.subTest(clients=clients, per_client=per_client, batch=batch, rated=rated, successes=successes,
+                                  errors=errors, connections=connections):
+                    self.check(raw, clients=clients, per_client=per_client, batch=batch, rated=rated)
+
     def test_mixed_requests_must_alternate(self):
         def check(fast, waiting, errors, clients):
             self.check(client_raw(latency_ns=[1000] * (fast + waiting), fast_latency_ns=[1000] * fast,
@@ -812,11 +868,14 @@ class ClientResultTests(unittest.TestCase):
             with self.subTest(dials=dials, batch=batch), self.assertRaisesRegex(ValueError, "timed connects"):
                 check(dials, batch, connections)
 
-    def test_a_heartbeat_error_needs_a_text(self):
-        self.check(client_raw(heartbeat_error="broken timer"))
-        for value in (None, "", 1, False):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "heartbeat_error"):
-                self.check(client_raw(heartbeat_error=value))
+    def test_equal_connection_counts_do_not_hide_grouped_reconnects(self):
+        def check(dials):
+            self.check(client_raw(connections=6, latency_ns=[1000] * 8, blocked_ns=[0] * 8, late_ns=[0] * 8,
+                                  dial_ns=dials), clients=4, per_client=2, batch=2, rated=True)
+
+        check([0, 0, 0, 1, 0, 0, 0, 1])
+        with self.assertRaisesRegex(ValueError, "interleaved"):
+            check([0, 0, 0, 0, 0, 1, 0, 1])
 
     def test_mixed_latencies_must_be_those_of_all_requests(self):
         for change in ({}, dict(fast_latency_ns=[1000, 2000]), dict(fast_latency_ns=[1000, 2000], wait_latency_ns=[3000]),
@@ -883,6 +942,7 @@ def rate_raw(count=200, blocked=0, late=1000, connect=0, exchange=9000, cpu=0.5,
     """Timings in which every request has the same parts, at exactly the offered rate."""
     elapsed = count * 10**9 // rate
     return dict(latency_ns=[blocked + late + connect + exchange] * count, blocked_ns=[blocked] * count,
+                wire_ns=[2000] * count, receive_ns=[1000] * count, clock_drift_ns=100, event_loops=client_cpus,
                 late_ns=[late] * count, dial_ns=[connect] * count, elapsed_ns=elapsed, cpu_ns=int(elapsed * cpu * client_cpus),
                 heartbeat_ns=100000, heartbeat_expirations=elapsed // 100000)
 
@@ -935,7 +995,7 @@ class RateTests(unittest.TestCase):
             places = placements(self.topology(temp, (0, 0, 1, 1)), Path(temp))
             options = next(case[5] for case in rate_cases(("fang",), {"single": places["single"]}, capacities))
             options["include_p55"] = True
-            commands = []
+            commands, missing = [], []
 
             def client(command, stdout, env, **_):
                 commands.append((command[:3], env["GOMAXPROCS"]))
@@ -946,7 +1006,10 @@ class RateTests(unittest.TestCase):
                     connections = rated_connections(workers, count, batch)
                     raw = dict(rate_raw(count=count * workers, cpu=0.7, client_cpus=3, rate=options["rate"]), errors=[],
                                connections=connections)
-                    raw["dial_ns"][:connections - workers] = [500] * (connections - workers)
+                    for name in missing:
+                        del raw[name]
+                    raw["dial_ns"] = [500 if index and (index + worker) % batch == 0 else 0
+                                      for worker in range(workers) for index in range(count)]
                 json.dump(raw, stdout)
                 return Mock(returncode=0)
 
@@ -960,10 +1023,14 @@ class RateTests(unittest.TestCase):
                     patch("run.context_switches", return_value=unavailable("test")), \
                     patch("run.cpu_snapshot", return_value=None), patch("run.peak_rss", return_value=unavailable("test")):
                 row = sample("fang", "plaintext", 64, "keep-alive", 1, binaries, Path(temp), {"GOMAXPROCS": "4"}, options)
+                missing.append("cpu_ns")
+                failed = sample("fang", "plaintext", 64, "keep-alive", 2, binaries, Path(temp), {"GOMAXPROCS": "4"}, options)
         self.assertEqual(row["status"], "passed", row["reason"])
         self.assertEqual(row["measurement"]["latency_ms"]["p55"], 0.01)
         self.assertEqual((popen.call_args.args[0][:3], popen.call_args.kwargs["env"]["GOMAXPROCS"]), (["taskset", "-c", "0"], "1"))
-        self.assertEqual(commands, [(["taskset", "-c", "1,2,3"], "3")] * 3)
+        self.assertEqual(commands, [(["taskset", "-c", "1,2,3"], "3")] * 6)
+        self.assertEqual((failed["status"], failed["reason"], failed["measurement"]["successes"]),
+                         ("failed", "the CPU time of the request generator is unavailable", options["requests"]))
         load = row["measurement"]["load"]
         self.assertAlmostEqual(load["client_cpu_share"], 0.7, places=3)
         self.assertEqual(load["client_limits"], [])
@@ -972,8 +1039,35 @@ class RateTests(unittest.TestCase):
         self.assertEqual(rated_connections(2, 6, 4), 4)
         self.assertEqual(rated_connections(1, 8, 4), 2)
         self.assertEqual(rated_connections(3, 5, 1), 15)
-        # Groups of 16 workers share a first length, and only the first group starts with a full connection.
+        # One of every 64 workers starts with a full connection.
         self.assertEqual(rated_connections(1024, 128, 64), 16 * 2 + 1008 * 3)
+        # The last group is incomplete and does not include a worker with a short first connection.
+        self.assertEqual(rated_connections(5, 2, 4), 6)
+        self.assertEqual(rated_connections(5, 2, 4, legacy=True), 6)
+        self.assertEqual(rated_connections(6, 2, 4), 7)
+        self.assertEqual(rated_connections(6, 3, 4), 8)
+        self.assertEqual(rated_connections(6, 3, 4, legacy=True), 9)
+
+    def test_receive_and_wire_are_independent_distributions(self):
+        raw = rate_raw(count=100)
+        raw["receive_ns"] = [index * 10 for index in range(100)]
+        raw["wire_ns"] = [9000 - value for value in raw["receive_ns"]]
+        raw["clock_drift_ns"] = 50000
+        raw["event_loops"] = 1
+        load = rate_metrics(raw, 1000, 2, clients=1)
+        self.assertEqual((load["wire_p50_ms"], load["wire_p99_ms"]), (0.0085, 0.00899))
+        self.assertEqual((load["receive_p50_ms"], load["receive_p99_ms"]), (0.00049, 0.00098))
+        self.assertEqual((load["event_loops"], load["clock_drift_ns"]), (1, 50000))
+
+    def test_invalid_or_inconsistent_kernel_observations_are_rejected(self):
+        raw = rate_raw(count=2)
+        for field in ("wire_ns", "receive_ns"):
+            for value in (None, [], [1], [1, 2, 3], [True, 1], [1.5, 1], [1, -1], [1, 9000]):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    rate_metrics(dict(raw, **{field: value}), 1000, 2)
+        # Totals fit over the whole run but the second request exceeds its individual exchange.
+        with self.assertRaisesRegex(ValueError, "exceed"):
+            rate_metrics(dict(raw, wire_ns=[500, 7000], receive_ns=[100, 2001]), 1000, 2)
 
     def test_only_the_generator_marks_a_sample_as_client_limited(self):
         for change, limits in (
@@ -1030,9 +1124,11 @@ class RateTests(unittest.TestCase):
         self.assertAlmostEqual(load["slowest_percent_share"]["late"], (123 + 123 + 124) / (136 + 136 + 135))
 
     def test_a_rate_needs_the_cpu_time_of_the_client(self):
-        for value in (None, 0, -1, True, 1.5):
+        for value in (None, 0, -1, True, 1.5, 2**63, 10**400):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "CPU time"):
                 rate_metrics(dict(rate_raw(), cpu_ns=value), 1000, 2)
+        for value in (1, 2**63 - 1):
+            rate_metrics(dict(rate_raw(), cpu_ns=value), 1000, 2)
 
     def test_a_missed_rate_is_reported_without_blaming_the_client(self):
         load = rate_metrics(rate_raw(), 1020, 2)
@@ -1065,6 +1161,36 @@ class RateTests(unittest.TestCase):
             self.assertEqual(result.get("heartbeat_error"), change.get("heartbeat_error"))
             self.assertEqual("load" in result, status == "passed")
 
+    def test_an_unavailable_observation_fails_the_sample_but_keeps_its_counts(self):
+        valid = dict(rate_raw(count=8), errors=[], connections=rated_connections(2, 4, 4))
+        valid["dial_ns"][6] = 500  # The second worker reconnects once.
+        cases = [("cpu_ns", value, "CPU time") for value in (..., None, 0, True, 2**63)]  # Three dots leave the field out.
+        cases += [("heartbeat_ns", value, "heartbeat") for value in (..., None, "100000", 50000)]
+        cases += [("heartbeat_expirations", value, "heartbeat") for value in (..., None, 1, 2**64, "9" * 10000)]
+        cases += [("heartbeat_error", value, None) for value in (None, "", 1, False)]
+        cases += [("clock_drift_ns", value, "drift") for value in (..., True, 0.5, -1, 50001)]
+        cases += [("event_loops", value, "loop") for value in (..., True, 2.0, 0, 1, 3)]
+        cases += [(name, ..., name) for name in ("wire_ns", "receive_ns")]
+        for name, value, reason in cases:
+            raw = dict(valid, **{name: value})
+            if value is ...:
+                del raw[name]
+            with self.subTest(name=name, value=str(value)[:20]), tempfile.TemporaryDirectory() as temp, \
+                    patch("run.tcp_snapshot"), patch("run.context_switches"), \
+                    patch("run.pinned", side_effect=lambda command, env, cpus: (command, env)):
+                client = Path(temp) / "client"
+                client.write_text(f"#!{sys.executable}\nprint({json.dumps(raw)!r})\n")
+                client.chmod(0o755)
+                result, _ = request_phase(str(client), 1, "plaintext", 2, 4, 4, Path(temp), "measurement", {}, cpus=[0, 1],
+                                          diagnostic={"trace": False, "stagger_ms": 0, "rate": 1000})
+                self.assertEqual([result[key] for key in ("status", "successes", "errors", "unattempted", "connections")],
+                                 ["failed", 8, 0, 0, valid["connections"]])
+                self.assertEqual((result["requests_per_second"], result["latency_ms"]), (None, None))
+                observation = result["load" if reason else "heartbeat_error"]
+                self.assertEqual((observation["value"], observation["status"]), (None, "unavailable"))
+                self.assertIn(reason or "heartbeat_error", observation["reason"])
+                self.assertLess(len(observation["reason"]), 200)
+
     def test_a_partial_failure_keeps_its_counts(self):
         raw = dict(latency_ns=[1000] * 5, elapsed_ns=8000, errors=["reset"], connections=2)
         with tempfile.TemporaryDirectory() as temp:
@@ -1092,9 +1218,10 @@ class RateTests(unittest.TestCase):
     def test_the_heartbeat_is_required_and_kept(self):
         load = rate_metrics(rate_raw(), 1000, 2)
         self.assertEqual((load["heartbeat_ns"], load["heartbeat_expirations"]), (100000, 2000))
-        rate_metrics(dict(rate_raw(), heartbeat_expirations=1000), 1000, 2)  # Half of the schedule.
+        for value in (1000, 2**64 - 1):  # Half of the schedule, and the largest value of the client.
+            rate_metrics(dict(rate_raw(), heartbeat_expirations=value), 1000, 2)
         for name, others in (("heartbeat_ns", (50000, 200000)), ("heartbeat_expirations", (1, 999))):
-            for value in (None, 0, -1, True, 1.5, *others):
+            for value in (None, 0, -1, True, 1.5, 2**64, *others):
                 with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, "heartbeat"):
                     rate_metrics(dict(rate_raw(), **{name: value}), 1000, 2)
 
@@ -1155,10 +1282,14 @@ class RateTests(unittest.TestCase):
             result = json.loads((Path(temp) / "rate-results.json").read_text())
             text = (Path(temp) / "summary.md").read_text()
         self.assertEqual((len(result["calibration"]["samples"]), len(result["samples"])), (108, 432))
+        self.assertEqual(result["metadata"]["final_connection"], "close-at-limit-only")
+        self.assertIn("Wire P99 ms | Receive P99 ms", text)
         self.assertEqual(len(result["comparisons"]), 108)
         self.assertEqual({(cell["placement"], cell["requests_per_second"]) for cell in result["calibration"]["capacities"]},
                          set(capacities.items()))
         for cell in result["comparisons"]:
+            self.assertEqual(cell["values"]["wire_p99_ms"]["median"], 0.002)
+            self.assertEqual(cell["values"]["receive_p99_ms"]["median"], 0.001)
             limit = limited.get((cell["placement"], cell["offered_share"]))
             self.assertEqual((cell["client_limits"], cell["client_limited"], cell["rate_missed"]),
                              ({limit: 1} if limit else {}, int(bool(limit)), 0))

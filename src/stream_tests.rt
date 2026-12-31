@@ -3,7 +3,7 @@ use crate::{exchange_bounded, ApplicationError, Request, RequestError, RequestVa
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,123 @@ fn wait(flag: &AtomicBool) {
     }
 }
 
+struct StreamOwner {
+    calls: Arc<AtomicUsize>,
+    releases: Arc<AtomicUsize>,
+}
+
+impl Drop for StreamOwner {
+    fn drop(&mut self) { self.releases.fetch_add(1, Ordering::Release); }
+}
+
+impl StreamOwner {
+    fn deliver(self, writer: &mut StreamWriter, mode: &str, cancel: &AtomicBool) -> Result<(), RequestError> {
+        assert_eq!(self.calls.fetch_add(1, Ordering::Release), 0);
+        assert_eq!(self.releases.load(Ordering::Acquire), 0);
+        if mode == "events" { return writer.send_data("x"); }
+        if mode == "partial" || mode == "timeout" {
+            assert!(writer.write(b"abc").is_err());
+            assert!(writer.write(b"retry").is_err());
+            assert!(writer.flush().is_err());
+            return Ok(());
+        }
+        writer.write(b"abc")?;
+        if mode == "producer" { return Err("failed after a chunk"); }
+        if mode == "cancel" {
+            cancel.store(true, Ordering::Release);
+            assert!(writer.write(b"retry").is_err());
+        }
+        Ok(())
+    }
+}
+
+// Accept short writes. Fail inside the head or body, or return a positive
+// final write only after the remaining total budget has expired.
+struct StreamPeer {
+    request: &'static [u8],
+    wire: Vec<u8>,
+    mode: &'static str,
+}
+
+impl crate::BufferedHttpTransport for StreamPeer {
+    fn read_with_timeout(&mut self, data: &mut [u8], _: Duration) -> std::io::Result<usize> {
+        let n = self.request.len();
+        data[..n].copy_from_slice(self.request);
+        self.request = b"";
+        Ok(n)
+    }
+    fn write_with_timeout(&mut self, data: &[u8], timeout: Duration) -> std::io::Result<usize> {
+        let n = data.len().min(2);
+        if self.mode == "head-failure" && !self.wire.is_empty() { return Ok(0); }
+        if self.mode == "partial" && self.wire.ends_with(b"\r\nab") {
+            return Err(std::io::ErrorKind::Other.into());
+        }
+        self.wire.extend_from_slice(&data[..n]);
+        if self.mode == "timeout" && self.wire.ends_with(b"\r\nabc\r\n") {
+            thread::sleep(timeout + Duration::from_millis(5));
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn move_only_stream_owners_run_at_most_once_and_release_on_all_exits() {
+    use crate::{ContextLayer, RouterBuilder, Status, StreamOptions, serve_streaming_http1_repeated};
+    let peer = "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap();
+    for (mode, invocations, success) in [
+        ("get", 1, true), ("events", 1, true), ("head", 0, true), ("replace", 0, true),
+        ("head-failure", 0, false), ("partial", 1, false), ("timeout", 1, false),
+        ("producer", 1, false), ("cancel", 1, false), ("pre-cancel", 0, false),
+    ] {
+        let mut builder = RouterBuilder::new(&[]);
+        builder.set_global_layers(&[ContextLayer { pre: None, post: Some(|request, _, response| {
+            if request.raw_query().is_some() {
+                response.set_body(b"replaced".to_vec()).map_err(|_| ApplicationError::Internal)?;
+            }
+            Ok(())
+        }) }]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let releases = Arc::new(AtomicUsize::new(0));
+        let entered = calls.clone();
+        let disposed = releases.clone();
+        let method = if mode == "head" { b"HEAD".as_slice() } else { b"GET".as_slice() };
+        builder.add_pattern_with_context(method, b"/", move |_: &Request, _: &mut RequestValues| {
+            let owner = StreamOwner { calls: entered.clone(), releases: disposed.clone() };
+            let cancel = Arc::new(AtomicBool::new(mode == "pre-cancel"));
+            let mut options = StreamOptions::default();
+            if mode == "cancel" || mode == "pre-cancel" { options.cancel = Some(cancel.clone()); }
+            if mode == "timeout" { options.total_timeout = Some(Duration::from_millis(200)); }
+            let send = move |writer: &mut StreamWriter| owner.deliver(writer, mode, &cancel);
+            match mode {
+                "get" => Ok(Response::stream(send)),
+                "events" => Ok(Response::sse(send)),
+                _ => Response::stream_with(Status::Ok, options, send).map_err(|_| ApplicationError::Internal),
+            }
+        }, &[]).unwrap();
+        let router = builder.build().unwrap();
+        let request: &[u8] = match mode {
+            "head" => b"HEAD / HTTP/1.1\r\nHost:x\r\n\r\n",
+            "replace" => b"GET /?replace HTTP/1.1\r\nHost:x\r\n\r\n",
+            _ => b"GET / HTTP/1.1\r\nHost:x\r\n\r\n",
+        };
+        let mut io = StreamPeer { request, wire: Vec::new(), mode };
+        let result = serve_streaming_http1_repeated(&mut io, &router, peer, &ServerConfig::default(), 1, || true);
+        assert_eq!(result.is_ok(), success);
+        assert_eq!(calls.load(Ordering::Acquire), invocations);
+        assert_eq!(releases.load(Ordering::Acquire), 1);
+        match mode {
+            "get" => assert!(io.wire.ends_with(b"\r\n3\r\nabc\r\n0\r\n\r\n")),
+            "events" => assert!(io.wire.ends_with(b"\r\n9\r\ndata: x\n\n\r\n0\r\n\r\n")),
+            "head" => assert!(io.wire.ends_with(b"Connection: close\r\n\r\n")),
+            "replace" => assert!(io.wire.ends_with(b"\r\n\r\nreplaced")),
+            "head-failure" => assert_eq!(io.wire.as_slice(), b"HT"),
+            "partial" => assert!(io.wire.ends_with(b"\r\n3\r\nab")),
+            "pre-cancel" => assert!(io.wire.is_empty()),
+            _ => assert!(io.wire.ends_with(b"\r\n3\r\nabc\r\n")),
+        }
+    }
+}
+
 #[test]
 fn post_middleware_finishes_or_discards_stream_before_commit() {
     use crate::{ContextLayer, RouterBuilder};
@@ -174,5 +291,137 @@ fn client_observes_first_chunk_while_producer_is_gated() {
                 worker.join().unwrap().unwrap();
             }
         });
+    }
+}
+
+#[test]
+fn metadata_rejects_bodyless_or_unbounded_streams_before_dispatch() {
+    use crate::{Status, StreamOptions, MAX_STREAM_LIMIT};
+    for status in [Status::NoContent, Status::ResetContent, Status::NotModified] {
+        assert!(Response::stream_with(status, StreamOptions { content_length: Some(0), ..StreamOptions::default() },
+            |_| panic!("invalid producer")).is_err());
+    }
+    for options in [
+        StreamOptions { content_length: Some(MAX_STREAM_LIMIT + 1), ..StreamOptions::default() },
+        StreamOptions { idle_timeout: Some(Duration::ZERO), ..StreamOptions::default() },
+        StreamOptions { total_timeout: Some(Duration::ZERO), ..StreamOptions::default() },
+        StreamOptions { idle_timeout: Some(Duration::from_secs(86401)), ..StreamOptions::default() },
+        StreamOptions { total_timeout: Some(Duration::from_secs(86401)), ..StreamOptions::default() },
+    ] {
+        assert!(Response::stream_with(Status::Ok, options, |_| Ok(())).is_err());
+    }
+    let options = StreamOptions { content_length: Some(MAX_STREAM_LIMIT),
+        total_timeout: Some(Duration::from_secs(86400)), ..StreamOptions::default() };
+    let mut response = Response::stream_with(Status::Ok, options, |_| Ok(())).unwrap();
+    assert!(response.add_header(b"Content-Length", b"4").is_err());
+    assert!(response.add_header(b"Transfer-Encoding", b"chunked").is_err());
+}
+
+fn fixed(req: &Request) -> Result<Response, RequestError> {
+    use crate::{Status, StreamOptions};
+    let mode = req.raw_query().unwrap_or(b"").to_vec();
+    let content_length = match mode.as_slice() {
+        b"empty" | b"empty-error" | b"empty-over" => Some(0),
+        b"chunk" => None,
+        b"event" => Some(9),
+        _ => Some(4),
+    };
+    let cancel = Arc::new(AtomicBool::new(mode.as_slice() == b"pre-cancel"));
+    let idle_timeout = if mode.as_slice() == b"idle" { Some(Duration::from_millis(100)) } else { None };
+    let total_timeout = if mode.as_slice() == b"late" { Some(Duration::from_millis(100)) } else { None };
+    let options = StreamOptions { content_length, idle_timeout, total_timeout, cancel: Some(cancel.clone()) };
+    Response::stream_with(Status::Accepted, options, move |w: &mut StreamWriter| {
+        match mode.as_slice() {
+            b"head" | b"pre-cancel" => panic!("suppressed producer ran"),
+            b"empty" => return w.write(b""),
+            b"empty-error" => return Err("failed with no payload"),
+            b"empty-over" => return w.write(b"x"),
+            b"chunk" => return w.write(b"ok"),
+            b"event" => return w.send_data("x"),
+            _ => (),
+        }
+        w.write(b"\0a")?;
+        match mode.as_slice() {
+            b"over" => {
+                assert!(w.write(b"bcd").is_err());
+                assert!(w.write(b"bc").is_err());
+                return Ok(());
+            }
+            b"short" => return Ok(()),
+            b"idle" => thread::sleep(Duration::from_millis(200)),
+            b"cancel" => cancel.store(true, Ordering::Release),
+            _ => (),
+        }
+        w.write(b"bc")?;
+        match mode.as_slice() {
+            b"error" => return Err("late producer failure"),
+            b"late" => thread::sleep(Duration::from_millis(200)),
+            _ => (),
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn fixed_stream_wire_completion_is_independent_of_exchange_outcome() {
+    for (mode, framing, body, success) in [
+        ("ok", "Content-Length: 4", "\0abc", true),
+        ("head", "Content-Length: 4", "", true),
+        ("empty", "Content-Length: 0", "", true),
+        ("empty-error", "Content-Length: 0", "", false),
+        ("empty-over", "Content-Length: 0", "", false),
+        ("short", "Content-Length: 4", "\0a", false),
+        ("over", "Content-Length: 4", "\0a", false),
+        ("cancel", "Content-Length: 4", "\0a", false),
+        ("pre-cancel", "", "", false),
+        ("idle", "Content-Length: 4", "\0a", false),
+        ("late", "Content-Length: 4", "\0abc", false),
+        ("error", "Content-Length: 4", "\0abc", false),
+        ("event", "Content-Length: 9", "data: x\n\n", true),
+        ("chunk", "Transfer-Encoding: chunked", "2\r\nok\r\n0\r\n\r\n", true),
+    ] {
+        let mut req = if mode == "head" { b"HEAD /?".to_vec() } else { b"GET /?".to_vec() };
+        req.extend_from_slice(mode.as_bytes());
+        req.extend_from_slice(b" HTTP/1.1\r\nHost:x\r\n\r\nGET /never HTTP/1.1\r\nHost:x\r\n\r\n");
+        let (mut client, stream) = pair(&req);
+        let routes = [Route::new(b"GET", b"/", fixed).unwrap(), Route::new(b"HEAD", b"/", fixed).unwrap(),
+            Route::new(b"GET", b"/never", |_| panic!("dispatched after terminal stream")).unwrap()];
+        let result = exchange_bounded(stream, None, Instant::now(), &Service::Exact(&routes, &[]),
+            &ServerConfig::default(), 2, || true);
+        assert_eq!(result.is_some(), success);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).unwrap();
+        let mut expected = Vec::new();
+        if mode != "pre-cancel" {
+            expected.extend_from_slice(b"HTTP/1.1 202 Accepted\r\nConnection: close\r\n");
+            expected.extend_from_slice(framing.as_bytes());
+            expected.extend_from_slice(b"\r\n\r\n");
+            expected.extend_from_slice(body.as_bytes());
+        }
+        assert_eq!(wire, expected);
+    }
+}
+
+#[test]
+fn positive_progress_renews_idle_only_before_both_deadlines() {
+    let start = Instant::now();
+    let options = crate::StreamOptions { idle_timeout: Some(Duration::from_secs(3)),
+        total_timeout: Some(Duration::from_secs(7)), ..crate::StreamOptions::default() };
+    let mut clock = crate::stream::Budget::new(start, &options, Duration::from_secs(1));
+    let at = |s| start.checked_add(Duration::from_secs(s)).unwrap();
+    assert_eq!(clock.left(at(0)), Some(Duration::from_secs(3)));
+    assert_eq!(clock.left(at(3)), None);
+    clock.advance(at(2)).unwrap();
+    clock.advance(at(4)).unwrap();
+    clock.advance(at(6)).unwrap();
+    assert_eq!(clock.left(at(6)), Some(Duration::from_secs(1)));
+    assert!(clock.advance(at(7)).is_none());
+    // Neither an equal nor a longer idle window may extend a total deadline.
+    for idle in [None, Some(Duration::from_secs(7)), Some(Duration::from_secs(30))] {
+        let options = crate::StreamOptions { idle_timeout: idle, ..crate::StreamOptions::default() };
+        let mut clock = crate::stream::Budget::new(start, &options, Duration::from_secs(7));
+        clock.advance(at(5)).unwrap();
+        assert_eq!(clock.left(at(6)), Some(Duration::from_secs(1)));
+        assert!(clock.advance(at(7)).is_none());
     }
 }

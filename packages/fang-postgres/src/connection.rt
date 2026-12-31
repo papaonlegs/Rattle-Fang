@@ -198,7 +198,7 @@ impl Deadline {
     }
 }
 
-// Only pooled, explicitly registered reads can enter the LRU. A slot has
+// Only pooled, explicitly registered statements can enter an LRU. A slot has
 // exactly one name on its own backend. No parameter data is retained.
 struct Statement {
     sql: &'static str,
@@ -207,6 +207,12 @@ struct Statement {
 }
 
 impl Statement {
+    fn new(sql: &'static str, params: &[Parameter<'_>], slot: usize) -> Self {
+        let mut types = Vec::with_capacity(params.len());
+        for p in params { types.push(p.kind()); }
+        Self { sql, types, slot }
+    }
+
     fn matches(&self, sql: &str, params: &[Parameter<'_>]) -> bool {
         self.sql == sql && self.types.len() == params.len()
             && self.types.iter().zip(params.iter()).all(|(kind, param)| *kind == param.kind())
@@ -214,7 +220,7 @@ impl Statement {
 }
 
 #[derive(Clone, Copy)]
-enum Start { Parse, Boundary, Controlled, Bind, Replace }
+enum Start { Parse, Boundary, Controlled, Returning, Bind, Replace }
 
 /// Saturating, per-physical-session counters. Exchanges and resets count
 /// attempts after local validation. TLS reads include authentication.
@@ -227,6 +233,45 @@ pub struct SessionStats {
     pub cache_hits: u64,
     pub resets: u64,
     pub tls_reads: u64,
+}
+
+/// Saturating, per-physical-session counters of registered inserts, apart from
+/// the read hits in `SessionStats`. They count attempts after local validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InsertStats {
+    /// Requests that contain a Parse message.
+    pub parses: u64,
+    /// Requests that reuse a named statement.
+    pub hits: u64,
+    /// Encoded size of these requests.
+    pub request_bytes: u64,
+}
+
+// Named inserts of one session. They have their own names and limit, so a
+// write cannot evict a prepared read.
+struct Inserts {
+    statements: Vec<Statement>,
+    stats: InsertStats,
+}
+
+impl Inserts {
+    fn new() -> Self {
+        Self { statements: Vec::new(), stats: InsertStats { parses: 0, hits: 0, request_bytes: 0 } }
+    }
+
+    // The slot of the oldest entry once the cache is full, else a free one.
+    fn next_slot(&self, capacity: usize) -> usize {
+        if capacity > 0 && self.statements.len() >= capacity { return self.statements[0].slot; }
+        let mut slot = 0;
+        while self.statements.iter().any(|entry| entry.slot == slot) { slot += 1; }
+        slot
+    }
+
+    fn record(&mut self, hit: bool, size: usize) {
+        let count = if hit { &mut self.stats.hits } else { &mut self.stats.parses };
+        *count = count.saturating_add(1);
+        self.stats.request_bytes = self.stats.request_bytes.saturating_add(size as u64);
+    }
 }
 
 const EMPTY_STATS: SessionStats = SessionStats { exchanges: 0, exchange_ns: 0, cache_hits: 0, resets: 0, tls_reads: 0 };
@@ -246,6 +291,7 @@ impl SessionStats {
 pub struct Session<T: Transport> {
     stats: SessionStats,
     statements: Vec<Statement>,
+    inserts: Inserts,
     stream: Option<T>,
     status: TransactionStatus,
     timeout: Duration,
@@ -311,7 +357,7 @@ impl<T: Transport> Session<T> {
                 StartupAction::Ready => {
                     let TransactionStatus::Idle = ready(&body)? else { return Err(Error::Protocol); };
                     deadline.remaining()?;
-                    return Ok(Self { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout });
+                    return Ok(Self { stats: EMPTY_STATS, statements: Vec::new(), inserts: Inserts::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout });
                 }
             }
         }
@@ -325,6 +371,8 @@ impl<T: Transport> Session<T> {
         if let Some(stream) = &self.stream { stats.tls_reads = stream.tls_reads(); }
         stats
     }
+
+    pub(crate) fn insert_stats(&self) -> InsertStats { self.inserts.stats }
 
     /// The last ReadyForQuery state, or None after a fatal/protocol/transport failure.
     pub fn transaction_status(&self) -> Option<TransactionStatus>
@@ -371,25 +419,60 @@ impl<T: Transport> Session<T> {
     /// one Sync. The result order matches the binds, including conflict skips.
     pub fn execute_many(&mut self, sql: &str, rows: &[&[Parameter<'_>]], timeout: Duration)
         -> Result<Vec<u64>, Error> {
-        self.insert_batch(sql, rows, timeout, TransactionStatus::Idle, false)
+        self.insert_batch(sql, rows, timeout, TransactionStatus::Idle)
     }
 
     /// One Sync inside an existing transaction. Counts remain provisional
     /// until the caller commits. A synchronized SQL error requires rollback.
     pub fn execute_many_in_transaction(&mut self, sql: &str, rows: &[&[Parameter<'_>]], timeout: Duration)
         -> Result<Vec<u64>, Error> {
-        self.insert_batch(sql, rows, timeout, TransactionStatus::InTransaction, false)
+        self.insert_batch(sql, rows, timeout, TransactionStatus::InTransaction)
     }
 
-    pub(crate) fn insert_batch(&mut self, sql: &str, rows: &[&[Parameter<'_>]], timeout: Duration,
-        expected: TransactionStatus, controlled: bool)
+    fn insert_batch(&mut self, sql: &str, rows: &[&[Parameter<'_>]], timeout: Duration, expected: TransactionStatus)
         -> Result<Vec<u64>, Error> {
         if self.transaction_status() != Some(expected) { return Err(Error::TransactionState); }
         let deadline = Deadline::new(timeout)?;
-        let request = wire::batch(sql, rows)?;
+        self.exchange_batch(&wire::batch(sql, rows)?, rows.len(), &deadline, expected, Start::Parse)
+    }
+
+    // One registered insert inside a transaction. Zero capacity keeps the
+    // unnamed statement. An entry leaves the cache while its batch is in
+    // flight and returns only after a success. After an error it is unknown
+    // whether the server has the name, and the next miss closes it first.
+    pub(crate) fn registered_batch(&mut self, sql: &'static str, rows: &[&[Parameter<'_>]], timeout: Duration,
+        capacity: usize) -> Result<Vec<u64>, Error> {
+        let expected = TransactionStatus::InTransaction;
+        if self.transaction_status() != Some(expected) { return Err(Error::TransactionState); }
+        let deadline = Deadline::new(timeout)?;
+        let first = *rows.first().ok_or(Error::Limit)?;
+        let hit = self.inserts.statements.iter().position(|entry| entry.matches(sql, first));
+        let slot = match hit {
+            Some(i) => self.inserts.statements[i].slot,
+            None => self.inserts.next_slot(capacity),
+        };
+        let name = [b'f', b'a', b'n', b'g', b'_', b'a' + slot as u8];
+        let id = if capacity == 0 { b"".as_slice() } else { name.as_slice() };
+        let request = wire::named_batch(sql, rows, id, hit.is_some())?;
+        let start = if hit.is_some() { Start::Bind } else if capacity > 0 { Start::Replace } else { Start::Controlled };
+        self.inserts.record(hit.is_some(), request.len());
+        let entry = match hit {
+            Some(i) => self.inserts.statements.remove(i),
+            None => {
+                if capacity > 0 && self.inserts.statements.len() == capacity { self.inserts.statements.remove(0); }
+                Statement::new(sql, first, slot)
+            }
+        };
+        let counts = self.exchange_batch(&request, rows.len(), &deadline, expected, start)?;
+        if capacity > 0 { self.inserts.statements.push(entry); }
+        Ok(counts)
+    }
+
+    fn exchange_batch(&mut self, request: &[u8], rows: usize, deadline: &Deadline, expected: TransactionStatus,
+        start: Start) -> Result<Vec<u64>, Error> {
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
         let start_time = Instant::now();
-        let response = batch_cycle(&mut stream, &deadline, &request, rows.len(), controlled);
+        let response = batch_cycle(&mut stream, deadline, request, rows, start);
         self.stats.record(start_time, stream.tls_reads());
         let (counts, complete) = response?;
         deadline.remaining()?;
@@ -401,6 +484,26 @@ impl<T: Transport> Session<T> {
         }
         outcome?;
         Ok(counts)
+    }
+
+    // Rows of one registered insert inside a transaction. It stays unnamed, so
+    // it takes no cache slot. A synchronized SQL error requires rollback.
+    pub(crate) fn insert_returning(&mut self, sql: &str, params: &[Parameter<'_>], timeout: Duration)
+        -> Result<QueryResult, Error> {
+        let deadline = Deadline::new(timeout)?;
+        let request = wire::request(sql, params)?;
+        let mut stream = self.stream.take().ok_or(Error::Closed)?;
+        let start_time = Instant::now();
+        self.inserts.record(false, request.len());
+        let response = cycle(&mut stream, &deadline, &request, None, Start::Returning, collect_row);
+        self.stats.record(start_time, stream.tls_reads());
+        let (answer, complete) = response?;
+        deadline.remaining()?;
+        let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
+        let expected = if outcome.is_err() { TransactionStatus::Failed } else { TransactionStatus::InTransaction };
+        self.expect_status(expected)?;
+        outcome?;
+        Ok(answer)
     }
 
     // Do not restore the transport until the exact boundary and ReadyForQuery
@@ -431,12 +534,17 @@ impl<T: Transport> Session<T> {
     // Only the controlled pool supplies the static SQL and cache limit.
     // On any server error retire both the named statements and transport.
     // Never replay the operation after schema changes or uncertain replies.
+    // With a BEGIN, the same rules cover both statements of the exchange.
     pub(crate) fn controlled<F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
-        &mut self, sql: &'static str, params: &[Parameter<'_>], timeout: Duration, capacity: usize, row: F,
+        &mut self, begin: Option<&str>, sql: &'static str, params: &[Parameter<'_>], timeout: Duration,
+        capacity: usize, row: F,
     ) -> Result<QueryResult, Error> {
         let deadline = Deadline::new(timeout)?;
-        let expected = self.transaction_status().ok_or(Error::Closed)?;
-        if expected == TransactionStatus::Failed { return Err(Error::TransactionState); }
+        let current = self.transaction_status().ok_or(Error::Closed)?;
+        if current == TransactionStatus::Failed || (begin.is_some() && current != TransactionStatus::Idle) {
+            return Err(Error::TransactionState);
+        }
+        let expected = if begin.is_some() { TransactionStatus::InTransaction } else { current };
         let hit = self.statements.iter().position(|entry| entry.matches(sql, params));
         let replace = capacity > 0 && hit.is_none() && self.statements.len() == capacity;
         let slot = match hit {
@@ -446,12 +554,19 @@ impl<T: Transport> Session<T> {
         };
         let name = [b'f', b'a', b'n', b'g', b'_', b'A' + slot as u8];
         let id = if capacity == 0 { b"".as_slice() } else { name.as_slice() };
-        let request = wire::statement(sql, params, id, hit.is_some(), replace)?;
+        let request = match begin {
+            Some(begin) => wire::begin_statement(begin, sql, params, id, hit.is_some(), replace)?,
+            None => wire::statement(sql, params, id, hit.is_some(), replace)?,
+        };
         let start = if replace { Start::Replace } else if hit.is_some() { Start::Bind } else { Start::Controlled };
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
         if hit.is_some() { self.stats.cache_hits = self.stats.cache_hits.saturating_add(1); }
         let start_time = Instant::now();
-        let response = cycle(&mut stream, &deadline, &request, None, start, row);
+        let response = if begin.is_some() {
+            begin_cycle(&mut stream, &deadline, &request, start, row)
+        } else {
+            cycle(&mut stream, &deadline, &request, None, start, row)
+        };
         self.stats.record(start_time, stream.tls_reads());
         let (answer, complete) = response?;
         deadline.remaining()?;
@@ -466,9 +581,7 @@ impl<T: Transport> Session<T> {
                 self.statements.remove(i)
             } else {
                 if replace { self.statements.remove(0); }
-                let mut types = Vec::with_capacity(params.len());
-                for p in params { types.push(p.kind()); }
-                Statement { sql, types, slot }
+                Statement::new(sql, params, slot)
             };
             self.statements.push(entry);
         }
@@ -675,6 +788,7 @@ impl<T: Transport> Session<T> {
         self.stats.resets = self.stats.resets.saturating_add(1);
         let (answer, described_rows) = self.query_until(wire::request("DISCARD ALL", &[]), deadline, None)?;
         self.statements.clear();
+        self.inserts.statements.clear();
         Ok(!described_rows && answer.command.as_slice() == b"DISCARD ALL")
     }
 
@@ -790,18 +904,56 @@ pub(crate) fn collect_row(body: &[u8], result: &mut QueryResult) -> Result<(), E
 
 fn cycle<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
     stream: &mut T, deadline: &Deadline, request: &[u8], expected_command: Option<CommandCheck<'_>>,
-    start: Start, mut row: F,
+    start: Start, row: F,
 ) -> Result<(QueryResult, Complete), Error> {
     deadline.write(stream, request)?;
+    replies(stream, deadline, Budget::query(), expected_command, start, row)
+}
+
+// BEGIN and one read before a single Sync, with one shared budget. If BEGIN
+// fails, the server skips the read, and the only other reply is ReadyForQuery.
+fn begin_cycle<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
+    stream: &mut T, deadline: &Deadline, request: &[u8], start: Start, row: F,
+) -> Result<(QueryResult, Complete), Error> {
+    deadline.write(stream, request)?;
+    let mut budget = Budget::query();
+    let mut phase = Phase::Parse;
+    let mut storage = Vec::new();
+    loop {
+        let (tag, body) = deadline.frame(stream, &mut budget, storage)?;
+        match tag {
+            b'N' => wire::notice(&body)?,
+            b'E' => {
+                let (code, fatal) = wire::error_response(&body)?;
+                if fatal { return Err(Error::Protocol); }
+                phase = phase.fail(code)?;
+            }
+            b'Z' => return Ok((QueryResult::new(), phase.finish(&body)?)),
+            b'1' | b'2' | b'n' | b'C' => {
+                phase = phase.next(tag, body.len())?;
+                if tag == b'C' {
+                    if wire::command(&body)? != b"BEGIN" { return Err(Error::Protocol); }
+                    return replies(stream, deadline, budget, None, start, row);
+                }
+            }
+            _ => return Err(Error::Protocol),
+        }
+        storage = body;
+    }
+}
+
+fn replies<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
+    stream: &mut T, deadline: &Deadline, mut budget: Budget, expected_command: Option<CommandCheck<'_>>,
+    start: Start, mut row: F,
+) -> Result<(QueryResult, Complete), Error> {
     let mut result = QueryResult::new();
     let mut phase = if matches!(start, Start::Bind) { Phase::Bind } else { Phase::Parse };
     let mut closing = matches!(start, Start::Replace);
-    let mut budget = Budget::query();
     let mut rows = 0;
     let mut storage = Vec::new();
     loop {
         let (tag, body) = deadline.frame(stream, &mut budget, storage)?;
-        // A controlled read must describe rows and leave settings unchanged.
+        // An audited statement must describe rows and leave settings unchanged.
         if tag == b'S' && !matches!(start, Start::Parse) { return Err(Error::Protocol); }
         if matches!(tag, b'n' | b'I') && !matches!(start, Start::Parse | Start::Boundary) {
             return Err(Error::Protocol);
@@ -837,7 +989,7 @@ fn cycle<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
                     }
                     b'C' => {
                         let command = wire::command(&body)?;
-                        if !matches!(start, Start::Parse | Start::Boundary) {
+                        if !matches!(start, Start::Parse | Start::Boundary | Start::Returning) {
                             if !command.starts_with(b"SELECT ") || dml::decimal_count(&command[7..]) != Some(rows as u64) {
                                 return Err(Error::Protocol);
                             }
@@ -867,22 +1019,30 @@ fn cycle<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
 
 // One shared byte/message/deadline budget for the complete pipeline. The
 // server skips to Sync on error, so no successful prefix is returned.
-fn batch_cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8], expected: usize, controlled: bool)
+fn batch_cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8], expected: usize, start: Start)
     -> Result<(Vec<u64>, Complete), Error> {
     deadline.write(stream, request)?;
     let mut counts = Vec::with_capacity(expected);
-    let mut phase = Phase::Parse;
+    let mut phase = if matches!(start, Start::Bind) { Phase::Bind } else { Phase::Parse };
+    let mut closing = matches!(start, Start::Replace);
     let mut budget = Budget::query();
     let mut storage = Vec::new();
     loop {
         let (tag, body) = deadline.frame(stream, &mut budget, storage)?;
+        if closing && !matches!(tag, b'S' | b'N' | b'E') {
+            if tag != b'3' || !body.is_empty() { return Err(Error::Protocol); }
+            closing = false;
+            storage = body;
+            continue;
+        }
         match tag {
-            b'S' if controlled => return Err(Error::Protocol),
+            b'S' if !matches!(start, Start::Parse) => return Err(Error::Protocol),
             b'S' => wire::parameter_status(&body)?,
             b'N' => wire::notice(&body)?,
             b'E' => {
                 let (code, fatal) = wire::error_response(&body)?;
                 if fatal { return Err(Error::Protocol); }
+                closing = false;
                 phase = phase.fail(code)?;
             }
             b'Z' => {
@@ -968,7 +1128,7 @@ struct BufferedTransport {
 impl BufferedTransport {
     fn session(values: &[u8], excess: usize) -> Session<Self> {
         let stream = Self { input: response(values), pos: 0, received: 0, timed_reads: 0, excess };
-        Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream),
+        Session { stats: EMPTY_STATS, statements: Vec::new(), inserts: Inserts::new(), stream: Some(stream),
             status: TransactionStatus::Idle, timeout: Duration::from_secs(5) }
     }
 }
@@ -1161,7 +1321,7 @@ fn terminal_message_must_fit_the_same_budget() {
         if extra { input.extend_from_slice(notice); }
         input.extend_from_slice(b"E\0\0\0\x16SERROR\0C22012\0Mx\0\0Z\0\0\0\x05I");
         let stream = DummyTransport { input, pos: 0, output: Vec::new() };
-        let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
+        let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), inserts: Inserts::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
         if extra {
             assert_eq!(conn.query("SELECT 1/0", &[]), Err(Error::Limit));
             assert_eq!(conn.transaction_status(), None);
@@ -1178,7 +1338,7 @@ fn strict_calls_use_the_session_timeout_until_retirement() {
     let stream = DummyTransport { input, pos: 0, output: Vec::new() };
     let timeout = Duration::from_secs(2);
     let active = TransactionStatus::InTransaction;
-    let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
+    let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), inserts: Inserts::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
     assert_eq!(conn.query_command("BEGIN", &[], b"BEGIN", active).unwrap().status, active);
     assert_eq!(conn.query_dml("INSERT INTO t VALUES (1)", &[], DmlPolicy::InsertOne, active),
         Ok(DmlResult { affected_rows: 1, status: active }));
@@ -1192,10 +1352,61 @@ fn strict_calls_use_the_session_timeout_until_retirement() {
 fn inconsistent_transaction_reply_discards_the_stream() {
     let input = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05I".to_vec();
     let stream = DummyTransport { input, pos: 0, output: Vec::new() };
-    let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout: Duration::from_secs(2) };
+    let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), inserts: Inserts::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout: Duration::from_secs(2) };
     assert_eq!(conn.begin(), Err(Error::Protocol));
     assert_eq!(conn.transaction_status(), None);
     assert_eq!(conn.query("SELECT 1", &[]), Err(Error::Closed));
+}
+
+#[test]
+fn begin_with_a_read_needs_both_replies() {
+    const BEGUN: &[u8] = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0";
+    let failure = b"E\0\0\0\x16SERROR\0C42601\0Mx\0\0".as_slice();
+    let page = response(&[7]);
+    // The complete read without its final status.
+    let read = &page[..page.len() - 6];
+    let run = |parts: &[&[u8]], capacity| {
+        let mut input = Vec::new();
+        for part in parts { input.extend_from_slice(part); }
+        let mut conn = BufferedTransport::session(&[], 0);
+        conn.stream.as_mut().unwrap().input = input;
+        let result = conn.controlled(Some("BEGIN"), "SELECT n FROM t", &[], Duration::from_secs(2), capacity, collect_row);
+        assert_eq!(conn.stats().exchanges, 1);
+        (result, conn.transaction_status(), conn.statements.len())
+    };
+    let ready = b"Z\0\0\0\x05T".as_slice();
+    for capacity in [0, 1] {
+        let (result, status, cached) = run(&[BEGUN, read, ready], capacity);
+        assert_eq!(result.unwrap().rows, vec![vec![crate::Field::I32(7)]]);
+        assert_eq!((status, cached), (Some(TransactionStatus::InTransaction), capacity));
+    }
+    let failed = Error::Database(*b"42601");
+    let begin = &BEGUN[..15];
+    for (parts, error) in [
+        (vec![failure, b"Z\0\0\0\x05I"], failed),
+        (vec![begin, failure, b"Z\0\0\0\x05I"], failed),
+        (vec![BEGUN, failure, b"Z\0\0\0\x05E"], failed),
+        // Rows after a failed BEGIN are a protocol error.
+        (vec![failure, read, ready], Error::Protocol),
+        (vec![BEGUN, read, b"Z\0\0\0\x05I"], Error::Protocol),
+        (vec![BEGUN, read, b"Z\0\0\0\x05E"], Error::Protocol),
+        (vec![BEGUN, ready, read, ready], Error::Protocol),
+        (vec![BEGUN, ready], Error::Protocol),
+        (vec![ready], Error::Protocol),
+        (vec![read, ready], Error::Protocol),
+        (vec![BEGUN, BEGUN, ready], Error::Protocol),
+        (vec![begin, b"C\0\0\0\x0bCOMMIT\0", read, ready], Error::Protocol),
+        (vec![begin, b"I\0\0\0\x04", read, ready], Error::Protocol),
+        (vec![b"S\0\0\0\x08a\0b\0".as_slice(), BEGUN, read, ready], Error::Protocol),
+        (vec![BEGUN, b"S\0\0\0\x08a\0b\0", read, ready], Error::Protocol),
+        (vec![BEGUN, read], Error::Io),
+        (vec![BEGUN], Error::Io),
+        (vec![begin], Error::Io),
+    ] {
+        let (result, status, cached) = run(&parts, 1);
+        assert_eq!(result, Err(error));
+        assert_eq!((status, cached), (None, 0));
+    }
 }
 
 #[test]
@@ -1210,7 +1421,7 @@ fn batch_needs_every_ack_and_idle_sync() {
         let mut input = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0".to_vec();
         input.extend_from_slice(tail);
         let stream = DummyTransport { input, pos: 0, output: Vec::new() };
-        let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
+        let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), inserts: Inserts::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
         assert!(conn.execute_many("INSERT INTO t VALUES ($1)", &[params, params], timeout).is_err());
         assert_eq!(conn.transaction_status(), None);
     }
@@ -1224,7 +1435,7 @@ fn transaction_batch_never_accepts_an_idle_or_missing_ack() {
         let mut input = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0".to_vec();
         input.extend_from_slice(tail);
         let stream = DummyTransport { input, pos: 0, output: Vec::new() };
-        let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream),
+        let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), inserts: Inserts::new(), stream: Some(stream),
             status: TransactionStatus::InTransaction, timeout };
         assert!(conn.execute_many_in_transaction("INSERT INTO t VALUES ($1)", &[params], timeout).is_err());
         assert_eq!(conn.transaction_status(), None);
@@ -1242,10 +1453,109 @@ fn audited_commit_retires_on_uncertain_or_changed_state() {
         let mut input = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04".to_vec();
         input.extend_from_slice(tail);
         let stream = DummyTransport { input, pos: 0, output: Vec::new() };
-        let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), stream: Some(stream),
+        let mut conn = Session { stats: EMPTY_STATS, statements: Vec::new(), inserts: Inserts::new(), stream: Some(stream),
             status: TransactionStatus::InTransaction, timeout: Duration::from_secs(2) };
         assert!(conn.boundary("COMMIT", b"COMMIT", TransactionStatus::Idle).is_err());
         assert_eq!(conn.transaction_status(), None);
         assert_eq!(conn.stats().exchanges, 1);
     }
+}
+
+#[cfg(test)]
+fn writing(input: &[u8]) -> Session<DummyTransport> {
+    Session { stats: EMPTY_STATS, statements: Vec::new(), inserts: Inserts::new(),
+        stream: Some(DummyTransport { input: input.to_vec(), pos: 0, output: Vec::new() }),
+        status: TransactionStatus::InTransaction, timeout: Duration::from_secs(2) }
+}
+
+#[cfg(test)]
+fn joined(parts: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts { out.extend_from_slice(part); }
+    out
+}
+
+#[test]
+fn prepared_inserts_need_the_replies_of_their_path() {
+    const SQL: &str = "INSERT INTO t VALUES ($1)";
+    const MISS: &[u8] = b"3\0\0\0\x041\0\0\0\x04";
+    const ONE: &[u8] = b"2\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0Z\0\0\0\x05T";
+    let row: &[Parameter<'_>] = &[Parameter::I32(1)];
+    let run = |conn: &mut Session<DummyTransport>, capacity| conn.registered_batch(SQL, &[row], Duration::from_secs(2), capacity);
+    for (cached, prefix, accepted) in [
+        (false, MISS, true),
+        (false, b"1\0\0\0\x04".as_slice(), false),
+        (false, b"3\0\0\0\x04".as_slice(), false),
+        (false, b"3\0\0\0\x05x1\0\0\0\x04".as_slice(), false),
+        (false, b"3\0\0\0\x043\0\0\0\x041\0\0\0\x04".as_slice(), false),
+        (false, b"3\0\0\0\x04S\0\0\0\x08a\0b\x001\0\0\0\x04".as_slice(), false),
+        (true, b"".as_slice(), true),
+        (true, b"1\0\0\0\x04".as_slice(), false),
+        (true, b"3\0\0\0\x04".as_slice(), false),
+        (true, MISS, false),
+    ] {
+        let mut input = Vec::new();
+        if cached { input.extend_from_slice(MISS); input.extend_from_slice(ONE); }
+        input.extend_from_slice(prefix);
+        input.extend_from_slice(ONE);
+        let mut conn = writing(&input);
+        if cached { assert_eq!(run(&mut conn, 1), Ok(vec![1])); }
+        let result = run(&mut conn, 1);
+        if accepted {
+            assert_eq!(result, Ok(vec![1]));
+            assert_eq!(conn.inserts.statements.len(), 1);
+        } else {
+            assert_eq!(result, Err(Error::Protocol));
+            assert_eq!(conn.transaction_status(), None);
+        }
+        assert_eq!((conn.insert_stats().parses, conn.insert_stats().hits), (1, cached as u64));
+        assert_eq!(conn.stats().cache_hits, 0);
+    }
+    // Without slots every batch parses the unnamed statement.
+    let mut conn = writing(&joined(&[b"1\0\0\0\x04", ONE, b"1\0\0\0\x04", ONE]));
+    for _ in 0..2 { assert_eq!(run(&mut conn, 0), Ok(vec![1])); }
+    assert!(conn.inserts.statements.is_empty());
+    let sent = conn.stream.as_ref().unwrap().output.len() as u64;
+    assert_eq!(conn.insert_stats(), InsertStats { parses: 2, hits: 0, request_bytes: sent });
+    // Local validation neither counts nor evicts.
+    assert_eq!(conn.registered_batch(SQL, &[], Duration::from_secs(2), 1), Err(Error::Limit));
+    assert_eq!(conn.registered_batch(SQL, &[row, &[]], Duration::from_secs(2), 1), Err(Error::InvalidInput));
+    assert_eq!(conn.insert_stats().parses, 2);
+}
+
+#[test]
+fn failed_or_evicted_inserts_free_their_slot() {
+    const A: &str = "INSERT INTO a VALUES ($1)";
+    const B: &str = "INSERT INTO b VALUES ($1)";
+    const MISS: &[u8] = b"3\0\0\0\x041\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0Z\0\0\0\x05T";
+    const HIT: &[u8] = b"2\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0Z\0\0\0\x05T";
+    const FAILED: &[u8] = b"E\0\0\0\x16SERROR\0C23505\0Mx\0\0Z\0\0\0\x05E";
+    let wait = Duration::from_secs(2);
+    let int: &[Parameter<'_>] = &[Parameter::I32(1)];
+    let null: &[Parameter<'_>] = &[Parameter::Null(crate::Type::I32)];
+    let long: &[Parameter<'_>] = &[Parameter::I64(1)];
+    let mut conn = writing(&joined(&[MISS, HIT, MISS, MISS, MISS, FAILED, MISS]));
+    let slots = |conn: &Session<DummyTransport>| {
+        let mut out = Vec::new();
+        for entry in &conn.inserts.statements { out.push((entry.sql, entry.types[0], entry.slot)); }
+        out
+    };
+    use crate::Type::{I32, I64};
+    conn.registered_batch(A, &[int], wait, 2).unwrap();
+    conn.registered_batch(A, &[null], wait, 2).unwrap();
+    assert_eq!(slots(&conn), vec![(A, I32, 0)]);
+    conn.registered_batch(A, &[long], wait, 2).unwrap();
+    assert_eq!(slots(&conn), vec![(A, I32, 0), (A, I64, 1)]);
+    conn.registered_batch(B, &[int], wait, 2).unwrap();
+    assert_eq!(slots(&conn), vec![(A, I64, 1), (B, I32, 0)]);
+    conn.registered_batch(A, &[int], wait, 2).unwrap();
+    assert_eq!(slots(&conn), vec![(B, I32, 0), (A, I32, 1)]);
+    // The failed hit leaves the cache. After a rollback its slot is free.
+    assert_eq!(conn.registered_batch(B, &[int], wait, 2), Err(Error::Database(*b"23505")));
+    assert_eq!(slots(&conn), vec![(A, I32, 1)]);
+    assert_eq!(conn.registered_batch(B, &[int], wait, 2), Err(Error::TransactionState));
+    conn.status = TransactionStatus::InTransaction;
+    conn.registered_batch(B, &[int], wait, 2).unwrap();
+    assert_eq!(slots(&conn), vec![(A, I32, 1), (B, I32, 0)]);
+    assert_eq!((conn.insert_stats().parses, conn.insert_stats().hits), (5, 2));
 }

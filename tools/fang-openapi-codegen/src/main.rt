@@ -343,7 +343,9 @@ struct LiteralOperation {
     path: String,
     id: String,
     request_target: Option<String>,
-    response_target: String,
+    request_array_max: Option<usize>,
+    response_target: Option<String>,
+    response_array_max: Option<usize>,
     query: Vec<QueryParameter>,
     path_binding: Option<PathBinding>,
 }
@@ -424,32 +426,55 @@ fn overlapping_templates(left: &PathTemplate, right: &PathTemplate) -> bool {
     true
 }
 
-fn json_model_reference(value: &JsonValue<'_>) -> Answer<String> {
+fn json_body_schema<'a>(value: &JsonValue<'a>) -> Answer<JsonValue<'a>> {
     let content = field(value, "content")?;
     allowed(&content, &["application/json"])?;
     let media = field(&content, "application/json")?;
     allowed(&media, &["schema"])?;
-    let schema = field(&media, "schema")?;
-    allowed(&schema, &["$ref"])?;
-    reference_target(&field(&schema, "$ref")?)
+    field(&media, "schema")
 }
 
-fn post_request(operation: &JsonValue<'_>) -> Answer<String> {
+fn post_request(operation: &JsonValue<'_>, allow_array: bool) -> Answer<(String, Option<usize>)> {
     let body = field(operation, "requestBody")?;
     allowed(&body, &["required", "content"])?;
     if !field(&body, "required")?.boolean().map_err(|_| "expected requestBody required true")? {
         return fail("requestBody must be required");
     }
-    json_model_reference(&body)
+    let schema = json_body_schema(&body)?;
+    // Only the shared buffered family admits an inline, one-dimensional
+    // array of direct named closed object references as the entire body.
+    // Reuse the exact bounded array grammar already used for codec fields.
+    if allow_array && optional(&schema, "type")?.is_some() {
+        let kind = field_type(schema, true)?;
+        if kind.arrays != 1 { return fail("POST array body requires one dimension"); }
+        let Some(maximum) = kind.codec_array_max else { return fail("POST array body requires maxItems"); };
+        let Some(target) = kind.reference else { return fail("POST array body requires a local object reference"); };
+        return Ok((target, Some(maximum)));
+    }
+    allowed(&schema, &["$ref"])?;
+    Ok((reference_target(&field(&schema, "$ref")?)?, None))
 }
 
-fn response_model(operation: &JsonValue<'_>) -> Answer<String> {
+fn response_model(operation: &JsonValue<'_>, combined: bool) -> Answer<(Option<String>, Option<usize>)> {
     let responses = field(operation, "responses")?;
     allowed(&responses, &["200"])?;
     let ok = field(&responses, "200")?;
     allowed(&ok, &["description", "content"])?;
     info_text(&field(&ok, "description")?).map_err(|_| "invalid or over-limit response description")?;
-    json_model_reference(&ok)
+    // Only the shared buffered family admits a description-only 200 or
+    // a bare array of direct named closed object references. Present
+    // content never stands for an empty body, even at maxItems zero.
+    if combined && object_names(&ok, 2)?.len() == 1 { return Ok((None, None)); }
+    let schema = json_body_schema(&ok)?;
+    if combined && optional(&schema, "type")?.is_some() {
+        let kind = field_type(schema, true)?;
+        if kind.arrays != 1 { return fail("200 array response requires one dimension"); }
+        let Some(maximum) = kind.codec_array_max else { return fail("200 array response requires maxItems"); };
+        let Some(target) = kind.reference else { return fail("200 array response requires a local object reference"); };
+        return Ok((Some(target), Some(maximum)));
+    }
+    allowed(&schema, &["$ref"])?;
+    Ok((Some(reference_target(&field(&schema, "$ref")?)?), None))
 }
 
 // Admit only scalar default-form query declarations with explicit required
@@ -642,7 +667,7 @@ fn literal_operation(path: String, operation: &JsonValue<'_>, method: &LiteralMe
             None => None,
         }
     };
-    let request_target = match method {
+    let (request_target, request_array_max) = match method {
         LiteralMethod::Get => {
             if path_binding.is_some() {
                 allowed(operation, &["operationId", "responses", "parameters"])?;
@@ -654,7 +679,7 @@ fn literal_operation(path: String, operation: &JsonValue<'_>, method: &LiteralMe
             } else {
                 allowed(operation, &["operationId", "responses"])?;
             }
-            None
+            (None, None)
         },
         LiteralMethod::Post => {
             if path_binding.is_some() {
@@ -662,13 +687,14 @@ fn literal_operation(path: String, operation: &JsonValue<'_>, method: &LiteralMe
             } else {
                 allowed(operation, &["operationId", "requestBody", "responses"])?;
             }
-            Some(post_request(operation)?)
+            let (target, maximum) = post_request(operation, combined)?;
+            (Some(target), maximum)
         },
     };
     let id = literal(&field(operation, "operationId")?)?;
     if !identifier(&id) { return fail("invalid operation identifier"); }
-    let response_target = response_model(operation)?;
-    Ok(LiteralOperation { path, id, request_target, response_target, query, path_binding })
+    let (response_target, response_array_max) = response_model(operation, combined)?;
+    Ok(LiteralOperation { path, id, request_target, request_array_max, response_target, response_array_max, query, path_binding })
 }
 
 fn push_operation(operations: &mut Vec<LiteralOperation>, operation: LiteralOperation) -> Answer<()> {
@@ -870,7 +896,7 @@ fn validate_codec_fields(models: &[Model]) -> Answer<()> {
 // sixteen container levels. Count every optional field as if present.
 // A bounded array contributes its container plus maxItems times the
 // complete element value count, including every repeated child model.
-fn validate_codec_values(models: &[Model]) -> Answer<()> {
+fn validate_codec_values(models: &[Model], operations: &[LiteralOperation]) -> Answer<()> {
     let mut counts = vec![0usize; models.len()];
     for _ in 0..models.len() {
         let mut changed = false;
@@ -909,7 +935,50 @@ fn validate_codec_values(models: &[Model]) -> Answer<()> {
         if !changed { break; }
     }
     if counts.iter().any(|count| *count == 0) { return fail("unresolved codec model bounds"); }
+    // Each top-level array adds one container and repeats the whole
+    // existing closed element count. Check before multiplication, just as
+    // for model-reference array fields. Even a zero bound resolves its type.
+    for operation in operations {
+        if let Some(maximum) = operation.request_array_max {
+            let Some(target) = &operation.request_target else { return fail("POST array body missing model"); };
+            let Some(index) = model_index(models, target) else { return fail("unknown operation request model"); };
+            if maximum != 0 && counts[index] > (MAX_CODEC_VALUES - 1) / maximum {
+                return fail("POST array body exceeds indexed value limit");
+            }
+        }
+        if let Some(maximum) = operation.response_array_max {
+            let Some(target) = &operation.response_target else { return fail("200 array response missing model"); };
+            let Some(index) = model_index(models, target) else { return fail("unknown operation response model"); };
+            if maximum != 0 && counts[index] > (MAX_CODEC_VALUES - 1) / maximum {
+                return fail("200 array response exceeds indexed value limit");
+            }
+        }
+    }
     Ok(())
+}
+
+fn is_post_array_target(operations: &[LiteralOperation], name: &str) -> bool {
+    operations.iter().any(|operation| {
+        if operation.request_array_max.is_none() { false }
+        else {
+            match &operation.request_target {
+                Some(target) => target.as_str() == name,
+                None => false,
+            }
+        }
+    })
+}
+
+fn is_response_array_target(operations: &[LiteralOperation], name: &str) -> bool {
+    operations.iter().any(|operation| {
+        if operation.response_array_max.is_none() { false }
+        else {
+            match &operation.response_target {
+                Some(target) => target.as_str() == name,
+                None => false,
+            }
+        }
+    })
 }
 
 fn has_codec_references(models: &[Model]) -> bool {
@@ -1166,7 +1235,18 @@ fn append_reference_array_decoder(out: &mut String) -> Answer<()> {
     append(out, "        Ok(result)\n    }\n\n")
 }
 
-fn append_model_codec(out: &mut String, model: &Model, references: bool, array_target: bool, buffered_adapters: bool) -> Answer<()> {
+// An operation-owned array uses a single bounded writer, with the same
+// object writer as nested reference arrays. No intermediate JSON is joined.
+fn append_reference_array_encoder(out: &mut String) -> Answer<()> {
+    append(out, "    fn encode_array(values: &[Self], limit: usize) -> Result<Vec<u8>, OpenApiCodecError> {\n")?;
+    append(out, "        if values.len() > limit { return Err(OpenApiCodecError::Encode(JsonError::TooLarge)); }\n")?;
+    append(out, "        let mut out = JsonBuffer::with_capacity(JsonLimits::standard(), 256).array(None).map_err(|error| OpenApiCodecError::Encode(error))?;\n")?;
+    append(out, "        for value in values { out = value.write_value(out, None)?; }\n")?;
+    append(out, "        out.end().map_err(|error| OpenApiCodecError::Encode(error))?.finish().map_err(|error| OpenApiCodecError::Encode(error))\n    }\n\n")
+}
+
+fn append_model_codec(out: &mut String, model: &Model, references: bool, array_target: bool, buffered_adapters: bool,
+    encode_array_target: bool) -> Answer<()> {
     append(out, &format!("impl Model_{} {{\n", model.name))?;
     append(out, "    pub fn from_json(bytes: &[u8]) -> Result<Self, OpenApiCodecError> {\n")?;
     append(out, "        let tree = JsonTree::parse(bytes).map_err(|error| OpenApiCodecError::Document(error))?;\n")?;
@@ -1189,6 +1269,7 @@ fn append_model_codec(out: &mut String, model: &Model, references: bool, array_t
     for field in &model.fields { append(out, &format!("            f_{},\n", field.name))?; }
     append(out, "        })\n    }\n\n")?;
     if array_target { append_reference_array_decoder(out)?; }
+    if encode_array_target { append_reference_array_encoder(out)?; }
     append(out, "    pub fn to_json(&self) -> Result<Vec<u8>, OpenApiCodecError> {\n")?;
     let out_binding = if model.fields.is_empty() { "let" } else { "let mut" };
     if references {
@@ -1208,7 +1289,7 @@ fn append_model_codec(out: &mut String, model: &Model, references: bool, array_t
 
 // These conversions borrow an already buffered request; they neither choose
 // a route nor run application code. The receiver chooses how to handle each error.
-fn append_buffered_adapter_support(out: &mut String, query_adapters: bool, path_adapters: bool) -> Answer<()> {
+fn append_buffered_adapter_support(out: &mut String, query_adapters: bool, path_adapters: bool, empty_responses: bool) -> Answer<()> {
     append(out, "#[derive(Debug)]\n")?;
     append(out, "pub enum OpenApiBufferedAdapterError {\n")?;
     append(out, "    Method,\n    Target,\n    UnexpectedBody,\n")?;
@@ -1217,6 +1298,7 @@ fn append_buffered_adapter_support(out: &mut String, query_adapters: bool, path_
         append(out, "    QueryTooLarge,\n    QueryDocument,\n    UnknownQueryParameter,\n    QueryInput(InputError),\n")?;
     }
     if path_adapters { append(out, "    PathInput(InputError),\n")?; }
+    if empty_responses { append(out, "    ResponseConstruction,\n")?; }
     append(out, "}\n\n")?;
     if query_adapters {
         append(out, "fn query_input_error(kind: InputErrorKind, name: &[u8]) -> OpenApiBufferedAdapterError {\n")?;
@@ -1225,15 +1307,23 @@ fn append_buffered_adapter_support(out: &mut String, query_adapters: bool, path_
     Ok(())
 }
 
-fn append_buffered_request(out: &mut String, model: Option<&str>) -> Answer<()> {
+fn append_decode_body(out: &mut String, model: &str, array_max: Option<usize>) -> Answer<()> {
+    append(out, "        let tree = request.json_tree().map_err(|error| OpenApiBufferedAdapterError::RequestDocument(error))?;\n")?;
+    append(out, "        let root = tree.root();\n")?;
+    if let Some(maximum) = array_max {
+        append(out, &format!("        let body = Model_{}::decode_array(&root, {}).map_err(|error| OpenApiBufferedAdapterError::Codec(error))?;\n", model, maximum))
+    } else {
+        append(out, &format!("        let body = Model_{}::decode_value(&root).map_err(|error| OpenApiBufferedAdapterError::Codec(error))?;\n", model))
+    }
+}
+
+fn append_buffered_request(out: &mut String, model: Option<&str>, array_max: Option<usize>) -> Answer<()> {
     append(out, "\n    /// Convert only a fully buffered request; do not use with a body reader.\n")?;
     append(out, "    pub fn from_request(request: &Request) -> Result<Self, OpenApiBufferedAdapterError> {\n")?;
     append(out, "        if request.method() != Self::METHOD.as_bytes() { return Err(OpenApiBufferedAdapterError::Method); }\n")?;
     append(out, "        if request.target() != Self::PATH.as_bytes() { return Err(OpenApiBufferedAdapterError::Target); }\n")?;
     if let Some(target) = model {
-        append(out, "        let tree = request.json_tree().map_err(|error| OpenApiBufferedAdapterError::RequestDocument(error))?;\n")?;
-        append(out, "        let root = tree.root();\n")?;
-        append(out, &format!("        let body = Model_{}::decode_value(&root).map_err(|error| OpenApiBufferedAdapterError::Codec(error))?;\n", target))?;
+        append_decode_body(out, target, array_max)?;
         append(out, "        Ok(Self { body })\n")?;
     } else {
         append(out, "        if !request.body().is_empty() { return Err(OpenApiBufferedAdapterError::UnexpectedBody); }\n")?;
@@ -1242,17 +1332,28 @@ fn append_buffered_request(out: &mut String, model: Option<&str>) -> Answer<()> 
     append(out, "    }\n")
 }
 
-fn append_buffered_response(out: &mut String) -> Answer<()> {
+fn append_buffered_response(out: &mut String, target: &str, array_max: Option<usize>) -> Answer<()> {
     append(out, "\n    /// Construct a buffered 200 JSON response from the typed body.\n")?;
     append(out, "    pub fn to_response(&self) -> Result<Response, OpenApiBufferedAdapterError> {\n")?;
-    append(out, "        let body = self.body.to_json().map_err(|error| OpenApiBufferedAdapterError::Codec(error))?;\n")?;
+    if let Some(maximum) = array_max {
+        append(out, &format!("        let body = Model_{}::encode_array(&self.body, {}).map_err(|error| OpenApiBufferedAdapterError::Codec(error))?;\n", target, maximum))?;
+    } else {
+        append(out, "        let body = self.body.to_json().map_err(|error| OpenApiBufferedAdapterError::Codec(error))?;\n")?;
+    }
     append(out, "        Response::json(Status::Ok, body).map_err(|error| OpenApiBufferedAdapterError::ResponseDocument(error))\n")?;
+    append(out, "    }\n")
+}
+
+fn append_empty_buffered_response(out: &mut String) -> Answer<()> {
+    append(out, "\n    /// Construct a buffered 200 response with no body or media type.\n")?;
+    append(out, "    pub fn to_response(&self) -> Result<Response, OpenApiBufferedAdapterError> {\n")?;
+    append(out, "        Response::new(Status::Ok, Vec::new()).ok_or(OpenApiBufferedAdapterError::ResponseConstruction)\n")?;
     append(out, "    }\n")
 }
 
 // Outbound conversions only create an unbound draft and a bounded body, or
 // inspect a completed fixed-length response supplied by the caller.
-fn append_buffered_client_support(out: &mut String, query_client_adapters: bool, path_client_adapters: bool) -> Answer<()> {
+fn append_buffered_client_support(out: &mut String, query_client_adapters: bool, path_client_adapters: bool, empty_responses: bool) -> Answer<()> {
     append(out, "#[derive(Debug)]\n")?;
     append(out, "pub enum OpenApiBufferedClientAdapterError {\n")?;
     append(out, "    Request(HttpClientError),\n    IncompleteResponse,\n    Status,\n    Framing,\n    Length,\n    BodyTooLarge,\n    MediaType,\n    ContentEncoding,\n    Codec(OpenApiCodecError),\n")?;
@@ -1289,14 +1390,38 @@ fn append_buffered_client_support(out: &mut String, query_client_adapters: bool,
     append(out, "        found = true;\n")?;
     append(out, "    }\n")?;
     append(out, "    if !found { return Err(OpenApiBufferedClientAdapterError::MediaType); }\n")?;
+    append(out, "    Ok(())\n}\n\n")?;
+    if empty_responses { append_empty_client_check(out)?; }
+    Ok(())
+}
+
+fn append_empty_client_check(out: &mut String) -> Answer<()> {
+    append(out, "fn check_empty_response<T: TimedTransport>(response: &OutboundResponse<'_, T>, bytes: &[u8]) -> Result<(), OpenApiBufferedClientAdapterError> {\n")?;
+    append(out, "    if !response.complete_message() { return Err(OpenApiBufferedClientAdapterError::IncompleteResponse); }\n")?;
+    append(out, "    let head = response.head();\n")?;
+    append(out, "    if head.status() != 200 { return Err(OpenApiBufferedClientAdapterError::Status); }\n")?;
+    append(out, "    let BodyKind::Fixed(length) = head.body_kind() else { return Err(OpenApiBufferedClientAdapterError::Framing); };\n")?;
+    append(out, "    if length != 0 || !bytes.is_empty() { return Err(OpenApiBufferedClientAdapterError::Length); }\n")?;
+    append(out, "    for field in head.fields() {\n")?;
+    append(out, "        if field.name().eq_ignore_ascii_case(b\"content-encoding\") { return Err(OpenApiBufferedClientAdapterError::ContentEncoding); }\n")?;
+    append(out, "        if field.name().eq_ignore_ascii_case(b\"content-type\") { return Err(OpenApiBufferedClientAdapterError::MediaType); }\n")?;
+    append(out, "    }\n")?;
     append(out, "    Ok(())\n}\n\n")
 }
 
-fn append_buffered_client_request(out: &mut String, post: bool) -> Answer<()> {
+fn append_client_encode_body(out: &mut String, array: Option<(&str, usize)>) -> Answer<()> {
+    if let Some((model, maximum)) = array {
+        append(out, &format!("        let body = Model_{}::encode_array(&self.body, {}).map_err(|error| OpenApiBufferedClientAdapterError::Codec(error))?;\n", model, maximum))
+    } else {
+        append(out, "        let body = self.body.to_json().map_err(|error| OpenApiBufferedClientAdapterError::Codec(error))?;\n")
+    }
+}
+
+fn append_buffered_client_request(out: &mut String, post: bool, array: Option<(&str, usize)>) -> Answer<()> {
     append(out, "\n    /// Prepare a fixed request and body; the caller owns transport.\n")?;
     append(out, "    pub fn to_request(&self) -> Result<(OutboundRequest, Vec<u8>), OpenApiBufferedClientAdapterError> {\n")?;
     if post {
-        append(out, "        let body = self.body.to_json().map_err(|error| OpenApiBufferedClientAdapterError::Codec(error))?;\n")?;
+        append_client_encode_body(out, array)?;
         append(out, "        let mut request = OutboundRequest::new(Method::Post, Self::PATH.as_bytes()).map_err(|error| OpenApiBufferedClientAdapterError::Request(error))?;\n")?;
         append(out, "        let field = Header::new(b\"Content-Type\", Self::MEDIA_TYPE.as_bytes()).map_err(|error| OpenApiBufferedClientAdapterError::Request(error))?;\n")?;
         append(out, "        request.add_header(field).map_err(|error| OpenApiBufferedClientAdapterError::Request(error))?;\n")?;
@@ -1308,12 +1433,26 @@ fn append_buffered_client_request(out: &mut String, post: bool) -> Answer<()> {
     append(out, "    }\n")
 }
 
-fn append_buffered_client_response(out: &mut String, target: &str) -> Answer<()> {
+fn append_buffered_client_response(out: &mut String, target: &str, array_max: Option<usize>) -> Answer<()> {
     append(out, "\n    /// Decode only the complete bytes read by the caller from this same response.\n")?;
     append(out, "    pub fn from_response<T: TimedTransport>(response: &OutboundResponse<'_, T>, bytes: &[u8]) -> Result<Self, OpenApiBufferedClientAdapterError> {\n")?;
     append(out, "        check_buffered_response(response, bytes)?;\n")?;
-    append(out, &format!("        let body = Model_{}::from_json(bytes).map_err(|error| OpenApiBufferedClientAdapterError::Codec(error))?;\n", target))?;
+    if let Some(maximum) = array_max {
+        append(out, "        let tree = JsonTree::parse(bytes).map_err(|error| OpenApiBufferedClientAdapterError::Codec(OpenApiCodecError::Document(error)))?;\n")?;
+        append(out, "        let root = tree.root();\n")?;
+        append(out, &format!("        let body = Model_{}::decode_array(&root, {}).map_err(|error| OpenApiBufferedClientAdapterError::Codec(error))?;\n", target, maximum))?;
+    } else {
+        append(out, &format!("        let body = Model_{}::from_json(bytes).map_err(|error| OpenApiBufferedClientAdapterError::Codec(error))?;\n", target))?;
+    }
     append(out, "        Ok(Self { body })\n")?;
+    append(out, "    }\n")
+}
+
+fn append_empty_buffered_client_response(out: &mut String) -> Answer<()> {
+    append(out, "\n    /// Admit only a completed fixed-length empty 200 response and its caller-supplied empty bytes.\n")?;
+    append(out, "    pub fn from_response<T: TimedTransport>(response: &OutboundResponse<'_, T>, bytes: &[u8]) -> Result<Self, OpenApiBufferedClientAdapterError> {\n")?;
+    append(out, "        check_empty_response(response, bytes)?;\n")?;
+    append(out, "        Ok(Self {})\n")?;
     append(out, "    }\n")
 }
 
@@ -1509,7 +1648,7 @@ fn append_path_integer(out: &mut String, parameter: &PathParameter, minimum: u64
 }
 
 fn append_path_request(out: &mut String, binding: &PathBinding, model: Option<&str>,
-    query: &[QueryParameter]) -> Answer<()> {
+    query: &[QueryParameter], array_max: Option<usize>) -> Answer<()> {
     append(out, &format!("    /// Register this pattern using the application's ordinary Fang router.\n    pub const ROUTE: &'static str = \"{}\";\n", binding.template.route))?;
     if query.is_empty() {
         append(out, "\n    /// Convert a fully buffered request with captures bound by the caller's router.\n")?;
@@ -1557,11 +1696,7 @@ fn append_path_request(out: &mut String, binding: &PathBinding, model: Option<&s
         }
     }
     if !query.is_empty() { append_query_decode(out, query)?; }
-    if let Some(target) = model {
-        append(out, "        let tree = request.json_tree().map_err(|error| OpenApiBufferedAdapterError::RequestDocument(error))?;\n")?;
-        append(out, "        let root = tree.root();\n")?;
-        append(out, &format!("        let body = Model_{}::decode_value(&root).map_err(|error| OpenApiBufferedAdapterError::Codec(error))?;\n", target))?;
-    }
+    if let Some(target) = model { append_decode_body(out, target, array_max)?; }
     append(out, "        Ok(Self {\n")?;
     for parameter in &binding.parameters { append(out, &format!("            p_{},\n", parameter.name))?; }
     append_query_result_fields(out, query)?;
@@ -1583,7 +1718,7 @@ fn append_path_client_integer(out: &mut String, parameter: &PathParameter, index
 }
 
 fn append_path_client_request(out: &mut String, binding: &PathBinding, post: bool,
-    operations: &[LiteralOperation], query: &[QueryParameter]) -> Answer<()> {
+    operations: &[LiteralOperation], query: &[QueryParameter], array: Option<(&str, usize)>) -> Answer<()> {
     let mut fixed_bytes = binding.template.segments.len();
     for segment in &binding.template.segments {
         if !segment.capture { fixed_bytes += segment.name.len(); }
@@ -1635,7 +1770,7 @@ fn append_path_client_request(out: &mut String, binding: &PathBinding, post: boo
     }
     if !query.is_empty() { append_combined_query_target(out, query)?; }
     if post {
-        append(out, "        let body = self.body.to_json().map_err(|error| OpenApiBufferedClientAdapterError::Codec(error))?;\n")?;
+        append_client_encode_body(out, array)?;
         append(out, "        let mut request = OutboundRequest::new(Method::Post, &target).map_err(|error| OpenApiBufferedClientAdapterError::Request(error))?;\n")?;
         append(out, "        let field = Header::new(b\"Content-Type\", Self::MEDIA_TYPE.as_bytes()).map_err(|error| OpenApiBufferedClientAdapterError::Request(error))?;\n")?;
         append(out, "        request.add_header(field).map_err(|error| OpenApiBufferedClientAdapterError::Request(error))?;\n")?;
@@ -1678,52 +1813,71 @@ fn append_get(out: &mut String, operation: &LiteralOperation, buffered_adapters:
     append(out, "    pub const METHOD: &'static str = \"GET\";\n")?;
     append(out, &format!("    pub const PATH: &'static str = \"{}\";\n", operation.path))?;
     if buffered_adapters {
-        if let Some(binding) = &operation.path_binding { append_path_request(out, binding, None, &operation.query)?; }
-        else if operation.query.is_empty() { append_buffered_request(out, None)?; }
+        if let Some(binding) = &operation.path_binding { append_path_request(out, binding, None, &operation.query, None)?; }
+        else if operation.query.is_empty() { append_buffered_request(out, None, None)?; }
         else { append_query_request(out, &operation.query, combined)?; }
     }
     if buffered_client_adapters {
-        if let Some(binding) = &operation.path_binding { append_path_client_request(out, binding, false, operations, &operation.query)?; }
-        else if operation.query.is_empty() { append_buffered_client_request(out, false)?; }
+        if let Some(binding) = &operation.path_binding { append_path_client_request(out, binding, false, operations, &operation.query, None)?; }
+        else if operation.query.is_empty() { append_buffered_client_request(out, false, None)?; }
         else if combined { append_combined_fixed_query_client_request(out, &operation.query)?; }
         else { append_query_client_request(out, &operation.query)?; }
     }
     append(out, "}\n\n")?;
-    append(out, &format!("pub struct GetResponse_{} {{\n", operation.id))?;
-    append(out, &format!("    pub body: Model_{},\n}}\n\n", operation.response_target))?;
-    append(out, &format!("impl GetResponse_{} {{\n", operation.id))?;
-    append(out, "    pub const STATUS: u16 = 200;\n")?;
-    append(out, "    pub const MEDIA_TYPE: &'static str = \"application/json\";\n")?;
-    if buffered_adapters { append_buffered_response(out)?; }
-    if buffered_client_adapters { append_buffered_client_response(out, &operation.response_target)?; }
-    append(out, "}\n")
+    append_operation_response(out, "Get", operation, buffered_adapters, buffered_client_adapters)
 }
 
 fn append_post(out: &mut String, operation: &LiteralOperation, request_target: &str, buffered_adapters: bool, buffered_client_adapters: bool,
     operations: &[LiteralOperation]) -> Answer<()> {
     append(out, &format!("pub struct PostRequest_{} {{\n", operation.id))?;
     if let Some(binding) = &operation.path_binding { append_path_fields(out, binding)?; }
-    append(out, &format!("    pub body: Model_{},\n}}\n\n", request_target))?;
+    let array = match operation.request_array_max {
+        Some(maximum) => {
+            append(out, &format!("    pub body: Vec<Model_{}>,\n}}\n\n", request_target))?;
+            Some((request_target, maximum))
+        },
+        None => {
+            append(out, &format!("    pub body: Model_{},\n}}\n\n", request_target))?;
+            None
+        },
+    };
     append(out, &format!("impl PostRequest_{} {{\n", operation.id))?;
     append(out, "    pub const METHOD: &'static str = \"POST\";\n")?;
     append(out, &format!("    pub const PATH: &'static str = \"{}\";\n", operation.path))?;
     append(out, "    pub const MEDIA_TYPE: &'static str = \"application/json\";\n")?;
     if buffered_adapters {
-        if let Some(binding) = &operation.path_binding { append_path_request(out, binding, Some(request_target), &[])?; }
-        else { append_buffered_request(out, Some(request_target))?; }
+        if let Some(binding) = &operation.path_binding { append_path_request(out, binding, Some(request_target), &[], operation.request_array_max)?; }
+        else { append_buffered_request(out, Some(request_target), operation.request_array_max)?; }
     }
     if buffered_client_adapters {
-        if let Some(binding) = &operation.path_binding { append_path_client_request(out, binding, true, operations, &[])?; }
-        else { append_buffered_client_request(out, true)?; }
+        if let Some(binding) = &operation.path_binding { append_path_client_request(out, binding, true, operations, &[], array)?; }
+        else { append_buffered_client_request(out, true, array)?; }
     }
     append(out, "}\n\n")?;
-    append(out, &format!("pub struct PostResponse_{} {{\n", operation.id))?;
-    append(out, &format!("    pub body: Model_{},\n}}\n\n", operation.response_target))?;
-    append(out, &format!("impl PostResponse_{} {{\n", operation.id))?;
-    append(out, "    pub const STATUS: u16 = 200;\n")?;
-    append(out, "    pub const MEDIA_TYPE: &'static str = \"application/json\";\n")?;
-    if buffered_adapters { append_buffered_response(out)?; }
-    if buffered_client_adapters { append_buffered_client_response(out, &operation.response_target)?; }
+    append_operation_response(out, "Post", operation, buffered_adapters, buffered_client_adapters)
+}
+
+fn append_operation_response(out: &mut String, method: &str, operation: &LiteralOperation,
+    buffered_adapters: bool, buffered_client_adapters: bool) -> Answer<()> {
+    if let Some(target) = &operation.response_target {
+        append(out, &format!("pub struct {}Response_{} {{\n", method, operation.id))?;
+        if operation.response_array_max.is_some() {
+            append(out, &format!("    pub body: Vec<Model_{}>,\n}}\n\n", target))?;
+        } else {
+            append(out, &format!("    pub body: Model_{},\n}}\n\n", target))?;
+        }
+        append(out, &format!("impl {}Response_{} {{\n", method, operation.id))?;
+        append(out, "    pub const STATUS: u16 = 200;\n")?;
+        append(out, "    pub const MEDIA_TYPE: &'static str = \"application/json\";\n")?;
+        if buffered_adapters { append_buffered_response(out, target, operation.response_array_max)?; }
+        if buffered_client_adapters { append_buffered_client_response(out, target, operation.response_array_max)?; }
+    } else {
+        append(out, &format!("pub struct {}Response_{} {{}}\n\n", method, operation.id))?;
+        append(out, &format!("impl {}Response_{} {{\n", method, operation.id))?;
+        append(out, "    pub const STATUS: u16 = 200;\n")?;
+        if buffered_adapters { append_empty_buffered_response(out)?; }
+        if buffered_client_adapters { append_empty_buffered_client_response(out)?; }
+    }
     append(out, "}\n")
 }
 
@@ -1741,17 +1895,18 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
     let buffered_client_adapters = combined_client || matches!(&profile, Profile::LiteralBufferedClientAdapters | Profile::LiteralBufferedQueryClientAdapters | Profile::TemplatedBufferedClientAdapters);
     if codecs {
         validate_codec_fields(&models)?;
-        validate_codec_values(&models)?;
+        validate_codec_values(&models, &operations)?;
     }
-    let references = codecs && has_codec_references(&models);
+    let root_arrays = operations.iter().any(|operation| operation.request_array_max.is_some() || operation.response_array_max.is_some());
+    let references = codecs && (has_codec_references(&models) || root_arrays);
     for operation in &operations {
         if let Some(target) = &operation.request_target {
             if model_index(&models, target).is_none() {
                 return fail("unknown operation request model");
             }
         }
-        if model_index(&models, &operation.response_target).is_none() {
-            return fail("unknown operation response model");
+        if let Some(target) = &operation.response_target {
+            if model_index(&models, target).is_none() { return fail("unknown operation response model"); }
         }
     }
     let mut out = match profile {
@@ -1788,8 +1943,9 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
         append(&mut out, "use fang_http_client::{BodyKind, Error as HttpClientError, Header, Method, Request as OutboundRequest, Response as OutboundResponse, TimedTransport};\n")?;
     }
     if codecs { append_codec_support(&mut out, &models)?; }
-    if buffered_adapters { append_buffered_adapter_support(&mut out, query_adapters, path_adapters)?; }
-    if buffered_client_adapters { append_buffered_client_support(&mut out, query_client_adapters, path_client_adapters)?; }
+    let empty_responses = operations.iter().any(|operation| operation.response_target.is_none());
+    if buffered_adapters { append_buffered_adapter_support(&mut out, query_adapters, path_adapters, empty_responses)?; }
+    if buffered_client_adapters { append_buffered_client_support(&mut out, query_client_adapters, path_client_adapters, empty_responses)?; }
     for model in &models {
         append(&mut out, &format!("pub struct Model_{} {{\n", model.name))?;
         for field in &model.fields {
@@ -1799,7 +1955,12 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
     }
     if codecs {
         for model in &models {
-            append_model_codec(&mut out, model, references, is_codec_array_target(&models, &model.name), buffered_adapters)?;
+            let post_array = is_post_array_target(&operations, &model.name);
+            let response_array = is_response_array_target(&operations, &model.name);
+            append_model_codec(&mut out, model, references,
+                is_codec_array_target(&models, &model.name) || post_array || (buffered_client_adapters && response_array),
+                buffered_adapters,
+                (buffered_client_adapters && post_array) || (buffered_adapters && response_array))?;
         }
     }
     for (i, operation) in operations.iter().enumerate() {

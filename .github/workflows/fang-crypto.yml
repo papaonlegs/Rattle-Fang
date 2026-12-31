@@ -1,4 +1,7 @@
 name: Fang optional crypto provider
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && inputs.package_suite
+      && 'Fang · 15 optional packages' || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
 
 on:
   pull_request:
@@ -27,6 +30,11 @@ on:
       - '.github/workflows/fang-crypto.yml'
       - '.bazelversion'
   workflow_dispatch:
+    inputs:
+      package_suite:
+        description: Include all 15 optional package checks
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -88,3 +96,8 @@ jobs:
       - name: Run independent version-pinned consumer
         working-directory: packages/fang-crypto/consumer
         run: timeout 60s bazel-bin/consumer
+
+  package-suite:
+    name: Optional packages
+    if: github.event_name == 'workflow_dispatch' && inputs.package_suite
+    uses: ./.github/workflows/fang-package-suite.yml

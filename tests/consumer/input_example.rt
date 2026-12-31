@@ -27,11 +27,10 @@ fn limit(request: &Request) -> Result<u64, InputError> {
 }
 
 fn tenant(request: &Request) -> Result<Vec<u8>, InputError> {
-    let values = request.header_values(b"X-Tenant");
-    let kind = match values.len() {
-        0 => InputErrorKind::Missing,
-        1 => return TextValue::new("X-Tenant", values[0]).string(),
-        _ => InputErrorKind::Duplicate,
+    let kind = match request.unique_header(b"X-Tenant") {
+        Ok(None) => InputErrorKind::Missing,
+        Ok(Some(value)) => return TextValue::new("X-Tenant", value).string(),
+        Err(_) => InputErrorKind::Duplicate,
     };
     Err(InputError::new(kind, b"X-Tenant".to_vec()))
 }

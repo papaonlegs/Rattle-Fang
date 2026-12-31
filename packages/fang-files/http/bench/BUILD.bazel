@@ -1,0 +1,33 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+DEPS = ["@fang//:fang", "@fang_files//:fang_files", "@rattle//library/std"]
+
+rattle_binary(
+    name = "memory",
+    root = "memory.rt",
+    srcs = ["memory.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    fallback = False,
+)
+
+rattle_binary(
+    name = "profiles",
+    root = "main.rt",
+    srcs = ["main.rt", "workload.rt"],
+    deps = DEPS,
+    o3 = True,
+    fallback = False,
+    tags = ["manual"],
+)
+
+# The separate diagnostic uses the markers from benchmarks/sync/allocations.py.
+rattle_binary(
+    name = "sync_allocations",
+    root = "counted.rt",
+    srcs = ["counted.rt", "workload.rt"],
+    deps = DEPS,
+    const_eval = True,
+    fuel = 0,
+    fallback = False,
+    tags = ["manual"],
+)

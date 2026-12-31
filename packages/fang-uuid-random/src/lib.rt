@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! Optional UUIDv7 generation using the already-approved provider CSPRNG.
+//! Optional UUIDv4 and UUIDv7 generation using the already-approved provider CSPRNG.
 //! The caller supplies the timestamp; no new clock or entropy source.
 mod entropy_fields;
 
@@ -10,6 +10,20 @@ use std::io;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { TimestampOutOfRange, EntropyUnavailable, Layout }
+
+/// Generate a UUIDv4 using the selected provider. No time input or ordering.
+pub fn generate_v4() -> Result<Uuid, Error> {
+    v4_with(random_fill)
+}
+
+fn v4_with(fill: fn(&mut [u8]) -> io::Result<()>) -> Result<Uuid, Error> {
+    let mut bytes = [0u8; 16];
+    fill(&mut bytes).map_err(|_| Error::EntropyUnavailable)?;
+    let (version, variant) = entropy_fields::v4_octets(bytes[6], bytes[8]);
+    bytes[6] = version;
+    bytes[8] = variant;
+    Ok(Uuid::from_bytes(bytes))
+}
 
 /// Generate the random-field UUIDv7 profile for a caller-validated Unix
 /// millisecond timestamp. Each call obtains ten bytes from the provider
@@ -31,6 +45,8 @@ fn generate_with(unix_ms: u64, fill: fn(&mut [u8]) -> io::Result<()>) -> Result<
 // Ten provider bytes per identifier; the existing provider accepts at most
 // 1,048,576 bytes per fill. This leaves six bytes unused at the ceiling.
 pub const MAX_BATCH_UUIDS: usize = 104_857;
+const INLINE_BATCH_UUIDS: usize = 128;
+const DRAW_BYTES: usize = 10;
 
 /// Redacted batch admission and provider errors. The single-value Error
 /// enum is unchanged, including for callers matching it exhaustively.
@@ -54,21 +70,35 @@ fn generate_batch_with<F: FnOnce(&mut [u8]) -> io::Result<()> + Drop>(
     let count = timestamps.len();
     if count > MAX_BATCH_UUIDS { return Err(BatchError::BatchTooLarge); }
     if count == 0 { return Ok(Vec::new()); }
-    for i in 0..count {
-        if timestamps[i] > V7_MAX_UNIX_MS { return Err(BatchError::TimestampOutOfRange); }
+    // The limit is exactly 48 low bits. OR preserves every out-of-range
+    // bit without a branch per timestamp. Bound this scan by count first.
+    let mut combined = 0u64;
+    for i in 0..count { combined |= timestamps[i]; }
+    if combined > V7_MAX_UNIX_MS { return Err(BatchError::TimestampOutOfRange); }
+
+    // Keep the common upload draw local. Even the largest allowed input
+    // still gets one contiguous fill, never a sequence of partial batches.
+    let length = count * DRAW_BYTES;
+    if count <= INLINE_BATCH_UUIDS {
+        let mut buffer = [0u8; INLINE_BATCH_UUIDS * DRAW_BYTES];
+        fill(&mut buffer[..length]).map_err(|_| BatchError::EntropyUnavailable)?;
+        return layout(timestamps, &buffer[..length]);
     }
+    let mut buffer = vec![0u8; length];
+    fill(buffer.as_mut_slice()).map_err(|_| BatchError::EntropyUnavailable)?;
+    layout(timestamps, buffer.as_slice())
+}
 
-    // The count limit makes the exact multiplication and every ten-byte
-    // window bounded before either allocation, on 32-bit and 64-bit targets.
-    let mut random = vec![0u8; count * 10];
-    fill(random.as_mut_slice()).map_err(|_| BatchError::EntropyUnavailable)?;
-
-    let mut values = Vec::with_capacity(count);
-    for i in 0..count {
-        let start = i * 10;
-        let mut sample = [0u8; 10];
-        sample.copy_from_slice(&random[start..start + 10]);
-        let (rand_a, rand_b) = entropy_fields::unpack(sample);
+fn layout(timestamps: &[u64], random: &[u8]) -> Result<Vec<Uuid>, BatchError> {
+    let mut remaining = random;
+    let mut values = Vec::with_capacity(timestamps.len());
+    for i in 0..timestamps.len() {
+        let bytes = &remaining[..DRAW_BYTES];
+        remaining = &remaining[DRAW_BYTES..];
+        let (rand_a, rand_b) = entropy_fields::unpack([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4],
+            bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],
+        ]);
         let value = Uuid::from_v7_parts(timestamps[i], rand_a, rand_b)
             .map_err(|_| BatchError::Layout)?;
         values.push(value);
@@ -82,16 +112,25 @@ fn batch_admission_before_provider() {
     assert!(generate_batch_with(&[], never).unwrap().is_empty());
     let oversized = vec![0u64; MAX_BATCH_UUIDS + 1];
     assert!(matches!(generate_batch_with(oversized.as_slice(), never), Err(BatchError::BatchTooLarge)));
-    let mut timestamps = vec![0u64; 128];
-    timestamps[127] = V7_MAX_UNIX_MS + 1;
-    assert!(matches!(generate_batch_with(timestamps.as_slice(), never), Err(BatchError::TimestampOutOfRange)));
-    timestamps[127] = u64::MAX;
-    assert!(matches!(generate_batch_with(timestamps.as_slice(), never), Err(BatchError::TimestampOutOfRange)));
+    for count in [128usize, 129, MAX_BATCH_UUIDS] {
+        let mut timestamps = vec![0u64; count];
+        timestamps[count - 1] = V7_MAX_UNIX_MS + 1;
+        assert!(matches!(generate_batch_with(timestamps.as_slice(), never), Err(BatchError::TimestampOutOfRange)));
+        timestamps[count - 1] = u64::MAX;
+        assert!(matches!(generate_batch_with(timestamps.as_slice(), never), Err(BatchError::TimestampOutOfRange)));
+    }
+    assert_eq!(V7_MAX_UNIX_MS, (1u64 << 48) - 1);
+    for bit in 48..64usize {
+        let bad = 1u64 << bit;
+        for times in [[bad, 0, 0], [0, bad, 0], [0, 0, bad]] {
+            assert!(matches!(generate_batch_with(&times, never), Err(BatchError::TimestampOutOfRange)));
+        }
+    }
 }
 
 #[test]
 fn batch_exact_projection_and_one_call() {
-    for count in [1usize, 100, 128] {
+    for count in [1usize, 100, 127, 128, 129, 255] {
         let mut timestamps = Vec::with_capacity(count);
         for i in 0..count {
             timestamps.push(if i == 0 { V7_MAX_UNIX_MS } else { (i - 1) as u64 });
@@ -117,21 +156,40 @@ fn batch_exact_projection_and_one_call() {
             assert!(values[i].v7_timestamp_ms() == Some(timestamps[i]));
         }
     }
+    // Vary every input bit independently on both sides of the buffer
+    // boundary. Compare with the checked single-value projection.
+    for count in [80usize, 160] {
+        let times = vec![123u64; count];
+        let values = generate_batch_with(times.as_slice(), |out: &mut [u8]| {
+            for i in 0..count {
+                out[i * 10 + (i % 80) / 8] = 1u8 << (i % 8);
+            }
+            Ok(())
+        }).unwrap();
+        for i in 0..count {
+            let mut input = [0u8; 10];
+            input[(i % 80) / 8] = 1u8 << (i % 8);
+            let (a, b) = entropy_fields::unpack(input);
+            assert!(values[i] == Uuid::from_v7_parts(123, a, b).unwrap());
+        }
+    }
 }
 
 #[test]
 fn batch_provider_failure_publishes_no_values() {
-    let timestamps = vec![123u64; 128];
-    let mut calls = 0usize;
-    let result = generate_batch_with(timestamps.as_slice(), |output: &mut [u8]| {
-        calls += 1;
-        assert_eq!(output.len(), 1280);
-        output[0] = 255;
-        output[1279] = 254;
-        Err(io::ErrorKind::Other.into())
-    });
-    assert_eq!(calls, 1);
-    assert!(matches!(result, Err(BatchError::EntropyUnavailable)));
+    for count in [1usize, 128, 129, MAX_BATCH_UUIDS] {
+        let timestamps = vec![123u64; count];
+        let mut calls = 0usize;
+        let result = generate_batch_with(timestamps.as_slice(), |output: &mut [u8]| {
+            calls += 1;
+            assert_eq!(output.len(), count * 10);
+            output[0] = 255;
+            output[count * 10 - 1] = 254;
+            Err(io::ErrorKind::Other.into())
+        });
+        assert_eq!(calls, 1);
+        assert!(matches!(result, Err(BatchError::EntropyUnavailable)));
+    }
 }
 
 #[test]
@@ -219,4 +277,35 @@ fn projection_retains_each_of_the_74_bits_in_its_own_field() {
             }
         }
     }
+}
+
+#[test]
+fn v4_layout_preserves_every_other_bit() {
+    fn sample(out: &mut [u8]) -> io::Result<()> {
+        out.copy_from_slice(&[
+            0x91, 0x91, 0x08, 0xf7, 0x52, 0xd1, 0x33, 0x20,
+            0x5b, 0xac, 0xf8, 0x47, 0xdb, 0x41, 0x48, 0xa8,
+        ]);
+        Ok(())
+    }
+    let id = v4_with(sample).unwrap();
+    assert_eq!(id.version(), Some(4));
+    assert_eq!(&id.format(), b"919108f7-52d1-4320-9bac-f847db4148a8");
+    for octet in 0u8..=255 {
+        let (version, variant) = entropy_fields::v4_octets(octet, octet);
+        assert_eq!(version, 0x40 | (octet & 0x0f));
+        assert_eq!(variant, 0x80 | (octet & 0x3f));
+    }
+}
+
+#[test]
+fn v4_propagates_provider_error() {
+    fn partial(out: &mut [u8]) -> io::Result<()> {
+        out[0] = 9;
+        Err(io::ErrorKind::Other.into())
+    }
+    assert_eq!(v4_with(partial), Err(Error::EntropyUnavailable));
+    let generated = generate_v4().unwrap();
+    assert_eq!(generated.version(), Some(4));
+    assert_eq!(Uuid::parse_canonical(&generated.format()), Ok(generated));
 }

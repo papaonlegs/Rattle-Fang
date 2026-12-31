@@ -1,0 +1,16 @@
+module(name = "rattle_git", version = "0.1.0")
+
+bazel_dep(name = "rattle")
+git_override(
+    module_name = "rattle",
+    remote = "https://github.com/anthropics/rattle.git",
+    commit = "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+    strip_prefix = "rattle",
+)
+
+bazel_dep(name = "rattle_process", version = "0.1.0")
+git_override(
+    module_name = "rattle_process",
+    remote = "https://github.com/hvckfy/rattle-process.git",
+    commit = "84a64e1be1fd0897bc4f53e2bfee215a895a7823",
+)

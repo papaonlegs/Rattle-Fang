@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+
+//! Explicit UUID storage classes for SQLite parameters and materialized rows.
+//! The caller selects the representation independently of column affinity.
+use fang_sqlite::{Row, RowError, Value};
+use fang_uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Storage {
+    /// Exactly 36 lower-case hyphenated ASCII bytes.
+    Text,
+    /// Exactly 16 network-order octets, including legacy SQLx binary values.
+    Blob,
+}
+
+/// Neither the cell's contents nor its SQL appears in diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Row(RowError),
+    Uuid(fang_uuid::Error),
+    Encoding,
+}
+
+impl Storage {
+    /// Return one owned driver parameter. Bind it through an anonymous slot.
+    pub fn bind(self, uuid: Uuid) -> Result<Value, Error> {
+        match self {
+            Storage::Text => {
+                let bytes = uuid.format();
+                let text = String::from_utf8(bytes.as_slice().to_vec()).map_err(|_| Error::Encoding)?;
+                Ok(Value::Text(text))
+            }
+            Storage::Blob => Ok(Value::Blob(uuid.as_bytes().as_slice().to_vec())),
+        }
+    }
+
+    /// Check the actual SQLite storage class before decoding. Never fall back
+    /// to a different representation if the requested class does not match.
+    pub fn read(self, row: &Row<'_>, column: usize) -> Result<Uuid, Error> {
+        self.read_nullable(row, column)?.ok_or(Error::Row(RowError::UnexpectedNull { column }))
+    }
+
+    /// Only SQL NULL becomes None. Empty text and empty blobs are invalid UUIDs.
+    pub fn read_nullable(self, row: &Row<'_>, column: usize) -> Result<Option<Uuid>, Error> {
+        let value = match self {
+            Storage::Text => {
+                let Some(text) = row.nullable_text(column).map_err(Error::Row)? else {
+                    return Ok(None);
+                };
+                Uuid::parse_canonical(text.as_bytes())
+            }
+            Storage::Blob => {
+                let Some(bytes) = row.nullable_blob(column).map_err(Error::Row)? else {
+                    return Ok(None);
+                };
+                Uuid::try_from_bytes(bytes)
+            }
+        };
+        Ok(Some(value.map_err(Error::Uuid)?))
+    }
+}

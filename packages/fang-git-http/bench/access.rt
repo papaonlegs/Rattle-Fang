@@ -1,0 +1,34 @@
+#![dialect(Rust)]
+
+//! Shared in-memory access fixture for one public test vector. This is the
+//! entire forge_access crate in the disposable benchmark workspace.
+pub struct Access;
+
+pub struct Repo {
+    pub id: i64,
+    pub write: bool,
+}
+
+pub enum Error { Unavailable, Conflict, Denied }
+
+pub fn valid_project_path(owner: &str, name: &str) -> bool {
+    owner == "owner" && name == "demo"
+}
+
+impl Access {
+    pub fn git_actor(&self, login: &str, token: &str, owner: &str, name: &str)
+        -> Result<(i64, Repo), Error> {
+        if !valid_project_path(owner, name) || login != "fixture" || token != "read" {
+            return Err(Error::Denied);
+        }
+        Ok((1, Repo { id: 1, write: false }))
+    }
+
+    // The small fetch negotiation fits in memory. Deliberately refuse writes
+    // and disk staging in this read-only benchmark.
+    pub fn https_push_marker(&self) -> Result<String, Error> { Err(Error::Denied) }
+
+    pub fn record_https_push(&self, _: i64, _: i64, _: &[String]) -> Result<(), Error> {
+        Err(Error::Denied)
+    }
+}

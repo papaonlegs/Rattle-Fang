@@ -1,0 +1,108 @@
+#![dialect(Rust)]
+
+//! A loopback-only executable used by the independent wire client.
+use fang::{App, ApplicationError, ConcurrentConfig, Request, RequestError, RequestValues, Response, ServerConfig};
+use fang_https_openssl::HttpsServer;
+use fang_process_stream::ProcessStream;
+use rattle_process::{Command, Group, Stdio};
+use std::io::{self, Write};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::time::{Duration, Instant};
+
+struct Permit(i32);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        println!("released {}", self.0);
+        let _ = io::stdout().flush();
+    }
+}
+
+fn download(req: &Request, root: &str, cancel: Arc<AtomicBool>) -> Result<Response, RequestError> {
+    let mode = req.raw_query().ok_or("missing mode")?;
+    let mut cmd = match mode {
+        b"git" => {
+            let mut git = Command::new(b"/usr/bin/git");
+            git.env(b"GIT_CONFIG_NOSYSTEM", b"1").env(b"GIT_CONFIG_GLOBAL", b"/dev/null")
+                .arg(b"archive").arg(b"--format=tar").arg(b"HEAD");
+            git
+        }
+        b"short" | b"empty" | b"partial" | b"silent" | b"early" | b"long" | b"wait"
+        | b"large" | b"cancel" => {
+            let mut python = Command::new(b"/usr/bin/python3");
+            python.arg(b"-I").arg(b"producer.py").arg(mode);
+            python
+        }
+        _ => return Err("unknown mode"),
+    };
+    let timeout = if matches!(mode, b"silent" | b"wait") { Duration::from_secs(1) }
+        else { Duration::from_secs(10) };
+    let end = Instant::now().checked_add(timeout).ok_or("time")?;
+    let child = cmd.cwd(root.as_bytes()).stdin(Stdio::Pipe).stdout(Stdio::Pipe).stderr(Stdio::Null)
+        .group(Group::NewGroup).spawn().map_err(|_| "spawn")?;
+    let permit = Permit(child.id());
+    let limit = if mode == b"long" { 2 } else { 128 * 1024 * 1024 };
+    let mut stream = ProcessStream::new(child, permit, end, limit)?.with_cancellation(cancel);
+    let mut initial = Vec::new();
+    let mut exact = None;
+    if mode == b"short" {
+        stream = stream.with_chunk_bytes(2)?;
+        let mut bytes = [0; 2];
+        let n = stream.read(req, &mut bytes)?;
+        initial.extend_from_slice(&bytes[..n]);
+        exact = Some(5);
+    }
+    if mode == b"early" { exact = Some(4); }
+    let mut draft = stream.response(initial, exact)?;
+    draft.content_type(b"application/octet-stream")?;
+    Ok(draft)
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let root = args[1].clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut app = App::new();
+    for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+        let path = root.clone();
+        let flag = cancel.clone();
+        app.route(method, b"/download", move |req: &Request, _: &mut RequestValues| {
+            download(req, &path, flag.clone()).map_err(|_| ApplicationError::Internal)
+        })?;
+    }
+    app.get(b"/health", |_: &Request, _: &mut RequestValues| Response::text("ok"))?;
+    app.post(b"/cancel", move |_: &Request, _: &mut RequestValues| {
+        cancel.store(true, Ordering::Release);
+        Ok(Response::no_content())
+    })?;
+    let shutdown = stop.clone();
+    app.post(b"/stop", move |_: &Request, _: &mut RequestValues| {
+        shutdown.store(true, Ordering::Release);
+        Ok(Response::no_content())
+    })?;
+    let config = ServerConfig { write_timeout: Duration::from_secs(3), ..ServerConfig::default() };
+    if args.len() == 2 {
+        app.configure(config);
+        let server = app.bind("127.0.0.1:0")?;
+        println!("{}", server.local_addr()?.port());
+        io::stdout().flush()?;
+        return server.run_concurrent(&stop, ConcurrentConfig {
+            workers: 2, queue_capacity: 4, drain_timeout: Duration::from_secs(2),
+        });
+    }
+    let router = app.into_router()?;
+    let cert = std::fs::read(args[2].as_str())?;
+    let key = std::fs::read(args[3].as_str())?;
+    let server = HttpsServer::bind("127.0.0.1:0".parse().unwrap(), config, 2, Duration::from_secs(3), &cert, &key)?;
+    println!("{}", server.local_addr()?.port());
+    io::stdout().flush()?;
+    std::thread::scope(|scope| -> io::Result<()> {
+        let other = scope.spawn(|| -> io::Result<()> {
+            while !stop.load(Ordering::Acquire) { server.serve_one_with_stop(&router, &stop)?; }
+            Ok(())
+        });
+        while !stop.load(Ordering::Acquire) { server.serve_one_with_stop(&router, &stop)?; }
+        other.join().unwrap()
+    })
+}

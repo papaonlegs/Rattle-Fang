@@ -34,3 +34,15 @@ rattle_binary(
     srcs = ["tests/peer.rt"],
     deps = [":fang_postgres", "@rattle//library/std"],
 )
+
+rattle_binary(
+    name = "transaction_bench",
+    fallback = False,
+    const_eval = True,
+    proofs = [],
+    root = "tests/transaction_bench.rt",
+    srcs = ["tests/transaction_bench.rt"],
+    deps = [":fang_postgres", "@rattle//library/std"],
+    o3 = True,
+    tags = ["manual"],
+)

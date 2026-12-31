@@ -81,6 +81,21 @@ jobs:
       - name: Let Bazel reuse restored proofs
         if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Prove the pinned standard library once for this runner
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          proofs=$(mktemp -d "$RUNNER_TEMP/profiler-stdlib.XXXXXXXX")
+          base=$(mktemp -d "$RUNNER_TEMP/profiler-seed.XXXXXXXX")
+          bazel --batch --output_base="$base" build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --disk_cache="$proofs" \
+            @rattle//library/std @rattle//bazel:checked_linux_logic
+          bazel --batch --output_base="$base" clean --expunge
+          # Keep the cache attached across Bazel invocations, including the
+          # temporary meter workspace. Never populate it with Fang controls.
+          chmod -R a-w "$proofs"
+          echo "build --disk_cache=$proofs" >> ~/.bazelrc
+          du -sh "$proofs"
       - name: Check profiler parsers and bounds
         run: python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py'
       - name: Build the proof-enabled profiling fixture

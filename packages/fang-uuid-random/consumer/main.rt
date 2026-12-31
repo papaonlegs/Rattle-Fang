@@ -27,5 +27,17 @@ fn main() {
         assert!(value.version() == Some(7));
         assert!(value.v7_timestamp_ms() == Some(timestamps[i]));
     }
+    for count in [1usize, 100, 127, 128, 129, 256] {
+        let mut ordered = Vec::with_capacity(count);
+        for i in 0..count { ordered.push(V7_MAX_UNIX_MS - (i / 2) as u64); }
+        let values = generate_batch_at(ordered.as_slice()).unwrap();
+        assert_eq!(values.len(), count);
+        for i in 0..count {
+            let value = values[i];
+            assert!(value.v7_timestamp_ms() == Some(ordered[i]));
+            assert!(value.version() == Some(7) && value.variant() == Variant::Rfc9562);
+            assert!(Uuid::parse_canonical(&value.format()).unwrap() == value);
+        }
+    }
     println!("Independent UUIDv7 consumer passed timestamp and structural provider checks");
 }

@@ -1,0 +1,26 @@
+use crate::postgres_path::{INSERT, ROWS};
+use fang_postgres::{Connection, DmlPolicy, Field, Parameter, Pool, TransactionStatus};
+
+pub fn configure(pool: Pool, _kind: &[u8], _fast: bool) -> Pool { pool }
+
+pub fn decode(conn: &mut Connection, params: &[Parameter<'_>]) -> usize {
+    let result = conn.query(ROWS, params).unwrap();
+    let mut size = 0;
+    for row in &result.rows {
+        for field in row {
+            let Field::Text(bytes) = field else { panic!("expected text"); };
+            size += bytes.len();
+        }
+    }
+    size
+}
+
+pub fn insert(conn: &mut Connection, rows: &[&[Parameter<'_>]]) -> usize {
+    conn.begin().unwrap();
+    for row in rows {
+        let result = conn.query_dml(INSERT, row, DmlPolicy::InsertOne, TransactionStatus::InTransaction).unwrap();
+        assert_eq!(result.affected_rows, 1);
+    }
+    conn.query_command("COMMIT", &[], b"COMMIT", TransactionStatus::Idle).unwrap();
+    rows.len()
+}

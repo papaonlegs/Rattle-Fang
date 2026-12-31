@@ -1,0 +1,467 @@
+//! Single owner for opt-in HTTP/1 transports. The ordinary worker loop has
+//! no readiness adapter, allocation, or dispatch through a transport trait.
+mod binary;
+pub use self::binary::{BinaryAdmission, BinaryProgress, BinaryReply, BinarySignal, BinaryStream};
+
+use super::{completion, CompletionAdmission, ExtraBudget};
+use crate::protocol::{Chunks, Expectation, Head, Progress, Request, Signal, Version};
+use crate::readiness::Readiness;
+use crate::{BodyReader, CompletionConfig, Next, Router, ServerConfig, Service, Wire};
+use std::io;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const LISTENER: u64 = 0;
+const SOURCE: u64 = 1;
+const TICK_MS: u32 = 10;
+const MAX_CONNECTIONS: usize = 64;
+const TURN_BYTES: usize = 16384;
+
+/// Result of one nonblocking transport operation. A retry may require
+/// either direction, including read readiness for a pending TLS write.
+pub enum ReadyStep {
+    /// Actual byte count for I/O, zero for handshake and shutdown.
+    Complete(usize),
+    /// Retry this same operation on socket readability.
+    Read,
+    /// Retry this same operation on socket writability.
+    Write,
+}
+
+/// A connection owned by the readiness driver. Keep the same nonblocking
+/// socket until Drop. Never wait or retain a borrowed slice. A retry uses
+/// the same operation and unmodified buffer. Only handshake success can
+/// enable application reads. Drop must release all remaining state.
+pub trait ReadyHttpTransport {
+    fn socket(&self) -> &TcpStream;
+    fn try_handshake(&mut self) -> io::Result<ReadyStep>;
+    fn try_read(&mut self, data: &mut [u8]) -> io::Result<ReadyStep>;
+    fn try_write(&mut self, data: &[u8]) -> io::Result<ReadyStep>;
+    fn try_shutdown(&mut self) -> io::Result<ReadyStep>;
+}
+
+/// One listener's fixed admission limits. Each slot spans handshake through close.
+pub struct ReadyHttpConfig {
+    /// Active sockets, 1..=64.
+    pub connections: usize,
+    /// Sequential requests per connection, 1..=100.
+    pub max_requests: usize,
+    /// From accept through transport establishment, positive and at most 60 s.
+    pub handshake_timeout: Duration,
+    /// The original issuer's count and initialized-byte limits. None disables grants.
+    pub completion: Option<CompletionConfig>,
+}
+
+struct Owner<'a> {
+    router: &'a Router,
+    config: &'a ServerConfig,
+    stop: &'a AtomicBool,
+    open: AtomicBool,
+    budget: Option<ExtraBudget>,
+    requests: usize,
+}
+
+impl Owner<'_> {
+    fn stopped(&self) -> bool { self.stop.load(Ordering::Acquire) }
+}
+
+enum Output { Ordinary(Vec<u8>), Charged(completion::CompletionWire), Upload(Vec<u8>, binary::Lease) }
+
+impl Output {
+    fn bytes(&self) -> &[u8] {
+        match self { Self::Ordinary(wire) | Self::Upload(wire, _) => wire.as_slice(), Self::Charged(wire) => wire.bytes() }
+    }
+}
+
+enum Phase {
+    Establish,
+    Head(Head),
+    Body(Version, Request, usize, Option<Chunks>),
+    Pending(Box<completion::Reply>),
+    Upload(Box<binary::Upload>),
+    Download(Box<binary::Download>),
+    Send(Output, usize, bool),
+    Shutdown,
+}
+
+enum Wait { Again, Read, Write, Source, Done }
+
+fn append(body: &mut Vec<u8>, bytes: &[u8], limit: usize) {
+    if bytes.len() > body.capacity() - body.len() {
+        let target = (body.len() + bytes.len()).next_power_of_two().min(limit);
+        body.reserve_exact(target - body.len());
+    }
+    body.extend_from_bytes(bytes);
+}
+
+fn deadline(now: Instant, time: Duration) -> io::Result<Instant> {
+    now.checked_add(time).ok_or(io::ErrorKind::InvalidInput.into())
+}
+
+struct Connection<T> {
+    io: T,
+    peer: SocketAddr,
+    phase: Phase,
+    // These bytes may include a subsequent request. No active read or write
+    // buffer moves during a retry, even if another socket is served first.
+    input: [u8; TURN_BYTES],
+    next: usize,
+    end: usize,
+    served: usize,
+    total: Instant,
+    idle: Option<Instant>,
+    waiting_first: bool,
+    token: u64,
+    runnable: bool,
+    source: Option<RawFd>,
+}
+
+impl<T: ReadyHttpTransport> Connection<T> {
+    fn new(io: T, peer: SocketAddr, total: Instant) -> Self {
+        Self { io, peer, phase: Phase::Establish, input: [0; TURN_BYTES], next: 0, end: 0,
+            served: 0, total, idle: None, waiting_first: false, token: 0, runnable: true, source: None }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        match &self.phase {
+            Phase::Download(state) => return state.expired(now),
+            Phase::Upload(state) if state.lease.cancelled() => return true,
+            Phase::Send(Output::Upload(_, lease), _, _) if lease.cancelled() => return true,
+            _ => (),
+        }
+        now >= self.total || self.idle.map_or(false, |end| now >= end)
+    }
+
+    fn read_start(&mut self, owner: &Owner, now: Instant) -> io::Result<Wait> {
+        let mut head = Head::new(true);
+        head.expectation = Expectation::Absent;
+        self.phase = Phase::Head(head);
+        self.waiting_first = self.served > 0 && self.next == self.end;
+        self.total = deadline(now, if self.waiting_first { owner.config.idle_timeout } else { owner.config.read_timeout })?;
+        self.idle = Some(deadline(now, owner.config.idle_timeout)?);
+        Ok(Wait::Again)
+    }
+
+    fn send(&mut self, owner: &Owner, data: Output, reuse: bool) -> io::Result<Wait> {
+        self.phase = Phase::Send(data, 0, reuse);
+        self.total = deadline(Instant::try_now()?, owner.config.write_timeout)?;
+        self.idle = None;
+        Ok(Wait::Again)
+    }
+
+    fn dispatch(&mut self, owner: &Owner, mut decision: Progress) -> io::Result<Wait> {
+        if owner.stopped() || self.expired(Instant::try_now()?) { return Ok(Wait::Done); }
+        let mut grant = owner.budget.as_ref().map(|extra| CompletionAdmission {
+            extra, open: &owner.open, stop: owner.stop, deadline: None,
+        });
+        let is_head = if let Progress::Complete(_, request) = &mut decision {
+            request.set_peer(Some(self.peer));
+            let end = crate::handler_deadline(owner.config)?;
+            request.set_signal(Signal::new(Some(self.io.socket().as_raw_fd()), None, end));
+            if let Some(admission) = &mut grant {
+                admission.set_deadline(end, owner.config.read_timeout).ok_or(io::ErrorKind::Other)?;
+            }
+            request.method() == b"HEAD"
+        } else { false };
+        let mut body = BodyReader::memory(&[]);
+        let wire = crate::response_wire_mode(decision, &Service::Compiled(owner.router), owner.config.response_body_limit,
+            &mut body, || self.served + 1 < owner.requests && !owner.stopped(), grant.as_ref())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        match wire {
+            Wire::Buffered(bytes, next) => self.send(owner, Output::Ordinary(bytes), matches!(next, Next::Request)),
+            Wire::Completion(reply) => {
+                self.total = reply.owner.deadline;
+                self.idle = None;
+                self.phase = Phase::Pending(reply);
+                Ok(Wait::Source)
+            }
+            _ => {
+                let wire = crate::protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?;
+                self.send(owner, Output::Ordinary(wire), false)
+            }
+        }
+    }
+
+    fn on_head(&mut self, owner: &Owner, decision: Progress) -> io::Result<Wait> {
+        let Progress::Complete(version, request) = decision else { return self.dispatch(owner, decision) };
+        let Phase::Head(head) = &self.phase else { return Err(io::ErrorKind::Other.into()) };
+        let is_head = request.method() == b"HEAD";
+        let binary = owner.router.binary_limits(&request);
+        if matches!(head.expectation, Expectation::Refuse) ||
+            (matches!(head.expectation, Expectation::Continue) && (binary.is_none() || !head.has_body())) {
+            let reply = b"HTTP/1.1 417 Expectation Failed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            return self.send(owner, Output::Ordinary(reply.to_vec()), false);
+        }
+        if let Some(limits) = binary {
+            return self.start_binary(owner, version, request, limits);
+        }
+        if owner.router.body_limits(&request).is_some() {
+            return self.dispatch(owner, Progress::Unsupported(is_head));
+        }
+        let limit = owner.config.request_body_limit;
+        if head.length() > limit { return self.dispatch(owner, Progress::TooLarge(is_head)); }
+        if !head.has_body() { return self.dispatch(owner, Progress::Complete(version, request)); }
+        let decoder = if head.chunked() { Some(Chunks::new(limit)) } else { None };
+        self.phase = Phase::Body(version, request, head.length(), decoder);
+        Ok(Wait::Again)
+    }
+
+    fn finish(&mut self, owner: &Owner, now: Instant) -> io::Result<Wait> {
+        self.phase = Phase::Shutdown;
+        self.idle = None;
+        self.total = deadline(now, crate::close_budget(owner.config).min(owner.config.write_timeout))?;
+        Ok(Wait::Again)
+    }
+
+    fn input_step(&mut self, owner: &Owner) -> io::Result<Wait> {
+        if self.next == self.end {
+            match self.io.try_read(&mut self.input)? {
+                ReadyStep::Read => return Ok(Wait::Read),
+                ReadyStep::Write => return Ok(Wait::Write),
+                ReadyStep::Complete(n) => {
+                    let now = Instant::try_now()?;
+                    if n == 0 && self.waiting_first { return self.finish(owner, now); }
+                    if n == 0 || n > self.input.len() || self.expired(now) { return Ok(Wait::Done); }
+                    if self.waiting_first {
+                        self.waiting_first = false;
+                        self.total = deadline(now, owner.config.read_timeout)?;
+                    }
+                    self.idle = Some(deadline(now, owner.config.idle_timeout)?);
+                    self.next = 0;
+                    self.end = n;
+                }
+            }
+        }
+        if let Phase::Head(head) = &mut self.phase {
+            while self.next < self.end {
+                self.next += head.run(&self.input[self.next..self.end]);
+                if self.next == self.end { break; }
+                let byte = self.input[self.next];
+                self.next += 1;
+                match head.push(byte) {
+                    Progress::More => (),
+                    decision => return self.on_head(owner, decision),
+                }
+            }
+            return Ok(Wait::Again);
+        }
+        let Phase::Body(_, request, length, decoder) = &mut self.phase else { return Err(io::ErrorKind::Other.into()) };
+        if let Some(chunks) = decoder {
+            let mut done = false;
+            while self.next < self.end {
+                let count = chunks.take_payload(self.end - self.next);
+                if count > 0 {
+                    append(&mut request.body, &self.input[self.next..self.next + count], owner.config.request_body_limit);
+                    self.next += count;
+                    continue;
+                }
+                let b = self.input[self.next];
+                self.next += 1;
+                match chunks.push(b, &mut request.body, owner.config.request_body_limit) {
+                    Ok(false) => (),
+                    Ok(true) => { done = true; break; }
+                    Err(error) => {
+                        let rejection = crate::chunk_rejection(error, request);
+                        return self.dispatch(owner, rejection);
+                    }
+                }
+            }
+            if !done { return Ok(Wait::Again); }
+        } else {
+            let count = (*length - request.body.len()).min(self.end - self.next);
+            append(&mut request.body, &self.input[self.next..self.next + count], owner.config.request_body_limit);
+            self.next += count;
+            if request.body.len() != *length { return Ok(Wait::Again); }
+        }
+        let Phase::Body(version, request, _, _) = std::mem::replace(&mut self.phase, Phase::Shutdown)
+            else { return Err(io::ErrorKind::Other.into()) };
+        self.dispatch(owner, Progress::Complete(version, request))
+    }
+
+    // Only the matching one-shot eventfd token makes Pending runnable. The
+    // registration is already detached. Busy re-adds the same undrained fd.
+    fn consume(&mut self, owner: &Owner) -> io::Result<Wait> {
+        let Phase::Pending(reply) = &mut self.phase else { return Err(io::ErrorKind::Other.into()) };
+        if reply.owner.receiver.nonce() != reply.owner.nonce { return Ok(Wait::Done); }
+        match reply.owner.receiver.take_after_event()? {
+            completion::Receive::Busy => Ok(Wait::Source),
+            completion::Receive::Gone => Ok(Wait::Done),
+            completion::Receive::Ready(body) => {
+                let reuse = reply.reuse;
+                let wire = body.into_wire(reply.version, reply.is_head, reuse).ok_or(io::ErrorKind::InvalidData)?;
+                if owner.stopped() || Instant::try_now()? >= reply.owner.deadline { return Ok(Wait::Done); }
+                self.send(owner, Output::Charged(wire), reuse)
+            }
+        }
+    }
+
+    fn step(&mut self, owner: &Owner) -> io::Result<Wait> {
+        match &mut self.phase {
+            Phase::Establish => match self.io.try_handshake()? {
+                ReadyStep::Read => Ok(Wait::Read),
+                ReadyStep::Write => Ok(Wait::Write),
+                ReadyStep::Complete(0) => {
+                    let now = Instant::try_now()?;
+                    if self.expired(now) || owner.stopped() { return Ok(Wait::Done); }
+                    self.read_start(owner, now)
+                }
+                _ => Ok(Wait::Done),
+            },
+            Phase::Head(_) | Phase::Body(_, _, _, _) => self.input_step(owner),
+            Phase::Pending(_) => self.consume(owner),
+            Phase::Upload(_) => self.upload(owner),
+            Phase::Download(_) => self.download(owner),
+            Phase::Send(data, offset, reuse) => {
+                let bytes = data.bytes();
+                let count = (bytes.len() - *offset).min(TURN_BYTES);
+                let n = match self.io.try_write(&bytes[*offset..*offset + count])? {
+                    ReadyStep::Read => return Ok(Wait::Read),
+                    ReadyStep::Write => return Ok(Wait::Write),
+                    ReadyStep::Complete(n) => n,
+                };
+                let now = Instant::try_now()?;
+                if n == 0 || n > count || now >= self.total { return Ok(Wait::Done); }
+                *offset += n;
+                if *offset < bytes.len() { return Ok(Wait::Again); }
+                if let Output::Upload(_, lease) = data { lease.finish(); }
+                self.served += 1;
+                if *reuse { return self.read_start(owner, now); }
+                self.finish(owner, now)
+            }
+            Phase::Shutdown => match self.io.try_shutdown()? {
+                ReadyStep::Read => Ok(Wait::Read),
+                ReadyStep::Write => Ok(Wait::Write),
+                ReadyStep::Complete(_) => Ok(Wait::Done),
+            },
+        }
+    }
+
+    fn detach(&mut self, events: &Readiness) -> io::Result<()> {
+        if let Some(source) = self.source.take() { events.remove(source)?; }
+        Ok(())
+    }
+
+    fn park(&mut self, events: &Readiness, token: u64, wait: Wait) -> io::Result<()> {
+        self.token = token;
+        self.runnable = false;
+        let fd = self.io.socket().as_raw_fd();
+        match wait {
+            Wait::Again => self.runnable = true,
+            Wait::Read => events.arm_socket(fd, token, true, false)?,
+            Wait::Write => events.arm_socket(fd, token, false, true)?,
+            Wait::Source => {
+                let source = match &mut self.phase {
+                    Phase::Pending(reply) => reply.owner.receiver.fd(),
+                    Phase::Upload(state) => state.lease.park()?,
+                    Phase::Download(state) => state.lease.park()?,
+                    _ => return Err(io::ErrorKind::Other.into()),
+                };
+                events.arm_cancel(fd, token)?;
+                events.add(source, token | SOURCE)?;
+                self.source = Some(source);
+            }
+            Wait::Done => return Err(io::ErrorKind::Other.into()),
+        }
+        Ok(())
+    }
+}
+
+// Monotonic, disjoint socket/source identities. A detached descriptor, a
+// recycled slot or a late notification cannot name the next parked owner.
+fn next_token(sequence: &mut u64) -> io::Result<u64> {
+    *sequence = sequence.checked_add(2).ok_or(io::ErrorKind::Other)?;
+    Ok(*sequence)
+}
+
+/// Run one opt-in readiness owner with a nonblocking transport factory.
+/// The listener must be dedicated to this call. Ordinary buffered handlers
+/// and completion hand-offs run inline and must return promptly. A one-way
+/// stop closes pending slots and cancels outstanding delivery. This driver
+/// refuses synchronous readers, producers, upgrades and legacy continuations.
+/// Shared request_body_budget is unsupported. Each connection is independently
+/// bounded by request_body_limit, response_body_limit and the request cap.
+pub fn run_ready_http1<T: ReadyHttpTransport, F: Fn(TcpStream) -> io::Result<T>>(
+    listener: &TcpListener, router: &Router, stop: &AtomicBool, config: &ServerConfig,
+    limits: ReadyHttpConfig, open: F) -> io::Result<()> {
+    config.validate()?;
+    if config.request_body_budget.is_some() || limits.connections == 0 || limits.connections > MAX_CONNECTIONS
+        || limits.max_requests == 0 || limits.max_requests > 100 || limits.handshake_timeout.is_zero()
+        || limits.handshake_timeout > Duration::from_secs(60) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let budget = if let Some(cap) = &limits.completion {
+        if cap.extra_count > limits.connections || !router.completions_fit(cap, config.response_body_limit) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Some(ExtraBudget::with_completion_limits(cap.extra_count, cap.initialized_bytes,
+            config.response_body_limit).ok_or(io::ErrorKind::InvalidInput)?)
+    } else { None };
+    let owner = Owner { router, config, stop, open: AtomicBool::new(true), budget, requests: limits.max_requests };
+    let mut slots: Vec<Option<Box<Connection<T>>>> = Vec::new();
+    for _ in 0..limits.connections { slots.push(None); }
+    // Declared after slots so all epoll registrations disappear before
+    // pending receivers on every exit, including a failed DEL.
+    let events = Readiness::new()?;
+    listener.set_nonblocking(true)?;
+    events.add(listener.as_raw_fd(), LISTENER)?;
+    let mut sequence = 0;
+    while !owner.stopped() {
+        let mut timeout = TICK_MS;
+        for slot in &mut slots {
+            let Some(connection) = slot else { continue };
+            if owner.stopped() { return Ok(()); }
+            if connection.expired(Instant::try_now()?) {
+                connection.detach(&events)?;
+                *slot = None;
+                continue;
+            }
+            if !connection.runnable { continue; }
+            let wait = connection.step(&owner).unwrap_or(Wait::Done);
+            if matches!(wait, Wait::Done) {
+                *slot = None;
+                continue;
+            }
+            connection.park(&events, next_token(&mut sequence)?, wait)?;
+            if connection.runnable { timeout = 0; }
+        }
+        let Some(token) = events.wait_for(timeout)? else { continue };
+        if owner.stopped() { break; }
+        if token == LISTENER {
+            match listener.accept() {
+                Ok((stream, peer)) => {
+                    let until = deadline(Instant::try_now()?, limits.handshake_timeout)?;
+                    if let Some(slot) = slots.iter_mut().find(|slot| slot.is_none()) {
+                        let accepted = stream.set_nonblocking(true).and_then(|_| stream.set_nodelay(true));
+                        if let Ok(transport) = accepted.and_then(|_| open(stream)) {
+                            let mut connection = Box::new(Connection::new(transport, peer, until));
+                            connection.token = next_token(&mut sequence)?;
+                            events.add(connection.io.socket().as_raw_fd(), connection.token)?;
+                            *slot = Some(connection);
+                        }
+                    }
+                }
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    | io::ErrorKind::ConnectionReset) || crate::server::retry_accept(&error) => (),
+                Err(error) => return Err(error),
+            }
+            events.arm(listener.as_raw_fd(), LISTENER)?;
+            continue;
+        }
+        for slot in &mut slots {
+            let Some(connection) = slot else { continue };
+            if connection.token != (token & !SOURCE) { continue; }
+            let pending = connection.source.is_some();
+            connection.detach(&events)?;
+            if pending != (token & SOURCE != 0) {
+                // A socket event while awaiting a producer can only be HUP/ERR.
+                *slot = None;
+            } else {
+                connection.runnable = true;
+            }
+            break;
+        }
+    }
+    Ok(())
+}

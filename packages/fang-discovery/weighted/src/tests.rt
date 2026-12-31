@@ -1,0 +1,85 @@
+#![dialect(Rust)]
+
+use super::{Error, WeightedEndpoints, MAX_WEIGHT};
+use fang_discovery::{AdmissionError, Endpoint, Health, IpAddress};
+
+fn endpoint(id: u64) -> Endpoint {
+    Endpoint::new(id, IpAddress::V4([192, 0, 2, id as u8]), 443).unwrap()
+}
+
+fn pick(group: &mut WeightedEndpoints) -> u64 {
+    group.select().unwrap().identifier()
+}
+
+#[test]
+fn admission_reuses_static_identity_and_socket_rules() {
+    let a = endpoint(1);
+    let b = Endpoint::new(2, a.address(), a.port()).unwrap();
+    assert!(matches!(WeightedEndpoints::new(&[]), Err(Error::Empty)));
+    assert!(matches!(WeightedEndpoints::new(&[(a, 0)]), Err(Error::Weight)));
+    assert!(matches!(WeightedEndpoints::new(&[(a, MAX_WEIGHT + 1)]), Err(Error::Weight)));
+    assert!(matches!(WeightedEndpoints::new(&[(a, 1); 65]), Err(Error::Capacity)));
+    assert!(matches!(WeightedEndpoints::new(&[(a, 1), (a, 2)]),
+        Err(Error::Admission(AdmissionError::DuplicateIdentifier))));
+    assert!(matches!(WeightedEndpoints::new(&[(a, 1), (b, 2)]),
+        Err(Error::Admission(AdmissionError::DuplicateSocket))));
+}
+
+#[test]
+fn stable_ties_and_repeated_health_reports_keep_progress() {
+    let mut group = WeightedEndpoints::new(&[
+        (endpoint(3), 5), (endpoint(1), 1), (endpoint(2), 1),
+    ]).unwrap();
+    assert!(group.select().is_none());
+    for id in 1..=3 { assert!(group.set_health(id, Health::Ready)); }
+    for _ in 0..10 {
+        for id in [3, 3, 1, 3, 2, 3, 3] {
+            assert!(group.set_health(3, Health::Ready));
+            assert!(!group.set_health(9, Health::Ready));
+            assert_eq!(pick(&mut group), id);
+        }
+    }
+}
+
+#[test]
+fn readiness_churn_and_replacement_do_not_inherit_credit() {
+    let mut group = WeightedEndpoints::new(&[
+        (endpoint(1), 2), (endpoint(2), 1), (endpoint(3), 10),
+    ]).unwrap();
+    group.set_health(1, Health::Ready);
+    group.set_health(2, Health::Ready);
+    assert_eq!(pick(&mut group), 1);
+    group.set_health(3, Health::Unavailable);
+    assert_eq!(pick(&mut group), 2);
+    group.set_health(1, Health::Unavailable);
+    for _ in 0..20 { assert_eq!(pick(&mut group), 2); }
+    group.set_health(1, Health::Ready);
+    assert_eq!(pick(&mut group), 1);
+    assert_eq!(pick(&mut group), 2);
+    group.set_health(1, Health::Unknown);
+    group.set_health(2, Health::Unavailable);
+    assert!(group.select().is_none());
+    group = WeightedEndpoints::new(&[(endpoint(2), 1), (endpoint(4), 1)]).unwrap();
+    assert_eq!(group.health(1), None);
+    assert_eq!(group.health(2), Some(Health::Unknown));
+    assert!(group.select().is_none());
+    group.set_health(4, Health::Ready);
+    group.set_health(2, Health::Ready);
+    assert_eq!(pick(&mut group), 2);
+    assert_eq!(pick(&mut group), 4);
+}
+
+#[test]
+fn full_capacity_distribution_and_extreme_weights() {
+    let mut members = Vec::new();
+    for id in 1..=64 { members.push((endpoint(id), if id == 1 { MAX_WEIGHT } else { 1 })); }
+    let mut group = WeightedEndpoints::new(&members).unwrap();
+    for id in 1..=64 { group.set_health(id, Health::Ready); }
+    let mut counts = [0u32; 64];
+    for _ in 0..(MAX_WEIGHT + 63) * 4 {
+        counts[(pick(&mut group) - 1) as usize] += 1;
+    }
+    for (count, member) in counts.iter().zip(members.iter()) {
+        assert_eq!(*count, 4 * member.1);
+    }
+}

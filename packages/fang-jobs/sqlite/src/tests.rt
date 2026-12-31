@@ -1,0 +1,179 @@
+#![dialect(Rust)]
+
+use super::{cancel, claim, claim_by_id, complete, enqueue, forget, install, recover, renew, retry, status, Error};
+use fang_jobs::{Config, Outcome, State, Status, MAX_JOBS, MAX_PAYLOAD_BYTES};
+use fang_sqlite::Connection;
+
+fn policy() -> Config {
+    Config { capacity: 1, lease_seconds: 300, max_attempts: 2 }
+}
+
+#[test]
+fn admission_and_retention_are_bounded() {
+    let mut db = Connection::memory(0).unwrap();
+    let mut tx = db.transaction().unwrap();
+    let mut config = policy();
+    config.capacity = 0;
+    assert_eq!(install(&mut tx, config), Err(Error::Invalid));
+    assert_eq!(install(&mut tx, policy()), Ok(0));
+    config.capacity = MAX_JOBS;
+    assert_eq!(install(&mut tx, config), Err(Error::ConfigMismatch));
+    assert_eq!(enqueue(&mut tx, &vec![0; MAX_PAYLOAD_BYTES + 1]), Err(Error::Invalid));
+    let bytes = vec![255; MAX_PAYLOAD_BYTES];
+    let id = enqueue(&mut tx, &bytes).unwrap();
+    assert_eq!(enqueue(&mut tx, b""), Err(Error::Full));
+    assert_eq!(forget(&mut tx, id), Err(Error::Conflict));
+    assert!(matches!(claim(&mut tx, 0), Err(Error::Invalid)));
+    let lease = claim(&mut tx, 1).unwrap().unwrap();
+    assert_eq!(lease.payload, bytes);
+    assert_eq!(forget(&mut tx, id), Err(Error::Conflict));
+    assert_eq!(enqueue(&mut tx, b""), Err(Error::Full));
+    complete(&mut tx, lease.attempt, Outcome::Succeeded).unwrap();
+    assert_eq!(enqueue(&mut tx, b""), Err(Error::Full));
+    assert_eq!(retry(&mut tx, id, 1), Err(Error::Conflict));
+    forget(&mut tx, id).unwrap();
+    assert_eq!(status(&mut tx, id), Ok(None));
+    let next = enqueue(&mut tx, b"").unwrap();
+    assert!(next > id);
+    let replacement = claim(&mut tx, 1).unwrap().unwrap();
+    assert!(replacement.payload.is_empty());
+    assert_eq!(renew(&mut tx, lease.attempt), Err(Error::Conflict));
+    tx.commit().unwrap();
+}
+
+#[test]
+fn oldest_ready_job_wins_and_cancel_revokes_the_owner() {
+    let mut db = Connection::memory(0).unwrap();
+    let mut tx = db.transaction().unwrap();
+    let mut config = policy();
+    config.capacity = 2;
+    install(&mut tx, config).unwrap();
+    let first = enqueue(&mut tx, b"first").unwrap();
+    let second = enqueue(&mut tx, b"second").unwrap();
+    let lease = claim(&mut tx, 7).unwrap().unwrap();
+    assert_eq!(lease.attempt.job_id, first);
+    let mut wrong = lease.attempt;
+    wrong.worker_id = 8;
+    assert_eq!(renew(&mut tx, wrong), Err(Error::Conflict));
+    assert_eq!(complete(&mut tx, wrong, Outcome::Failed), Err(Error::Conflict));
+    assert!(renew(&mut tx, lease.attempt).unwrap() >= lease.expires_at_seconds);
+    cancel(&mut tx, first).unwrap();
+    cancel(&mut tx, second).unwrap();
+    assert_eq!(recover(&mut tx), Ok(0));
+    assert_eq!(renew(&mut tx, lease.attempt), Err(Error::Conflict));
+    assert_eq!(complete(&mut tx, lease.attempt, Outcome::Succeeded), Err(Error::Conflict));
+    assert_eq!(retry(&mut tx, first, 1), Err(Error::Conflict));
+    assert!(claim(&mut tx, 7).unwrap().is_none());
+    tx.commit().unwrap();
+}
+
+#[test]
+fn expiry_is_exclusive_and_attempts_do_not_wrap() {
+    let mut db = Connection::memory(0).unwrap();
+    let mut tx = db.transaction().unwrap();
+    install(&mut tx, policy()).unwrap();
+    let id = enqueue(&mut tx, b"report").unwrap();
+    let first = claim(&mut tx, 1).unwrap().unwrap().attempt;
+    tx.execute("UPDATE fang_jobs SET deadline=unixepoch()", &[]).unwrap();
+    assert_eq!(renew(&mut tx, first), Err(Error::Conflict));
+    assert_eq!(complete(&mut tx, first, Outcome::Succeeded), Err(Error::Conflict));
+    let second = claim(&mut tx, 1).unwrap().unwrap().attempt;
+    assert_eq!(second.number, 2);
+    assert_eq!(renew(&mut tx, first), Err(Error::Conflict));
+    assert_eq!(complete(&mut tx, first, Outcome::Failed), Err(Error::Conflict));
+    tx.execute("UPDATE fang_jobs SET deadline=unixepoch()", &[]).unwrap();
+    assert_eq!(recover(&mut tx), Ok(1));
+    assert_eq!(recover(&mut tx), Ok(0));
+    assert_eq!(status(&mut tx, id), Ok(Some(Status { state: State::Failed, attempts: 2 })));
+    assert_eq!(retry(&mut tx, id, 2), Err(Error::Conflict));
+    assert!(claim(&mut tx, 2).unwrap().is_none());
+    tx.commit().unwrap();
+}
+
+#[test]
+fn retry_and_finish_require_the_observed_attempt() {
+    let mut db = Connection::memory(0).unwrap();
+    let mut tx = db.transaction().unwrap();
+    let mut config = policy();
+    config.max_attempts = 3;
+    install(&mut tx, config).unwrap();
+    let id = enqueue(&mut tx, b"report").unwrap();
+    for number in 1..=2 {
+        let attempt = claim(&mut tx, 2).unwrap().unwrap().attempt;
+        assert_eq!(attempt.number, number);
+        complete(&mut tx, attempt, Outcome::Failed).unwrap();
+        assert_eq!(complete(&mut tx, attempt, Outcome::Failed), Err(Error::Conflict));
+        if number == 2 { assert_eq!(retry(&mut tx, id, 1), Err(Error::Conflict)); }
+        retry(&mut tx, id, number).unwrap();
+        assert_eq!(retry(&mut tx, id, number), Err(Error::Conflict));
+    }
+    let final_attempt = claim(&mut tx, 2).unwrap().unwrap().attempt;
+    complete(&mut tx, final_attempt, Outcome::Succeeded).unwrap();
+    assert_eq!(complete(&mut tx, final_attempt, Outcome::Succeeded), Err(Error::Conflict));
+    assert_eq!(cancel(&mut tx, id), Err(Error::Conflict));
+    tx.commit().unwrap();
+}
+
+#[test]
+fn metadata_failure_rolls_back_the_claim() {
+    let mut db = Connection::memory(0).unwrap();
+    let id = {
+        let mut tx = db.transaction().unwrap();
+        install(&mut tx, policy()).unwrap();
+        tx.execute("CREATE TABLE reports(id INTEGER PRIMARY KEY)", &[]).unwrap();
+        tx.execute("INSERT INTO reports VALUES(1)", &[]).unwrap();
+        let id = enqueue(&mut tx, b"report").unwrap();
+        tx.commit().unwrap();
+        id
+    };
+    {
+        let mut tx = db.transaction().unwrap();
+        assert!(claim(&mut tx, 2).unwrap().is_some());
+        assert_eq!(tx.execute("INSERT INTO reports VALUES(1)", &[]),
+            Err(fang_sqlite::Error::Constraint));
+        // No commit on metadata failure.
+    }
+    let mut tx = db.transaction().unwrap();
+    assert_eq!(status(&mut tx, id), Ok(Some(Status { state: State::Queued, attempts: 0 })));
+    tx.commit().unwrap();
+}
+
+#[test]
+fn guarded_claim_never_consumes_a_stale_selection() {
+    let mut db = Connection::memory(0).unwrap();
+    let mut tx = db.transaction().unwrap();
+    install(&mut tx, policy()).unwrap();
+    let id = enqueue(&mut tx, b"linux").unwrap();
+    assert!(matches!(claim_by_id(&mut tx, 0, id, 0), Err(Error::Invalid)));
+    assert!(matches!(claim_by_id(&mut tx, 7, 0, 0), Err(Error::Invalid)));
+    assert!(matches!(claim_by_id(&mut tx, 7, id, -1), Err(Error::Invalid)));
+    assert!(claim_by_id(&mut tx, 7, id + 1, 0).unwrap().is_none());
+    let first = claim_by_id(&mut tx, 7, id, 0).unwrap().unwrap().attempt;
+    assert!(claim_by_id(&mut tx, 8, id, 0).unwrap().is_none());
+    assert!(claim_by_id(&mut tx, 8, id, 1).unwrap().is_none());
+    complete(&mut tx, first, Outcome::Failed).unwrap();
+    retry(&mut tx, id, 1).unwrap();
+    assert!(claim_by_id(&mut tx, 8, id, 0).unwrap().is_none());
+    assert_eq!(status(&mut tx, id), Ok(Some(Status { state: State::Queued, attempts: 1 })));
+    let next = claim_by_id(&mut tx, 8, id, 1).unwrap().unwrap().attempt;
+    assert_eq!(next.number, 2);
+    assert_eq!(renew(&mut tx, first), Err(Error::Conflict));
+    tx.execute("UPDATE fang_jobs SET deadline=unixepoch()", &[]).unwrap();
+    assert_eq!(complete(&mut tx, next, Outcome::Succeeded), Err(Error::Conflict));
+    assert_eq!(recover(&mut tx), Ok(1));
+    assert!(claim_by_id(&mut tx, 7, id, 2).unwrap().is_none());
+    tx.commit().unwrap();
+}
+
+#[test]
+fn cancellation_after_selection_preserves_the_observed_count() {
+    let mut db = Connection::memory(0).unwrap();
+    let mut tx = db.transaction().unwrap();
+    install(&mut tx, policy()).unwrap();
+    let id = enqueue(&mut tx, b"cancel").unwrap();
+    let selected = status(&mut tx, id).unwrap().unwrap();
+    cancel(&mut tx, id).unwrap();
+    assert!(claim_by_id(&mut tx, 7, id, selected.attempts).unwrap().is_none());
+    assert_eq!(status(&mut tx, id), Ok(Some(Status { state: State::Cancelled, attempts: 0 })));
+    tx.commit().unwrap();
+}

@@ -1,0 +1,82 @@
+use crate::snapshot;
+use std::io::{self, Read};
+use std::time::Instant;
+
+pub(crate) fn control() {
+    assert_eq!(io::stdin().read(&mut [0u8; 1]).unwrap(), 1);
+}
+
+pub(crate) fn measure<F: FnMut() -> usize>(count: usize, counters: bool, rss_phases: bool, tracked_workload_bytes: usize, mut operation: F) {
+    let expected = operation();
+    for _ in 0..15 { assert_eq!(operation(), expected); }
+    let mut samples = Vec::with_capacity(if counters { 0 } else { count });
+    if rss_phases {
+        println!("READY {} {}", samples.capacity() * std::mem::size_of::<u128>(), tracked_workload_bytes);
+    } else {
+        println!("READY");
+    }
+    control();
+    snapshot();
+    let start = Instant::now();
+    for _ in 0..count {
+        let tick = Instant::now();
+        assert_eq!(operation(), expected);
+        if !counters { samples.push(tick.elapsed().as_nanos()); }
+    }
+    let elapsed = start.elapsed().as_nanos();
+    snapshot();
+    println!("DONE {}", elapsed);
+    control();
+    for ns in samples { println!("{}", ns); }
+}
+
+// The RSS experiment adds one rendezvous before workload initialization.
+pub(crate) struct Arguments {
+    pub kind: &'static [u8],
+    pub n: usize,
+    pub fast: bool,
+    pub count: usize,
+    pub counters: bool,
+    pub rss_phases: bool,
+}
+
+pub(crate) fn arguments() -> Arguments {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let kind = args.next_bytes().unwrap();
+    let mode = args.next_bytes().unwrap();
+    let size = args.next_bytes().unwrap();
+    let repeats = args.next_bytes().unwrap();
+    let n = std::str::from_utf8(&size).unwrap().parse::<usize>().unwrap();
+    let count = std::str::from_utf8(&repeats).unwrap().parse::<usize>().unwrap();
+    assert!(mode == b"base" || mode == b"fast");
+    assert!(count > 0 && count <= 100000);
+    let flag = args.next_bytes();
+    let counters = match flag { Some(bytes) => bytes == b"--counters", None => false };
+    let rss_phases = match flag { Some(bytes) => bytes == b"--rss-phases", None => false };
+    assert!(flag.is_none() || counters || rss_phases);
+    assert!(args.next_bytes().is_none());
+    assert_eq!(counters, crate::COUNTED);
+    let fast = mode == b"fast";
+    Arguments { kind, n, fast, count, counters, rss_phases }
+}
+
+pub(crate) fn startup(args: &Arguments) {
+    if args.rss_phases {
+        assert!(args.kind != b"http");
+        println!("STARTUP");
+        control();
+    }
+}
+
+// Observe ordinary scope exit first; only then ask the pinned allocator
+// to release unused memory. Both stops are outside the measured interval.
+pub(crate) fn released(args: &Arguments) {
+    if args.rss_phases {
+        println!("RELEASED");
+        control();
+        std::alloc::release_kept();
+        println!("TRIMMED");
+        control();
+    }
+}

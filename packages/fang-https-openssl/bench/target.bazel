@@ -1,0 +1,21 @@
+
+# Appended only to the disposable fang-process-stream consumer BUILD.
+rattle_binary(
+    name = "transport_bench",
+    root = "transport_bench.rt",
+    srcs = ["transport_bench.rt"],
+    proofs = [],
+    deps = [
+        ":fang_process_stream",
+        "@fang//:fang",
+        "@fang_https_openssl//:fang_https_openssl",
+        "@rattle//library/std",
+        "@rattle_process//:rattle_process",
+    ],
+    cc_deps = [],
+    axioms = ["fang_https_openssl::ffi::*", "rattle_process::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+    o3 = True,
+    tags = ["manual"],
+)

@@ -9,6 +9,8 @@ const LIFETIME_STREAM_LIMIT: usize = 1024;
 const CONTROL_LIMIT: usize = 32;
 const TERMINAL_RESERVE: usize = 2;
 
+mod admission;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope {
     Connection,
@@ -89,14 +91,14 @@ impl Bucket {
     }
 
     fn take(&mut self, now: u64) -> bool {
-        if now < self.last { return false; }
-        // A whole bucket can refill within this bounded interval. Clamping
-        // before multiplication preserves the cap even at u64::MAX.
-        let elapsed = (now - self.last).min(self.burst);
+        // Both actual bucket configurations are fixed by Connection::new.
+        // On backwards time or an invalid scalar state, refuse without mutation.
+        let Some(refilled) = admission::refill(self.last, now, self.tokens, self.rate, self.burst)
+            else { return false; };
         self.last = now;
-        self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
-        if self.tokens < 1000 { return false; }
-        self.tokens -= 1000;
+        self.tokens = refilled;
+        let Some(remaining) = admission::spend_token(refilled) else { return false; };
+        self.tokens = remaining;
         true
     }
 }
@@ -113,11 +115,11 @@ impl ControlBudget {
 
     pub(super) fn reserve(&mut self, terminal: bool) -> bool {
         if terminal {
-            if self.terminal >= TERMINAL_RESERVE { return false; }
-            self.terminal += 1;
+            let Some(next) = admission::reserve_position(self.terminal, TERMINAL_RESERVE) else { return false; };
+            self.terminal = next;
         } else {
-            if self.normal >= CONTROL_LIMIT - TERMINAL_RESERVE { return false; }
-            self.normal += 1;
+            let Some(next) = admission::reserve_position(self.normal, CONTROL_LIMIT - TERMINAL_RESERVE) else { return false; };
+            self.normal = next;
         }
         true
     }
@@ -126,11 +128,11 @@ impl ControlBudget {
     /// actually sent or discarded. False catches an invalid release.
     pub(super) fn release(&mut self, terminal: bool) -> bool {
         if terminal {
-            if self.terminal == 0 { return false; }
-            self.terminal -= 1;
+            let Some(next) = admission::release_position(self.terminal) else { return false; };
+            self.terminal = next;
         } else {
-            if self.normal == 0 { return false; }
-            self.normal -= 1;
+            let Some(next) = admission::release_position(self.normal) else { return false; };
+            self.normal = next;
         }
         true
     }
@@ -329,12 +331,12 @@ impl Connection {
             if !self.was_seen(id) { return Err(connection(ErrorCode::Protocol)); }
             HeaderAdmission::Discard
         } else {
-            if !self.stream_events.take(now) || self.seen.len() >= LIFETIME_STREAM_LIMIT {
-                return Err(connection(ErrorCode::EnhanceYourCalm));
-            }
-            self.highest = id;
-            self.seen.push(id);
-            if self.drain.is_some() || !admit || self.streams.len() >= STREAM_LIMIT {
+            if !self.stream_events.take(now) { return Err(connection(ErrorCode::EnhanceYourCalm)); }
+            let Some(highest) = admission::advance_highest(self.highest, id, self.seen.len(), LIFETIME_STREAM_LIMIT)
+                else { return Err(connection(ErrorCode::EnhanceYourCalm)); };
+            self.highest = highest;
+            self.seen.push(highest);
+            if !admission::can_open(self.drain.is_some(), admit, self.streams.len(), STREAM_LIMIT) {
                 HeaderAdmission::Refused
             } else {
                 let send = StreamWindow::new(self.peer_initial).ok_or(connection(ErrorCode::FlowControl))?;
@@ -452,7 +454,7 @@ impl Connection {
         let Some(index) = self.index(id) else { return false; };
         let entry = &self.streams[index];
         if !entry.headers || entry.dispatched || entry.local_end { return false; }
-        self.last_dispatched = self.last_dispatched.max(id);
+        self.last_dispatched = admission::processed_high_water(self.last_dispatched, id);
         true
     }
 
@@ -465,7 +467,7 @@ impl Connection {
         let entry = &mut self.streams[index];
         if !entry.headers || !entry.remote_end || entry.dispatched || entry.local_end { return false; }
         entry.dispatched = true;
-        self.last_dispatched = self.last_dispatched.max(id);
+        self.last_dispatched = admission::processed_high_water(self.last_dispatched, id);
         true
     }
 
@@ -565,9 +567,9 @@ impl Connection {
     /// Freeze GOAWAY at the highest stream which may have entered a handler.
     /// Later headers must still be decoded, and DATA connection-accounted.
     pub(super) fn begin_drain(&mut self) -> u32 {
-        if let Some(last) = self.drain { return last; }
-        self.drain = Some(self.last_dispatched);
-        self.last_dispatched
+        let last = admission::freeze_cutoff(self.drain, self.last_dispatched);
+        self.drain = Some(last);
+        last
     }
 }
 
@@ -802,6 +804,72 @@ fn goaway_freezes_last_processed_and_refuses_new_work() {
     assert!(session.credit_connection(5));
     assert!(session.finish_local(1));
     assert_eq!(session.begin_drain(), 1);
+}
+
+#[test]
+fn scalar_admission_and_control_boundaries_keep_existing_owner_decisions() {
+    // The projected scalar limit can be checked at usize::MAX without addition.
+    assert_eq!(admission::advance_highest(5, 7, LIFETIME_STREAM_LIMIT - 1, LIFETIME_STREAM_LIMIT), Some(7));
+    assert_eq!(admission::advance_highest(7, 7, 0, LIFETIME_STREAM_LIMIT), None);
+    assert_eq!(admission::advance_highest(7, 5, 0, LIFETIME_STREAM_LIMIT), None);
+    assert_eq!(admission::advance_highest(5, 6, 0, LIFETIME_STREAM_LIMIT), None);
+    assert_eq!(admission::advance_highest(0, 0x7fff_ffff, 0, LIFETIME_STREAM_LIMIT), Some(0x7fff_ffff));
+    assert_eq!(admission::advance_highest(0, 0x8000_0001, 0, LIFETIME_STREAM_LIMIT), None);
+    assert_eq!(admission::advance_highest(5, 7, usize::MAX, LIFETIME_STREAM_LIMIT), None);
+    assert_eq!(admission::advance_highest(5, 7, usize::MAX - 1, usize::MAX), Some(7));
+    assert!(admission::can_open(false, true, STREAM_LIMIT - 1, STREAM_LIMIT));
+    assert!(!admission::can_open(false, true, STREAM_LIMIT, STREAM_LIMIT));
+    assert!(!admission::can_open(true, true, 0, STREAM_LIMIT));
+    assert!(!admission::can_open(false, false, 0, STREAM_LIMIT));
+    assert_eq!(admission::reserve_position(usize::MAX, usize::MAX), None);
+    assert_eq!(admission::reserve_position(usize::MAX - 1, usize::MAX), Some(usize::MAX));
+    assert_eq!(admission::release_position(usize::MAX), Some(usize::MAX - 1));
+    assert_eq!(admission::release_position(0), None);
+
+    let mut budget = ControlBudget::new();
+    for _ in 0..CONTROL_LIMIT - TERMINAL_RESERVE { assert!(budget.reserve(false)); }
+    assert!(budget.reserve(true));
+    assert!(!budget.reserve(false));
+    assert_eq!(budget.normal, CONTROL_LIMIT - TERMINAL_RESERVE);
+    assert_eq!(budget.terminal, 1);
+    assert!(budget.release(true));
+    assert!(!budget.release(true));
+    assert_eq!(budget.normal, CONTROL_LIMIT - TERMINAL_RESERVE);
+    assert_eq!(budget.terminal, 0);
+}
+
+#[test]
+fn scalar_bucket_clamps_refill_and_preserves_partial_token_and_backward_clock() {
+    for (rate, burst) in [(256u64, 64u64), (64, 32)] {
+        let mut bucket = Bucket::new(0, rate, burst);
+        for _ in 0..burst { assert!(bucket.take(0)); }
+        assert!(!bucket.take(1));
+        assert_eq!(bucket.last, 1);
+        assert_eq!(bucket.tokens, rate);
+        assert!(!bucket.take(0));
+        assert_eq!(bucket.last, 1);
+        assert_eq!(bucket.tokens, rate);
+        let full = (1000 + rate - 1) / rate;
+        assert!(bucket.take(full));
+        assert_eq!(bucket.last, full);
+        assert_eq!(bucket.tokens, full * rate - 1000);
+        // MAX clock jump refills at most one burst, not an overflowing product.
+        for _ in 0..burst { assert!(bucket.take(u64::MAX)); }
+        assert!(!bucket.take(u64::MAX));
+        assert_eq!(bucket.tokens, 0);
+        assert_eq!(bucket.last, u64::MAX);
+    }
+    assert_eq!(admission::spend_token(999), None);
+    assert_eq!(admission::spend_token(1000), Some(0));
+    assert_eq!(admission::refill(1, 0, 0, 256, 64000), None);
+    assert_eq!(admission::refill(0, u64::MAX, 64001, 256, 64000), None);
+    assert_eq!(admission::refill(0, u64::MAX, 0, u64::MAX, 64000), None);
+    assert_eq!(admission::refill(0, u64::MAX, 0, 256, 64000), Some(64000));
+    assert_eq!(admission::processed_high_water(u32::MAX, 1), u32::MAX);
+    assert_eq!(admission::processed_high_water(1, u32::MAX), u32::MAX);
+    assert_eq!(admission::freeze_cutoff(Some(0), u32::MAX), 0);
+    assert_eq!(admission::freeze_cutoff(Some(1), 3), 1);
+    assert_eq!(admission::freeze_cutoff(None, 3), 3);
 }
 
 #[test]

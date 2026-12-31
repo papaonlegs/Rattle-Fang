@@ -1,0 +1,186 @@
+//! Public write API exercised from an independent module.
+
+use rattle_git::{CommitInfo, Edit, Error, MAX_BLOB_BYTES, MergeMode, ObjectFormat,
+    Repository, Signature, Target, Tip, WriteError};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn info() -> CommitInfo<'static> {
+    CommitInfo {
+        author: Signature { name: "Author", email: "author@example.invalid", unix_seconds: 1700000000 },
+        committer: Signature { name: "Reviewer", email: "reviewer@example.invalid", unix_seconds: 1700000001 },
+        message: "Reviewed edit",
+    }
+}
+
+fn references(repo: &Repository<'_>, root: &str, first: &str) {
+    let signer = info().committer;
+    let branch = Target::Branch("topic");
+    let tag = Target::Tag("topic");
+    let mut before = repo.branch_pages().unwrap();
+    repo.create_ref(branch, first, signer).unwrap();
+    assert_eq!(before.remaining(), 1);
+    assert_eq!(before.next_page(2).unwrap()[0].name.as_str(), "main");
+    assert_eq!(repo.create_ref(branch, root, signer), Err(WriteError::Stale));
+    assert_eq!(repo.delete_ref(branch, root, signer), Err(WriteError::Stale));
+    repo.create_ref(tag, root, signer).unwrap();
+    assert_eq!(repo.create_ref(tag, first, signer), Err(WriteError::Stale));
+    assert_eq!(repo.delete_ref(tag, first, signer), Err(WriteError::Stale));
+    assert_eq!(repo.resolve_tag("topic").unwrap().as_str(), root);
+    repo.delete_ref(tag, root, signer).unwrap();
+    assert_eq!(repo.delete_ref(tag, root, signer), Err(WriteError::Stale));
+    assert_eq!(repo.resolve("topic").unwrap().as_str(), first);
+    assert_eq!(repo.create_ref(Target::Tag("bad..ref"), root, signer),
+        Err(WriteError::Failure(Error::InvalidInput)));
+}
+
+fn changes(repo: &Repository<'_>, root: &str) -> String {
+    let meta = info();
+    let data = vec![0xffu8; MAX_BLOB_BYTES];
+    let full = repo.edit("main", Some(root), &[Edit::Create { path: "large", data: &data }], &meta).unwrap();
+    assert!(repo.blob(&full, "large").unwrap() == data);
+    let empty = repo.edit("main", Some(&full), &[Edit::Delete { path: "large" }], &meta).unwrap();
+    assert!(repo.tree(&empty, "").unwrap().is_empty());
+    let edits = [
+        Edit::Create { path: "nested/binary", data: b"\0\xff" },
+        Edit::Create { path: "shared", data: b"original\n" },
+    ];
+    let id = repo.edit("main", Some(&empty), &edits, &meta).unwrap();
+    assert_eq!(repo.edit("main", Some(root), &edits, &meta), Err(WriteError::Stale));
+    assert_eq!(repo.edit("main", None, &[], &meta), Err(WriteError::Stale));
+    assert_eq!(repo.edit("main", Some(&id), &edits, &meta), Err(WriteError::Conflict));
+    let large = [Edit::Create { path: "a", data: &data }, Edit::Create { path: "b", data: b"x" }];
+    assert_eq!(repo.edit("main", Some(&id), &large, &meta), Err(WriteError::Failure(Error::Limit)));
+    let invalid = WriteError::Failure(Error::InvalidInput);
+    for path in ["", "/etc", "./file", "x/../y", "x/.Git/config", "x\\y", "a//b"] {
+        assert_eq!(repo.edit("main", Some(&id), &[Edit::Delete { path }], &meta), Err(invalid));
+    }
+    let mut bad = info();
+    bad.author.name = "Bad\nName";
+    assert_eq!(repo.edit("main", Some(&id), &edits, &bad), Err(invalid));
+    assert_eq!(repo.resolve("main").unwrap(), id);
+    id
+}
+
+fn merges(repo: &Repository<'_>, first: &str) -> String {
+    let meta = info();
+    let second = repo.edit("topic", Some(first), &[
+        Edit::Replace { path: "nested/binary", data: b"\xff\0\n" },
+    ], &meta).unwrap();
+    let main = Tip { branch: "main", oid: first };
+    let stale = Tip { branch: "topic", oid: first };
+    let topic = Tip { branch: "topic", oid: &second };
+    assert_eq!(repo.merge(main, stale, MergeMode::FastForward, &meta), Err(WriteError::Stale));
+    assert_eq!(repo.merge(main, topic, MergeMode::FastForward, &meta).unwrap(), second);
+    assert_eq!(repo.blob(&second, "nested/binary").unwrap().as_slice(), b"\xff\0\n");
+    let equal = Tip { branch: "main", oid: &second };
+    assert_eq!(repo.merge(equal, topic, MergeMode::FastForward, &meta), Err(WriteError::Conflict));
+    let a = repo.edit("main", Some(&second), &[Edit::Create { path: "left", data: b"a" }], &meta).unwrap();
+    let ahead = Tip { branch: "main", oid: &a };
+    assert_eq!(repo.merge(ahead, topic, MergeMode::FastForward, &meta), Err(WriteError::Conflict));
+    assert_eq!(repo.resolve("main").unwrap(), a);
+    assert_eq!(repo.resolve("topic").unwrap(), second);
+    let b = repo.edit("topic", Some(&second), &[Edit::Create { path: "right", data: b"b" }], &meta).unwrap();
+    let left = Tip { branch: "main", oid: &a };
+    let right = Tip { branch: "topic", oid: &b };
+    assert_eq!(repo.merge(left, right, MergeMode::FastForward, &meta), Err(WriteError::Conflict));
+    let merged = repo.merge(left, right, MergeMode::MergeCommit, &meta).unwrap();
+    assert_eq!(repo.blob(&merged, "left").unwrap().as_slice(), b"a");
+    assert_eq!(repo.blob(&merged, "right").unwrap().as_slice(), b"b");
+    assert_eq!(repo.resolve("topic").unwrap(), b);
+    repo.delete_ref(Target::Branch("topic"), &b, meta.committer).unwrap();
+    repo.create_ref(Target::Tag("release"), &merged, meta.committer).unwrap();
+    merged
+}
+
+fn conflict(repo: &Repository<'_>, merged: &str) -> String {
+    let meta = info();
+    repo.create_ref(Target::Branch("other"), merged, meta.committer).unwrap();
+    let a = repo.edit("main", Some(merged), &[Edit::Replace { path: "shared", data: b"left\n" }], &meta).unwrap();
+    let b = repo.edit("other", Some(merged), &[Edit::Replace { path: "shared", data: b"right\n" }], &meta).unwrap();
+    let target = Tip { branch: "main", oid: &a };
+    let source = Tip { branch: "other", oid: &b };
+    assert_eq!(repo.merge(target, source, MergeMode::MergeCommit, &meta), Err(WriteError::Conflict));
+    assert_eq!(repo.resolve("main").unwrap(), a);
+    assert_eq!(repo.resolve("other").unwrap(), b);
+    a
+}
+
+pub fn initialize(path: &str, algorithm: &str) {
+    let format = match algorithm {
+        "sha1" => ObjectFormat::Sha1,
+        "sha256" => ObjectFormat::Sha256,
+        _ => panic!("unexpected format"),
+    };
+    let stop = AtomicBool::new(true);
+    assert!(matches!(Repository::init_bare(path, "main", format, Some(&stop)), Err(Error::Cancelled)));
+    let active = AtomicBool::new(false);
+    let repo = Repository::init_bare(path, "main", format, Some(&active)).unwrap();
+    assert!(Repository::init_bare(path, "other", format, None).is_err());
+    let root = repo.edit("main", None, &[], &info()).unwrap();
+    assert!(repo.tree(&root, "").unwrap().is_empty());
+    let first = changes(&repo, &root);
+    references(&repo, &root, &first);
+    let merged = merges(&repo, &first);
+    let tip = conflict(&repo, &merged);
+    active.store(true, Ordering::Release);
+    assert_eq!(repo.edit("main", Some(&tip), &[Edit::Delete { path: "shared" }], &info()),
+        Err(WriteError::Failure(Error::Cancelled)));
+    println!("{}", tip);
+}
+
+fn reviewed_refs(repo: &Repository<'_>, before: &str, old: &str) {
+    let meta = info();
+    let target = Tip { branch: "z-destination", oid: before };
+    let source = Tip { branch: "a-source", oid: old };
+    let invalid = WriteError::Failure(Error::InvalidInput);
+    for branch in ["alias", "dangling", "symlink"] {
+        let alias = Tip { branch, oid: old };
+        assert_eq!(repo.delete_ref(Target::Branch(branch), old, meta.committer), Err(invalid));
+        assert_eq!(repo.merge(target, alias, MergeMode::FastForward, &meta), Err(invalid));
+        assert_eq!(repo.merge(alias, source, MergeMode::FastForward, &meta), Err(invalid));
+    }
+    assert_eq!(repo.create_ref(Target::Branch("dangling"), old, meta.committer), Err(invalid));
+    // Error precedence follows the caller's order, even when the source
+    // sorts first and is a symbolic alias.
+    let stale = Tip { branch: "z-destination", oid: old };
+    let alias = Tip { branch: "alias", oid: old };
+    assert_eq!(repo.merge(stale, alias, MergeMode::FastForward, &meta), Err(WriteError::Stale));
+    let prefix = Tip { branch: "partial", oid: old };
+    assert_eq!(repo.merge(target, prefix, MergeMode::FastForward, &meta), Err(WriteError::Stale));
+    assert_eq!(repo.delete_ref(Target::Branch("partial"), old, meta.committer), Err(WriteError::Stale));
+    let bad = Tip { branch: "a-source", oid: "not-an-id" };
+    assert_eq!(repo.merge(stale, bad, MergeMode::FastForward, &meta), Err(invalid));
+    let wrong = Tip { branch: "a-source", oid: before };
+    assert_eq!(repo.merge(target, wrong, MergeMode::FastForward, &meta), Err(WriteError::Stale));
+    assert_eq!(repo.resolve("z-destination").unwrap().as_str(), before);
+    let upper = std::env::args().nth(5).unwrap();
+    let upper_source = Tip { branch: "a-source", oid: upper.as_str() };
+    assert_eq!(repo.merge(target, upper_source, MergeMode::FastForward, &meta).unwrap().as_str(), old);
+}
+
+pub fn publication(repo: &Repository<'_>, mode: &str, old: &str) {
+    let meta = info();
+    if mode == "alias" {
+        reviewed_refs(repo, &std::env::args().nth(4).unwrap(), old);
+        return;
+    }
+    let payload = std::env::args().nth(4).unwrap();
+    let edits = [Edit::Create { path: "race", data: payload.as_bytes() }];
+    let result = repo.edit("main", Some(old), &edits, &meta);
+    if mode == "locked" {
+        assert_eq!(result, Err(WriteError::Failure(Error::Git)));
+        assert_eq!(repo.resolve("main").unwrap().as_str(), old);
+        let before = std::env::args().nth(5).unwrap();
+        let target = Tip { branch: "z-locked", oid: &before };
+        let source = Tip { branch: "main", oid: old };
+        assert_eq!(repo.merge(target, source, MergeMode::FastForward, &meta),
+            Err(WriteError::Failure(Error::Git)));
+        assert_eq!(repo.resolve("z-locked").unwrap(), before);
+        return;
+    }
+    match result {
+        Ok(next) => println!("{}", next),
+        Err(WriteError::Stale) => println!("stale"),
+        Err(_) => panic!("unexpected race result"),
+    }
+}

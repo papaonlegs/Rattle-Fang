@@ -1,0 +1,326 @@
+//! Direct refs only. Prepare immutable objects before the sole ref transaction.
+
+use crate::{Error, Repository, decode, process, validate};
+use rattle_process::{Command, ExitStatus};
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::DirBuilderExt;
+use std::sync::atomic::AtomicBool;
+
+const MAX_SIGNATURE_BYTES: usize = 256;
+const MAX_MESSAGE_BYTES: usize = 4096;
+const MAX_REF_RECORD: usize = 2048;
+// Preserve the original record budget plus a NUL and Git's flag text.
+const MAX_FLAGGED_RECORD: usize = MAX_REF_RECORD + 16;
+const DIRECT_REF: &str = "--format=%(refname)%00%(objectname)%00%(flag)";
+const BRANCH_TIPS: &str = "--format=%(objecttype)%00%(refname)%00%(objectname)%00%(flag)";
+
+// A ref pattern can also select descendants. Accept only the complete
+// requested name and a direct loose or packed record. In particular,
+// %(objectname) alone would silently follow a symbolic ref.
+pub(crate) fn direct<'a>(line: &'a str, full: &str, width: usize) -> Option<&'a str> {
+    let (name, rest) = line.split_once("\0")?;
+    let (oid, flags) = rest.split_once("\0")?;
+    if name != full || !matches!(flags, "" | "packed") || !validate::oid(oid, width) { return None; }
+    Some(oid)
+}
+
+fn direct_pair<'a>(data: &'a [u8], target: &str, old: &str, source: &str, tip: &str)
+    -> Option<(&'a str, &'a str)> {
+    let rows = std::str::from_utf8(data).ok()?;
+    let (first, rest) = rows.split_once("\n")?;
+    let (second, tail) = rest.split_once("\n")?;
+    if !tail.is_empty() || target == source { return None; }
+    let (left, right) = if target < source { (first, second) } else { (second, first) };
+    let actual = direct(left.strip_prefix("commit\0")?, target, old.len())?;
+    let other = direct(right.strip_prefix("commit\0")?, source, tip.len())?;
+    if !actual.as_bytes().eq_ignore_ascii_case(old.as_bytes()) ||
+        !other.as_bytes().eq_ignore_ascii_case(tip.as_bytes()) { return None; }
+    Some((actual, other))
+}
+
+#[test]
+fn direct_pairs_require_two_complete_exact_names_and_direct_flags() {
+    let a = "refs/heads/a";
+    let z = "refs/heads/z";
+    let left = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let right = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let rows = format!("commit\0{}\0{}\0packed\ncommit\0{}\0{}\0\n", a, left, z, right);
+    assert_eq!(direct_pair(rows.as_bytes(), a, left, z, right), Some((left, right)));
+    assert_eq!(direct_pair(rows.as_bytes(), z, right, a, left), Some((right, left)));
+    assert_eq!(direct_pair(rows.as_bytes(), z, left, a, left), None);
+    assert_eq!(direct_pair(rows.as_bytes(), z, right, a, right), None);
+    for bad in [
+        format!("tag\0{}\0{}\0\ncommit\0{}\0{}\0\n", a, left, z, right),
+        format!("commit\0{}\0{}\0\ntree\0{}\0{}\0\n", a, left, z, right),
+        format!("commit\0{}\0{}\0packed\n", a, left),
+        format!("commit\0{}\0{}\0symref\ncommit\0{}\0{}\0\n", a, left, z, right),
+        format!("commit\0{}\0{}\0\ncommit\0{}\0{}\0symref,packed\n", a, left, z, right),
+        format!("commit\0{}\0{}\0\ncommit\0{}/child\0{}\0\n", a, left, z, right),
+        format!("commit\0{}\0{}\0\ncommit\0{}\0{}\0", a, left, z, right),
+        format!("commit\0{}\0{}\0\ncommit\0{}\0{}\0unknown\n", a, left, z, right),
+        format!("{}\n", rows),
+    ] {
+        assert_eq!(direct_pair(bad.as_bytes(), a, left, z, right), None);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WriteError {
+    Stale,
+    Conflict,
+    Failure(Error),
+    /// Do not retry. The process may have published the transaction.
+    Unconfirmed(Error),
+}
+
+impl From<Error> for WriteError {
+    fn from(error: Error) -> Self { Self::Failure(error) }
+}
+
+#[derive(Clone, Copy)]
+pub enum ObjectFormat { Sha1, Sha256 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target<'a> {
+    Branch(&'a str),
+    Tag(&'a str),
+}
+
+impl Target<'_> {
+    pub(crate) fn full(self) -> Result<String, Error> {
+        let (prefix, name) = match self {
+            Self::Branch(name) => ("refs/heads/", name),
+            Self::Tag(name) => ("refs/tags/", name),
+        };
+        if !validate::name(name) { return Err(Error::InvalidInput); }
+        Ok(format!("{}{}", prefix, name))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Signature<'a> {
+    pub name: &'a str,
+    pub email: &'a str,
+    pub unix_seconds: u64,
+}
+
+impl Signature<'_> {
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        for field in [self.name, self.email] {
+            if field.is_empty() || field.len() > MAX_SIGNATURE_BYTES || field.trim() != field
+                || field.bytes().any(|b| b < 32 || b == 127 || b == b'<' || b == b'>') {
+                return Err(Error::InvalidInput);
+            }
+        }
+        if self.email.contains(" ") || !self.email.contains("@") || self.unix_seconds > 4_294_967_295 {
+            return Err(Error::InvalidInput);
+        }
+        Ok(())
+    }
+
+    fn committer(&self, cmd: &mut Command) {
+        let date = format!("@{} +0000", self.unix_seconds);
+        cmd.env(b"GIT_COMMITTER_NAME", self.name.as_bytes())
+            .env(b"GIT_COMMITTER_EMAIL", self.email.as_bytes())
+            .env(b"GIT_COMMITTER_DATE", date.as_bytes());
+    }
+}
+
+pub struct CommitInfo<'a> {
+    pub author: Signature<'a>,
+    pub committer: Signature<'a>,
+    pub message: &'a str,
+}
+
+impl CommitInfo<'_> {
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        self.author.check()?;
+        self.committer.check()?;
+        if self.message.len() > MAX_MESSAGE_BYTES { return Err(Error::Limit); }
+        if self.message.trim().is_empty() || self.message.contains("\0") { return Err(Error::InvalidInput); }
+        Ok(())
+    }
+
+    pub(crate) fn apply(&self, cmd: &mut Command) {
+        self.committer.committer(cmd);
+        let date = format!("@{} +0000", self.author.unix_seconds);
+        cmd.env(b"GIT_AUTHOR_NAME", self.author.name.as_bytes())
+            .env(b"GIT_AUTHOR_EMAIL", self.author.email.as_bytes())
+            .env(b"GIT_AUTHOR_DATE", date.as_bytes());
+    }
+}
+
+impl<'a> Repository<'a> {
+    /// Reserve a new private leaf directory. Never reuse an existing leaf.
+    pub fn init_bare(path: &'a str, default_branch: &str, format: ObjectFormat, stop: Option<&'a AtomicBool>)
+        -> Result<Self, Error> {
+        let relative = path.strip_prefix("/").ok_or(Error::InvalidInput)?;
+        if path.len() > validate::MAX_PATH_BYTES || !validate::path(relative) || !validate::name(default_branch)
+            || relative.bytes().any(|b| b < 32 || b == 127) {
+            return Err(Error::InvalidInput);
+        }
+        let mut last = 0;
+        for index in 1..path.len() {
+            if path.as_bytes()[index] == b'/' { last = index; }
+        }
+        validate::directory(&path[..last])?;
+        process::check_stop(stop)?;
+        DirBuilder::new().mode(0o700).create(path).map_err(|_| Error::Io)?;
+        let hash = match format {
+            ObjectFormat::Sha1 => "--object-format=sha1",
+            ObjectFormat::Sha256 => "--object-format=sha256",
+        };
+        let initial = format!("--initial-branch={}", default_branch);
+        let result = process::init(path, hash, &initial, stop).and_then(|_| Self::open_with_stop(path, stop));
+        if result.is_err() { fs::remove_dir_all(path).map_err(|_| Error::Cleanup)?; }
+        result
+    }
+
+    // Keep the symbolic-ref probe for absence, dangling aliases and any
+    // ambiguous listing. Do not infer directness from an absent row.
+    fn probe_ref(&self, full: &str, expected: Option<&str>) -> Result<(), WriteError> {
+        let args = ["symbolic-ref", "--quiet", "--no-recurse", full];
+        match process::outcome(self.path, self.control, &args, MAX_REF_RECORD)?.0 {
+            ExitStatus::Exited(0) => return Err(Error::InvalidInput.into()),
+            ExitStatus::Exited(1) => {}
+            _ => return Err(Error::Git.into()),
+        }
+        let data = self.git(&[
+            "for-each-ref", "--count=1", "--sort=refname", "--format=%(refname)%00%(objectname)", full,
+        ], MAX_REF_RECORD)?;
+        if data.is_empty() {
+            if expected.is_some() { return Err(WriteError::Stale); }
+            return Ok(());
+        }
+        let (name, oid) = decode::line(&data)?.split_once("\0").ok_or(Error::InvalidData)?;
+        if name != full { return Err(WriteError::Stale); }
+        let old = expected.ok_or(WriteError::Stale)?;
+        if !oid.as_bytes().eq_ignore_ascii_case(old.as_bytes()) { return Err(WriteError::Stale); }
+        Ok(())
+    }
+
+    pub(crate) fn expect_ref(&self, full: &str, expected: Option<&str>) -> Result<(), WriteError> {
+        if let Some(old) = expected {
+            let data = self.git(&["for-each-ref", "--count=1", "--sort=refname", DIRECT_REF, full],
+                MAX_FLAGGED_RECORD)?;
+            if let Some(actual) = decode::line(&data).ok().and_then(|line| direct(line, full, self.width)) {
+                if !actual.as_bytes().eq_ignore_ascii_case(old.as_bytes()) { return Err(WriteError::Stale); }
+                return Ok(());
+            }
+        }
+        self.probe_ref(full, expected)
+    }
+
+    pub(crate) fn direct_id(&self, full: &str) -> Result<Option<String>, Error> {
+        let data = self.git(&["for-each-ref", "--count=1", "--sort=refname", DIRECT_REF, full],
+            MAX_FLAGGED_RECORD)?;
+        if !data.is_empty() {
+            let line = decode::line(&data)?;
+            if let Some(oid) = direct(line, full, self.width) { return Ok(Some(oid.to_string())); }
+            if line.split_once("\0").ok_or(Error::InvalidData)?.0 == full {
+                return Err(Error::InvalidData);
+            }
+        }
+        self.check_missing(full)?;
+        Ok(None)
+    }
+
+    // A missing row could instead be a dangling symbolic alias.
+    pub(crate) fn check_missing(&self, full: &str) -> Result<(), Error> {
+        let args = ["symbolic-ref", "--quiet", "--no-recurse", full];
+        match process::outcome(self.path, self.control, &args, MAX_REF_RECORD)?.0 {
+            ExitStatus::Exited(1) => Ok(()),
+            ExitStatus::Exited(0) => Err(Error::InvalidData),
+            _ => Err(Error::Git),
+        }
+    }
+
+    // The unpeeled object type, full OID and flags come from the same
+    // listing. Accept only two exact direct refs pointing to commits.
+    pub(crate) fn review_merge(&self, target: &str, old: &str, source: &str, tip: &str)
+        -> Result<(String, String), WriteError> {
+        if validate::oid(old, self.width) && validate::oid(tip, self.width) {
+            let args = ["for-each-ref", "--count=2", "--sort=refname", BRANCH_TIPS, target, source];
+            match self.git(&args, 2 * (MAX_FLAGGED_RECORD + 8)) {
+                Ok(data) => {
+                    if let Some((left, right)) = direct_pair(&data, target, old, source, tip) {
+                        return Ok((left.to_string(), right.to_string()));
+                    }
+                }
+                Err(Error::Git) => {
+                    // Recover a more specific ID error, but never proceed to
+                    // publication after the listing itself failed.
+                    self.verify_pair(old, tip)?;
+                    return Err(Error::Git.into());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // Preserve invalid ID, stale tip and symbolic ref error order.
+        // Do not reissue commands after cancellation, timeout or I/O failure.
+        let pair = self.verify_pair(old, tip)?;
+        self.expect_ref(target, Some(&pair.0))?;
+        self.expect_ref(source, Some(&pair.1))?;
+        Ok(pair)
+    }
+
+    fn expect_review(&self, target: &str, old: Option<&str>, source: Option<(&str, &str)>)
+        -> Result<(), WriteError> {
+        self.expect_ref(target, old)?;
+        if let Some((name, tip)) = source { self.expect_ref(name, Some(tip))?; }
+        Ok(())
+    }
+
+    /// Create a branch or lightweight tag only when absent.
+    pub fn create_ref(&self, target: Target<'_>, at: &str, who: Signature<'_>) -> Result<(), WriteError> {
+        let name = target.full()?;
+        who.check()?;
+        let verified = self.verify_commit(at)?;
+        self.expect_ref(&name, None)?;
+        self.publish_reviewed(&name, None, Some(&verified), None, who)
+    }
+
+    /// Deleting an annotated tag requires the tag object ID, not its commit.
+    pub fn delete_ref(&self, target: Target<'_>, expected: &str, who: Signature<'_>) -> Result<(), WriteError> {
+        if !validate::oid(expected, self.width) { return Err(Error::InvalidInput.into()); }
+        let name = target.full()?;
+        who.check()?;
+        self.expect_ref(&name, Some(expected))?;
+        self.publish_reviewed(&name, Some(expected), None, None, who)
+    }
+
+    // All callers already checked directness and identity. Another read
+    // cannot serialize writers. Only the transaction below can do that.
+    pub(crate) fn publish_reviewed(&self, target: &str, old: Option<&str>, new: Option<&str>,
+        source: Option<(&str, &str)>, who: Signature<'_>) -> Result<(), WriteError> {
+        let mut input = String::from("start\0");
+        if let Some((name, tip)) = source {
+            input.push_str(&format!("verify {}\0{}\0", name, tip));
+        }
+        let change = match (old, new) {
+            (None, Some(next)) => format!("create {}\0{}\0", target, next),
+            (Some(prior), None) => format!("delete {}\0{}\0", target, prior),
+            (Some(prior), Some(next)) => format!("update {}\0{}\0{}\0", target, next, prior),
+            _ => return Err(Error::InvalidInput.into()),
+        };
+        input.push_str(&change);
+        input.push_str("prepare\0commit\0");
+        let mut cmd = process::command(self.path, &["update-ref", "--stdin", "-z", "--no-deref"]);
+        who.committer(&mut cmd);
+        match process::publish(cmd, self.control, input.as_bytes())? {
+            (ExitStatus::Exited(0), bytes) => {
+                if bytes.as_slice() != b"start: ok\nprepare: ok\ncommit: ok\n" {
+                    return Err(WriteError::Unconfirmed(Error::InvalidData));
+                }
+                Ok(())
+            }
+            (ExitStatus::Exited(_), bytes) if bytes.is_empty() || bytes.as_slice() == b"start: ok\n" => {
+                // Refuse to call lock contention or a storage fault a stale
+                // tip without observing that a reviewed value changed.
+                self.expect_review(target, old, source)?;
+                Err(Error::Git.into())
+            }
+            _ => Err(WriteError::Unconfirmed(Error::Git)),
+        }
+    }
+}

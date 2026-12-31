@@ -76,3 +76,140 @@ fn full_update_preserves_all_128_bind_positions() {
     assert!(plan.sql().ends_with("\"key\" >= $127 AND \"key\" >= $128"));
     for (i, &v) in plan.parameters().iter().enumerate() { assert!(v == Value::I32(i as i32)); }
 }
+
+#[test]
+fn sqlite_has_anonymous_placeholders_and_preserves_input_order() {
+    let table = Table::qualified(id("main"), id("Order"));
+    let c = Column::qualified(id("Order"), id("name"));
+    let columns = [c];
+    let filters = [
+        Predicate::IsNotNull(c),
+        Predicate::Compare(c, Compare::Ne, Value::Text("O'Brien ? $1; --")),
+    ];
+    let order = [Order { column: c, direction: Direction::Desc }];
+    let query = Statement::Select {
+        table, columns: &columns, joins: &[], predicates: &filters, order: &order, limit: Some(5),
+    };
+    let sqlite = render_sqlite(&query).unwrap();
+    let postgres = render_postgres(&query).unwrap();
+    assert!(sqlite.returns_rows());
+    assert_eq!(sqlite.sql(), "SELECT \"Order\".\"name\" FROM \"main\".\"Order\" WHERE \"Order\".\"name\" IS NOT NULL AND \"Order\".\"name\" <> ? ORDER BY \"Order\".\"name\" DESC LIMIT ?");
+    assert!(sqlite.parameters() == &[Value::Text("O'Brien ? $1; --"), Value::I64(5)]);
+    assert!(sqlite.parameters() == postgres.parameters());
+    assert!(postgres.sql().ends_with("\"name\" DESC LIMIT $2"));
+    assert_eq!(sqlite.sql(), render_sqlite(&query).unwrap().sql());
+
+    let values = [
+        Set { column: id("name"), value: Value::Null(Type::Text) },
+        Set { column: id("data"), value: Value::Bytes(&[0, 255]) },
+    ];
+    let insert = render_sqlite(&Statement::Insert { table, values: &values }).unwrap();
+    assert!(!insert.returns_rows());
+    assert_eq!(insert.sql(), "INSERT INTO \"main\".\"Order\" (\"name\", \"data\") VALUES (?, ?)");
+    let update = render_sqlite(&Statement::Update {
+        table, values: &values, predicates: &filters,
+    }).unwrap();
+    assert!(update.parameters() == &[values[0].value, values[1].value, Value::Text("O'Brien ? $1; --")]);
+    let delete = render_sqlite(&Statement::Delete { table, predicates: &filters[..1] }).unwrap();
+    assert_eq!(delete.sql(), "DELETE FROM \"main\".\"Order\" WHERE \"Order\".\"name\" IS NOT NULL");
+    assert!(delete.parameters().is_empty());
+}
+
+#[test]
+fn sqlite_refuses_dialect_conflicts_and_invalid_mutations() {
+    let table = Table::named(id("items"));
+    let assignments = [
+        Set { column: id("Name"), value: Value::Bool(true) },
+        Set { column: id("name"), value: Value::Bool(false) },
+    ];
+    let insert = Statement::Insert { table, values: &assignments };
+    assert!(matches!(render_sqlite(&insert), Err(Error::DuplicateColumn)));
+    assert!(render_postgres(&insert).is_ok());
+    let schema = Statement::Insert {
+        table: Table::qualified(id("archive"), id("items")), values: &assignments[..1],
+    };
+    assert!(matches!(render_sqlite(&schema), Err(Error::InvalidShape)));
+    assert!(render_postgres(&schema).is_ok());
+    let all = Statement::Update { table, values: &assignments[..1], predicates: &[] };
+    assert!(matches!(render_sqlite(&all), Err(Error::InvalidShape)));
+    assert!(matches!(render_sqlite(&Statement::Delete { table, predicates: &[] }), Err(Error::InvalidShape)));
+    let name = Column::named(id("name"));
+    let null = [Predicate::Compare(name, Compare::Eq, Value::Null(Type::Text))];
+    assert!(matches!(render_sqlite(&Statement::Delete { table, predicates: &null }), Err(Error::NullComparison)));
+    let nul = [Set { column: id("name"), value: Value::Text("a\0b") }];
+    assert!(matches!(render_sqlite(&Statement::Insert { table, values: &nul }), Err(Error::TextNul)));
+}
+
+#[test]
+fn sqlite_full_update_and_bound_payload_limit() {
+    let names: Vec<String> = (0..64).map(|i| format!("column_{}", i)).collect();
+    let values: Vec<Set<'_>> = names.iter().enumerate().map(|(i, n)| Set {
+        column: id(n.as_str()), value: Value::I32(i as i32),
+    }).collect();
+    let table = Table::named(id("items"));
+    let c = Column::named(id("key"));
+    let terms: Vec<Predicate<'_>> = (0..64).map(|i| {
+        Predicate::Compare(c, Compare::Ge, Value::I32(64 + i))
+    }).collect();
+    let plan = render_sqlite(&Statement::Update { table, values: &values, predicates: &terms }).unwrap();
+    assert_eq!(plan.sql().as_bytes().iter().filter(|b| **b == b'?').count(), MAX_SLOTS);
+    assert_eq!(plan.parameters().len(), MAX_SLOTS);
+    for (i, &value) in plan.parameters().iter().enumerate() {
+        assert!(value == Value::I32(i as i32));
+    }
+    let bytes = vec![0u8; MAX_VALUE_BYTES];
+    let exact = vec![Predicate::Compare(c, Compare::Eq, Value::Bytes(&bytes)); 4];
+    assert!(render_sqlite(&Statement::Delete { table, predicates: &exact }).is_ok());
+    let too_large = vec![exact[0]; 5];
+    assert!(matches!(render_sqlite(&Statement::Delete { table, predicates: &too_large }), Err(Error::Limit)));
+}
+
+#[test]
+fn mysql_qualified_join_bind_order_and_limit_are_dialect_specific() {
+    let orders = Table::qualified(id("store"), id("order"));
+    let items = Table::qualified(id("store"), id("items"));
+    let customer = Column::qualified(id("order"), id("customer"));
+    let key = Column::qualified(id("items"), id("order_id"));
+    let columns = [customer, key];
+    let joins = [InnerJoin { table: items, left: Column::qualified(id("order"), id("id")), right: key }];
+    let order = [Order { column: key, direction: Direction::Desc }];
+    let filters = [
+        Predicate::IsNotNull(key),
+        Predicate::Compare(customer, Compare::Eq, Value::Text("O'Brien ? `")),
+    ];
+    let stmt = Statement::Select {
+        table: orders, columns: &columns, joins: &joins, predicates: &filters,
+        order: &order, limit: Some(5),
+    };
+    let plan = render_mysql(&stmt).unwrap();
+    assert_eq!(plan.sql(), "SELECT `order`.`customer`, `items`.`order_id` FROM `store`.`order` INNER JOIN `store`.`items` ON `order`.`id` = `items`.`order_id` WHERE `items`.`order_id` IS NOT NULL AND `order`.`customer` = ? ORDER BY `items`.`order_id` DESC LIMIT ?");
+    assert!(plan.parameters() == &[Value::Text("O'Brien ? `"), Value::I64(5)]);
+    assert!(matches!(render_sqlite(&stmt), Err(Error::InvalidShape)));
+    assert!(render_postgres(&stmt).unwrap().sql().ends_with("LIMIT $2"));
+    assert!(matches!(Id::new("x`y"), Err(Error::Identifier)));
+}
+
+#[test]
+fn mysql_guards_mutations_and_rejects_excess_slots_including_limit() {
+    let table = Table::named(id("items"));
+    let column = Column::named(id("id"));
+    let assignments = [Set { column: id("Name"), value: Value::Null(Type::Text) },
+        Set { column: id("name"), value: Value::Text("second") }];
+    let insert = Statement::Insert { table, values: &assignments };
+    assert!(matches!(render_mysql(&insert), Err(Error::DuplicateColumn)));
+    assert!(render_postgres(&insert).is_ok());
+    assert!(matches!(render_mysql(&Statement::Delete { table, predicates: &[] }), Err(Error::InvalidShape)));
+    let invalid = [Predicate::Compare(column, Compare::Eq, Value::Null(Type::I64))];
+    assert!(matches!(render_mysql(&Statement::Delete { table, predicates: &invalid }), Err(Error::NullComparison)));
+    let predicates = [Predicate::Compare(column, Compare::Ge, Value::I32(1)); MAX_MYSQL_SLOTS];
+    let fits = Statement::Update { table, values: &assignments[..1], predicates: &predicates[1..] };
+    let plan = render_mysql(&fits).unwrap();
+    assert_eq!(plan.parameters().len(), MAX_MYSQL_SLOTS);
+    assert!(plan.parameters()[0] == Value::Null(Type::Text));
+    assert!(plan.parameters()[1] == Value::I32(1));
+    let extra = Statement::Select {
+        table, columns: &[column], joins: &[], predicates: &predicates, order: &[], limit: Some(1),
+    };
+    assert!(matches!(render_mysql(&extra), Err(Error::Limit)));
+    assert_eq!(render_sqlite(&extra).unwrap().parameters().len(), MAX_MYSQL_SLOTS + 1);
+}

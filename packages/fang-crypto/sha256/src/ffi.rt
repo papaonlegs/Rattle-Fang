@@ -1,0 +1,10 @@
+#![dialect(Rust)]
+
+// Handles index a bounded provider registry. The provider borrows slices
+// only during the call. A successful finish initializes exactly 32 bytes.
+unsafe extern "C" {
+    pub safe fn fang_digest_begin() -> u64;
+    pub safe fn fang_digest_update(id: u64, bytes: &[u8]) -> bool;
+    pub safe fn fang_digest_finish(id: u64, output: &mut [u8]) -> bool;
+    pub safe fn fang_digest_cancel(id: u64);
+}

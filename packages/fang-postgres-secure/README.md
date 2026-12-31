@@ -19,7 +19,7 @@ The transport drains any pending plaintext first, without reading the clock. Wit
 Build `//:sync_probe` with the same provider as the secure backend test. Use the disposable TLS fixture on loopback port 15434. Pass the password file and CA file as paths. Select one operation and one reader per process.
 
 ```sh
-for mode in strict controlled strict-write scoped-write single batch; do
+for mode in strict controlled strict-write scoped-write prepared-write managed-write pipelined-write single batch; do
   for reader in direct buffered; do
     ./bazel-bin/sync_probe "$password_file" "$ca_file" "$mode" "$reader"
   done
@@ -32,11 +32,73 @@ Each invocation checks ten transactions on a single connection after authenticat
 | --- | --- |
 | `strict`, `controlled` | Stream and validate 100 integers with `query_each` |
 | `strict-write`, `scoped-write` | Insert a typed value, verify the count and commit through the same command interface |
+| `prepared-write` | `scoped-write` with one prepared insert per connection |
 | `single`, `batch` | Insert 100 rows individually or in a batch with the same temporary table, validation, commit and strict reset |
+| `managed-write`, `pipelined-write` | Read a count, insert a value and commit through `settle_transaction`, with BEGIN and the read in two exchanges or in one |
 
-Use only the disposable database. The typed write pair creates and drops `public.fang_scoped_probe` outside the timed interval. Run one probe at a time. The [Linux workflow](../../.github/workflows/fang-postgres-secure.yml) reverses reader order in the second round and saves `sync-probe.txt` for each OpenSSL provider. Use the paired counters for diagnostics. Shared runners and a single connection cannot establish application throughput.
+The scoped modes also print the parses, hits and request bytes of their registered insert to standard error.
+
+Use only the disposable database. The typed write modes create and drop `public.fang_scoped_probe` outside the timed interval. Run one probe at a time. The [Linux workflow](../../.github/workflows/fang-postgres-secure.yml) reverses reader order in the second round and saves `sync-probe.txt` for each OpenSSL provider. Use the paired counters for diagnostics. Shared runners and a single connection cannot establish application throughput.
 
 Run `strace -qq -c -e trace=read,write,recvfrom,sendto,recvmsg,sendmsg,poll,ppoll,setsockopt` on a separate invocation to count kernel calls. Process-wide counts include startup and teardown. Keep traced timings out of performance comparisons.
+
+## Check database readiness before serving
+
+Call the explicit `readiness::probe` on an existing secure pool when the application needs a startup observation. The following example, also exercised in the [disposable PostgreSQL fixture](tests/backend.rt), expects a direct login named `fang_probe` in database `fang`, owned by the separate role `fang`. Choose your own database and role names; never provision a service login using a test password.
+
+```rust
+use fang_postgres_secure::Pool;
+use fang_postgres_secure::readiness::{Expectations, ProbeError, Report, TlsEvidence, probe};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+fn check_database(pool: &Pool, cancelled: &AtomicBool) -> Result<Report, ProbeError> {
+    let expected = Expectations::new("fang", "fang_probe", "fang_probe", TlsEvidence::Required)?
+        .with_dedicated_login("fang")?;
+    probe(pool, &expected, Duration::from_secs(5), cancelled)
+}
+```
+
+The expected database, session role and effective role are mandatory, exact case-sensitive names of 1–63 UTF-8 bytes without NUL. The optional `with_dedicated_login` requires equal session and effective identities, an independently named database owner, a login role that is not the database owner, no superuser, CREATEROLE, CREATEDB, replication or BYPASSRLS attributes, and no direct role memberships. It does not evaluate arbitrary object ownership, object grants, application roles or application-schema privileges.
+
+The fixed, read-only catalogue query selects the database and role identities, database owner, role predicate, positive backend PID and TLS observation for that same PID. It validates one `SELECT 1` command, exactly seven named and typed columns, one row and a synchronized idle session before and after the query. No expected value is interpolated into SQL. The PID is the server's own catalogue observation; the current driver does not expose an independent startup BackendKeyData PID for cross-checking. The connection must already have passed mandatory TLS verification and SCRAM authentication.
+
+The role needs `SELECT` on `pg_catalog.pg_database`, `pg_catalog.pg_roles`, `pg_catalog.pg_auth_members` and `pg_catalog.pg_stat_ssl`, plus execution of `pg_catalog.current_database()`, `pg_catalog.pg_backend_pid()` and the built-in operators and casts in the query. PostgreSQL normally permits these read-only observations, including the login's own TLS state. A permission error is a refusal, not evidence of an acceptable role. `TlsEvidence::Required` refuses missing or false server-side TLS evidence. `NotRequired` allows a false observation but still queries `pg_stat_ssl` and requires catalogue access. Neither option relaxes client-side TLS verification.
+
+The timeout, 1 nanosecond to 60 seconds, is a single monotonic budget shared by admission, secure connection startup (if needed), result query and final observation. Cancellation is cooperative at phase boundaries; it cannot interrupt a blocking checkout, TLS/SCRAM operation or query, and may not be observed before the original timeout or non-interruptible cleanup finishes. Every acquired lease is retired, including a successful one, so no additional reset query or independent reset deadline is required. Failed checkout reservations follow the existing pool refund path. The probe does not retry, warm the pool, create tables, change roles, run migrations or automatically open a listener. A `ProbeError` contains only sanitized refusal categories, not SQLSTATE, database names, role names, credentials or received rows.
+
+### Keep the observed session
+
+`probe` is a one-shot startup check. It takes its own checkout and retires the session on every exit. Use `readiness::verify_lease` when the application needs the checked session itself, for example to hold a known number of verified backends. It consumes a lease that you already hold, makes the same observation on it, and returns the same lease with its `Report`.
+
+```rust
+use fang_postgres_secure::Lease;
+use fang_postgres_secure::readiness::verify_lease;
+
+fn checkout_verified<'a>(pool: &'a Pool, expected: &Expectations<'_>, cancelled: &AtomicBool)
+    -> Result<(Lease<'a>, Report), ProbeError> {
+    let timeout = Duration::from_secs(5);
+    let lease = pool.checkout(timeout).map_err(|_| ProbeError::Checkout)?;
+    verify_lease(lease, expected, timeout, cancelled)
+}
+```
+
+The lease must be idle. Its timeout covers the observation and starts with this call. The caller sets the checkout timeout separately. Expectations, TLS evidence, cancellation and errors are those of `probe`. Every error, including an invalid timeout, drops the lease. This closes the session and frees the slot without a reset or another checkout.
+
+A successful lease stays exclusive and keeps its slot. `release` resets the session and returns the same backend to the pool. A drop closes it, and the next checkout opens another backend. The observation is not a [controlled read](../fang-postgres/README.md#controlled-reads-and-prepared-statements), so this lease can no longer start a scoped transaction, and its release always sends `DISCARD ALL`. The report covers this checkout only. Verify again after the next one if the policy requires it.
+
+The application owns the serving decision and must separately check its schema, migrations, grants and policies. A successful `Report` describes only one observed session, not all other connections, future sessions, a hard real-time deadline or protection against concurrent catalogue changes.
+
+### Measure readiness startup
+
+The existing [secure backend workflow](../../.github/workflows/fang-postgres-secure.yml) exercises the opt-in call against a nonprivileged disposable PostgreSQL role and a single-slot TLS pool under both configured OpenSSL providers. The fixture prints five `Readiness sample=` lines per provider: disabled checkout/retirement time and exchanges, enabled checkout/probe/retirement time and exchanges, in microseconds and logical driver query exchanges respectively. The expected counts are zero and one; a separate ordinary checkout plus explicit SELECT checks that no readiness query is added automatically. These are cold-start diagnostics, not network packet counts, a throughput benchmark or a confidence interval. There is no new query on ordinary paths when the caller does not invoke the probe. Both provider jobs passed in [run 52745827855](https://github.com/hvckfy/Rattle-Fang/actions/runs/52745827855) on exact candidate `b3a2f5ffb4dd89a9fe13864867a84512eb83af90` with Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and PostgreSQL 17.6. The native tests, conditional producer and ledger checks, one-slot refusal/recovery, cancellation and transport fixtures passed. All ten startup pairs recorded zero query exchanges when disabled and one when enabled; the ordinary explicit SELECT check recorded one exchange. The table gives microsecond medians and ranges from five cold pairs per provider, with the paired enabled-minus-disabled difference.
+
+| OpenSSL mode | Disabled (median, range) | Enabled (median, range) | Paired additional time (median, range) |
+| --- | ---: | ---: | ---: |
+| [System](https://github.com/hvckfy/Rattle-Fang/actions/runs/52745827855/job/163250184567) | 4783 (4634–5086) | 6287 (5945–6894) | 1452 (1183–2100) |
+| [Isolated](https://github.com/hvckfy/Rattle-Fang/actions/runs/52745827855/job/163250185029) | 4532 (4147–6016) | 5797 (5468–6280) | 1307 (−219–2133) |
+
+These are observed checkout/probe/retirement durations, not isolated query cost, cross-provider comparisons, statistical confidence intervals or HTTP measurements. The negative individual delta is sample variation. Both retained proof archives (`18239900697` system and `18240305086` isolated) identify the exact head, compiler and provider, with unchanged conditional imports. The results describe this candidate, not an arbitrary later revision.
 
 ## Security policy
 

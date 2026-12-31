@@ -16,3 +16,12 @@ rattle_binary(
     deps = [":fang_config", "@rattle//library/std"],
     fallback = False,
 )
+
+rattle_binary(
+    name = "structured_consumer",
+    root = "tests/structured.rt",
+    srcs = ["tests/structured.rt"],
+    proofs = [],
+    deps = [":fang_config", "@rattle//library/std"],
+    fallback = False,
+)

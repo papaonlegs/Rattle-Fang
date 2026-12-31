@@ -1,0 +1,61 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_git_http",
+    deps = [
+        "@fang//:fang",
+        "@fang_process_stream//:fang_process_stream",
+        "@rattle//library/std",
+        "@rattle_process//:rattle_process",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "git_http_test",
+    crate = ":fang_git_http",
+    cc_deps = [],
+    axioms = ["rattle_process::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+rattle_binary(
+    name = "git_http_fixture",
+    root = "tests/fixture.rt",
+    srcs = ["tests/fixture.rt"],
+    proofs = [],
+    deps = [
+        ":fang_git_http",
+        "@fang//:fang",
+        "@fang_auth//:fang_auth",
+        "@fang_https_openssl//:fang_https_openssl",
+        "@rattle//library/std",
+    ],
+    cc_deps = [],
+    axioms = ["fang_https_openssl::ffi::*", "rattle_process::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+    tags = ["manual"],
+)
+
+rattle_binary(
+    name = "ready_fixture",
+    root = "tests/ready.rt",
+    srcs = ["tests/lookup.rt", "tests/ready.rt"],
+    proofs = [],
+    deps = [
+        ":fang_git_http",
+        "@fang//:fang",
+        "@fang_auth//:fang_auth",
+        "@fang_https_openssl//:fang_https_openssl",
+        "@fang_resilience//:fang_resilience",
+        "@fang_workers//:fang_workers",
+        "@rattle//library/std",
+    ],
+    cc_deps = [],
+    axioms = ["fang_https_openssl::ffi::*", "rattle_process::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+    tags = ["manual"],
+)

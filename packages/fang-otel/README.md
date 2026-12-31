@@ -1,4 +1,6 @@
-# fang-otel: optional distributed-tracing primitives
+# fang-otel: optional tracing and metrics
+
+The separate [OTLP metrics bridge](metrics/README.md) exports bounded request counters and histograms with explicit resource context. The tracing target and its fixtures retain their existing wire profile.
 
 This first slice is a native Rattle library, not a tracing SDK, automatic HTTP instrumenter or network exporter. It depends only on the existing in-tree [fang-protobuf](../fang-protobuf/README.md); Fang core does **not** depend on either package. No environment variable enables tracing. With no application integration, the core makes no additional allocations, clock calls, or network requests on this package's behalf.
 

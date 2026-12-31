@@ -1,0 +1,112 @@
+name: Fang optional package suite
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: '#${{ matrix.target }} · ${{ matrix.label }}'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include:
+          - { target: '387', label: 'OTLP metrics and collector', script: services }
+          - { target: '388', label: 'Discovery TTL', script: services }
+          - { target: '391', label: 'SQLite query builder', script: services }
+          - { target: '464-codec', label: 'UUID, JSON and random generation', script: database, openssl: true }
+          - { target: '464-postgres', label: 'UUID and PostgreSQL', script: database }
+          - { target: '464-mysql', label: 'UUID, MySQL and MariaDB', script: database, openssl: true }
+          - { target: '464-sqlite', label: 'UUID and SQLite', script: database }
+          - { target: '465', label: 'Configuration layers', script: libraries }
+          - { target: '668', label: 'PostgreSQL transactions', script: database }
+          - { target: '669', label: 'Worker executor and HTTP completion', script: libraries }
+          - { target: '670', label: 'Secret buffers and Linux file policy', script: libraries }
+          - { target: '692', label: 'Incremental SHA-256', script: libraries }
+          - { target: '730', label: 'Git repository reads with both process versions', script: git }
+          - { target: '731', label: 'Child process streams over HTTP and HTTPS', script: git, openssl: true }
+          - { target: '732', label: 'Git Smart HTTP and HTTPS', script: git, openssl: true }
+          - { target: '733', label: 'Staging and snapshot reads', script: libraries }
+          - { target: '734', label: 'Durable jobs and SQLite recovery', script: services }
+          - { target: '735', label: 'AES-256-GCM records', script: libraries }
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: ${{ matrix.script == 'git' && 'recursive' || 'false' }}
+
+      - name: Confirm the selected revision and Bazel pin
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(cat .bazelversion)" = 9.3.1
+
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+
+      - name: Confirm the Rattle toolchain
+        run: |
+          test "$RATTLE_COMMIT" = 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          test -d "$RATTLE_WORKSPACE"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+
+      - name: Restore standard library proofs from the existing seed
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+
+      - name: Install the process trace oracle
+        if: matrix.target == '732'
+        run: |
+          if ! command -v strace; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends strace
+          fi
+
+      - name: Install the pinned system provider or TLS peer
+        if: matrix.openssl == true
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+
+      - name: Install the independent OpenTelemetry Collector
+        if: matrix.target == '387'
+        run: |
+          set -euo pipefail
+          archive=otelcol-contrib_0.137.0_linux_amd64.tar.gz
+          sha256=43ad70c08932b318d6ac389702424c16d473d2a44d8e793baeb5ae1ea19327cb
+          dir="$(mktemp -d "$RUNNER_TEMP/collector.XXXXXXXX")"
+          cd "$dir"
+          curl --fail --location --silent --show-error --retry 3 --max-time 180 \
+            --proto '=https' --proto-redir '=https' \
+            "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.137.0/$archive" \
+            --output "$archive"
+          printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check -
+          tar --extract --gzip --file "$archive" --no-same-owner
+          test -x ./otelcol-contrib
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Build, prove and run ${{ matrix.label }}
+        env:
+          SCRIPT: ${{ matrix.script }}
+          TARGET: ${{ matrix.target }}
+        run: bash ".github/package-suite/$SCRIPT.sh" "$TARGET"
+
+      - name: Record the package result
+        if: always()
+        env:
+          TARGET: ${{ matrix.target }}
+          LABEL: ${{ matrix.label }}
+          RESULT: ${{ job.status }}
+        run: |
+          printf '### #%s · %s\n\n**%s** at `%s`\n' \
+            "$TARGET" "$LABEL" "$RESULT" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

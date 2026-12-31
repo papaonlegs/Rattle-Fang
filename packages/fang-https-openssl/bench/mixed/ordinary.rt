@@ -1,0 +1,30 @@
+use fang::{ConcurrentConfig, ReferrerPolicy, Response, RouterBuilder};
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+pub fn builder() -> RouterBuilder {
+    let mut routes = RouterBuilder::new(&[]);
+    routes.enable_nosniff();
+    routes.enable_referrer_policy(ReferrerPolicy::NoReferrer);
+    routes.add_pattern_with_context(b"GET", b"/health", |_, _| Response::text("healthy"), &[]).unwrap();
+    routes
+}
+
+pub fn pool() -> ConcurrentConfig {
+    ConcurrentConfig { workers: 1, queue_capacity: 4, drain_timeout: Duration::ZERO }
+}
+
+pub fn ready(port: u16) -> io::Result<()> {
+    println!("READY {}", port);
+    io::stdout().flush()
+}
+
+pub fn shutdown(stop: &AtomicBool) -> io::Result<()> {
+    let mut command = [0; 1];
+    let read = io::stdin().read_exact(&mut command);
+    stop.store(true, Ordering::Release);
+    read?;
+    assert_eq!(command, [b'q']);
+    Ok(())
+}

@@ -33,7 +33,8 @@ ROLES = {
     "extra-budget": ("tests/extra_budget/check_proofs.py", "src/pool/extra_budget/extra_policy.rt",
                      ("reserve","reserve","reserve","reserve","reserve","refund","refund","refund","refund",
                       "combine","completion_charge","completion_charge","completion_charge","completion_charge",
-                      "reserve_bytes","reserve_bytes","refund_bytes","refund_bytes","next_nonce","next_nonce","append_within","append_within")),
+                      "reserve_bytes","reserve_bytes","refund_bytes","refund_bytes","next_nonce","next_nonce","append_within","append_within",
+                      "may_advance","may_advance","may_advance")),
 }
 WORKFLOW = ".github/workflows/readiness-identity-proofs.yml"
 SELF = "tests/readiness_identity/shard_gate.py"
@@ -109,7 +110,10 @@ def exact_constants(raw, role):
     # counts are fixed by ROLES; future change must update this gate.
     require(role in ROLES, "wrong exact proof-suite role")
     wanted={"INPUTS","CASES","EQUIVALENT"}
-    wanted.add("NATIVE_NAMES" if role=="readiness-identity" else "COMPLETION_EQUIVALENT")
+    if role=="readiness-identity":
+        wanted.add("NATIVE_NAMES")
+    else:
+        wanted.update(("COMPLETION_EQUIVALENT","STATE_EQUIVALENT"))
     result={}
     for node in ast.parse(raw.decode("utf-8",errors="strict")).body:
         if isinstance(node,ast.Assign) and len(node.targets)==1 and isinstance(node.targets[0],ast.Name):
@@ -121,10 +125,14 @@ def exact_constants(raw, role):
     return result
 
 
-def variant(original, old, new):
+def substitute(original, old, new):
     require(isinstance(old,str) and isinstance(new,str) and old!=new and original.count(old)==1,
             "wrong exact proof mutation anchor")
-    return sha(original.replace(old,new,1).encode("utf-8"))
+    return original.replace(old,new,1)
+
+
+def variant(original, old, new):
+    return sha(substitute(original,old,new).encode("utf-8"))
 
 
 def expected_source():
@@ -150,7 +158,7 @@ def expected_source():
     snapshot=sha(git("archive","HEAD","--",*INPUTS))
     native_names=exact_constants(pinned_regular(ROLES["readiness-identity"][0]),
                                  "readiness-identity")["NATIVE_NAMES"]
-    require(type(native_names) is tuple and len(native_names)==len(set(native_names))==359
+    require(type(native_names) is tuple and len(native_names)==len(set(native_names))==419
             and native_names==tuple(sorted(native_names))
             and all(isinstance(name,str) and re.fullmatch(r"fang::(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*",name)
                     for name in native_names),"wrong reviewed complete serving native roster")
@@ -171,7 +179,9 @@ def expected_source():
         if role=="extra-budget":
             completion=constants["COMPLETION_EQUIVALENT"]
             require(type(completion) is tuple and len(completion)==2)
-            positives["completion_equivalent_policy_sha256"]=variant(original,*completion)
+            state=constants["STATE_EQUIVALENT"]
+            require(type(state) is tuple and len(state)==2)
+            positives["completion_equivalent_policy_sha256"]=variant(substitute(original,*completion),*state)
         mutations=[{"index":index,"name":name,"policy_sha256":variant(original,old,new)}
                    for index,(name,old,new) in enumerate(cases)]
         all_policies=[original_sha,*positives.values(),*(case["policy_sha256"] for case in mutations)]

@@ -1,0 +1,14 @@
+#![dialect(Rattle)]
+
+/// Where the bytes from `from` on that stand for themselves in a JSON string end. A quote, a backslash,
+/// a control byte or the end of the input ends them.
+#[total]
+pub(crate) fn plain_end(bytes: &[u8], from: usize) -> usize
+    ensures { result ≡ from + specs.json_strings.plain_run (drop from bytes.now) }
+{
+    let mut at = from;
+    while at < bytes.len() && bytes[at] >= 32 && bytes[at] != b'"' && bytes[at] != b'\\' {
+        at += 1;
+    }
+    at
+}

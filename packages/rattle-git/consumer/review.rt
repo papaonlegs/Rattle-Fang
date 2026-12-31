@@ -1,0 +1,263 @@
+#![dialect(Rust)]
+
+//! Public review API against disposable repositories. A one-byte handoff
+//! lets an independent client move a ref after preparing the immutable work.
+
+mod pages;
+
+use rattle_git::{CommitInfo, Edit, Error, Guard, InspectionLimits, MAX_LIST_BYTES, MAX_SNAPSHOT_ROWS,
+    MAX_VISIBLE_REFS, MergeMode, Patch, Repository, Signature, Target, Tip, WriteError};
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn info() -> CommitInfo<'static> {
+    let signer = Signature { name: "Reviewer", email: "review@example.invalid", unix_seconds: 1700000001 };
+    CommitInfo { author: signer, committer: signer, message: "Reviewed change\n\nDetails" }
+}
+
+fn release(value: &str) -> u8 {
+    println!("ready {}", value);
+    io::stdout().flush().unwrap();
+    let mut input = [0u8; 1];
+    io::stdin().read_exact(&mut input).unwrap();
+    input[0]
+}
+
+fn inspect(repo: &Repository<'_>, root: &str, tip: &str, raw: &str, orphan: &str) {
+    let head = repo.symbolic_head().unwrap().unwrap();
+    assert_eq!(head.branch.as_str(), "main");
+    assert_eq!(head.oid.unwrap().as_str(), tip);
+    let tag = repo.tag_snapshot("release").unwrap();
+    assert_eq!(tag.raw.as_str(), raw);
+    assert_eq!(tag.commit.unwrap().as_str(), tip);
+    assert_eq!(repo.tag_snapshot("file").unwrap().commit, None);
+    assert_eq!(repo.tag_snapshot("light-tree").unwrap().commit, None);
+    assert_eq!(repo.tag_snapshot("nested").unwrap().commit.unwrap().as_str(), tip);
+    assert_eq!(repo.tag_snapshot("nested-file").unwrap().commit, None);
+    assert_eq!(repo.tag_snapshot("light").unwrap().raw.as_str(), root);
+    assert_eq!(repo.tag_snapshot("light").unwrap().commit.unwrap().as_str(), root);
+    assert_eq!(repo.tag_snapshot("alias"), Err(Error::InvalidData));
+    assert_eq!(repo.tag_snapshot("prefix"), Err(Error::Git));
+    assert_eq!(repo.tag_snapshot("absent"), Err(Error::Git));
+    let visible = [Target::Tag("file"), Target::Branch("missing"), Target::Tag("release")];
+    let found = repo.witness(root, &visible).unwrap().unwrap();
+    assert_eq!(found.expected.as_str(), raw);
+    assert_eq!(found.target, Target::Tag("release"));
+    assert_eq!(repo.witness(orphan, &visible), Ok(None));
+    assert_eq!(repo.witness(raw, &visible), Err(Error::InvalidInput));
+    assert_eq!(repo.witness(tip, &[Target::Tag("light")]), Ok(None));
+    assert_eq!(repo.witness(tip, &[]), Ok(None));
+    assert_eq!(repo.witness(tip, &vec![Target::Branch("main"); MAX_VISIBLE_REFS + 1]), Err(Error::Limit));
+    let branch = repo.witness(root, &[Target::Branch("main")]).unwrap().unwrap();
+    assert_eq!(branch.expected.as_str(), tip);
+    let who = info().committer;
+    repo.create_ref_guarded(Target::Branch("visible"), root, found.guard(), who).unwrap();
+    assert_eq!(repo.resolve("visible").unwrap().as_str(), root);
+    repo.delete_ref_guarded(Target::Branch("visible"), root, branch.guard(), who).unwrap();
+    let invalid = WriteError::Failure(Error::InvalidInput);
+    assert_eq!(repo.delete_ref_guarded(Target::Branch("main"), tip, branch.guard(), who), Err(invalid));
+    let limits = InspectionLimits { rows: 10, bytes: MAX_LIST_BYTES };
+    let one = InspectionLimits { rows: 1, bytes: MAX_LIST_BYTES };
+    let small = InspectionLimits { rows: 10, bytes: 1 };
+    let second = repo.revision(tip, limits).unwrap();
+    assert_eq!(second.parents.len(), 1);
+    assert_eq!(second.parents[0].as_str(), root);
+    assert_eq!(second.message.as_str(), "Second commit\n\nBody on\nmore than one line\n");
+    assert!(repo.revision(root, limits).unwrap().parents.is_empty());
+    assert_eq!(repo.revision(tip, small), Err(Error::Truncated));
+    assert_eq!(repo.revision(raw, limits), Err(Error::InvalidInput));
+    assert_eq!(repo.commit_patch(root, 1), Ok(Patch::Truncated));
+    assert_eq!(repo.commit_patch(root, MAX_LIST_BYTES + 1), Err(Error::Limit));
+    let graph = repo.topological(&[tip, root], limits).unwrap();
+    assert_eq!(graph.len(), 2);
+    assert_eq!(graph[0].commit.oid.as_str(), tip);
+    assert_eq!(graph[0].parents, second.parents);
+    assert!(graph[1].parents.is_empty());
+    assert_eq!(repo.topological(&[tip], one), Err(Error::Limit));
+    assert!(repo.topological(&[], limits).unwrap().is_empty());
+    assert_eq!(repo.topological(&[tip], small), Err(Error::Truncated));
+    let files = repo.files(tip, limits).unwrap();
+    assert!(files.contains(&"bin/tool".to_string()));
+    assert!(files.contains(&"tab\tline\nname".to_string()));
+    assert_eq!(repo.files(tip, one), Err(Error::Limit));
+    assert_eq!(repo.files(tip, small), Err(Error::Truncated));
+    assert_eq!(repo.files(tip, InspectionLimits { rows: MAX_SNAPSHOT_ROWS + 1, bytes: 1 }), Err(Error::Limit));
+    assert_eq!(repo.files(tip, InspectionLimits { rows: 1, bytes: 0 }), Err(Error::InvalidInput));
+    let hits = repo.search(tip, "[x].*", limits).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].path.as_str(), "note");
+    assert_eq!(hits[0].line, 2);
+    assert_eq!(hits[0].text.as_str(), "[X].* literal");
+    assert_eq!(hits[1].path.as_str(), "tab\tline\nname");
+    assert!(repo.search(tip, "missing phrase", limits).unwrap().is_empty());
+    assert_eq!(repo.search(tip, "[x].*", one), Err(Error::Limit));
+    assert_eq!(repo.search(tip, "[x].*", small), Err(Error::Truncated));
+    assert_eq!(repo.search(tip, "a\nb", limits), Err(Error::InvalidInput));
+    assert_eq!(repo.search(&"f".repeat(tip.len()), "absent", limits), Err(Error::Git));
+    let log = repo.file_history(tip, "bin/tool", limits).unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[1].commit.oid.as_str(), root);
+    assert!(repo.file_history(tip, "*.txt", limits).unwrap().is_empty());
+    assert_eq!(repo.file_history(tip, "bin/tool", one), Err(Error::Limit));
+    let lines = repo.blame(tip, "note", None, limits).unwrap();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].oid.as_str(), root);
+    assert_eq!(lines[1].oid.as_str(), tip);
+    assert_eq!(lines[1].text.as_str(), "[X].* literal");
+    assert_eq!(repo.blame(tip, "note", Some((2, 2)), one).unwrap()[0], lines[1]);
+    assert_eq!(repo.blame(tip, "note", None, one), Err(Error::Limit));
+    assert_eq!(repo.blame(tip, "absent", None, one), Err(Error::Git));
+    let selected = repo.line_history(tip, "note", 2, 2, limits).unwrap();
+    assert_eq!(selected[0].commit.oid.as_str(), tip);
+    assert_eq!(repo.line_history(tip, "note", 0, 1, limits), Err(Error::InvalidInput));
+    assert_eq!(repo.line_history(tip, "note", 1, 1048577, limits), Err(Error::InvalidInput));
+    assert_eq!(repo.blame(tip, "../note", None, one), Err(Error::InvalidInput));
+    let duplicate = [Edit::Rename { from: "bin/tool", path: "bin/tool", data: None }];
+    assert!(matches!(repo.prepare_edit("main", Some(tip), &duplicate, &info()), Err(error) if error == invalid));
+    let overwrite = [Edit::Rename { from: "bin/tool", path: "note", data: None }];
+    assert!(matches!(repo.prepare_edit("main", Some(tip), &overwrite, &info()), Err(WriteError::Conflict)));
+}
+
+fn reuse(path: &str, tip: &str, upper: &str, tag: &str, wrong: &str) {
+    let stop = AtomicBool::new(false);
+    let review = Repository::open_reviewed(path, Some(&stop), upper).unwrap();
+    assert_eq!(review.oid(), tip);
+    let repo = review.repository();
+    let limits = InspectionLimits { rows: 10, bytes: MAX_LIST_BYTES };
+    let files = repo.files(tip, limits).unwrap();
+    assert_eq!(review.files(limits).unwrap(), files);
+    assert_eq!(repo.review(tip).unwrap().files(limits).unwrap(), files);
+    assert_eq!(review.files(InspectionLimits { rows: 1, bytes: 1024 }), Err(Error::Limit));
+    assert_eq!(review.files(InspectionLimits { rows: 10, bytes: 1 }), Err(Error::Truncated));
+    assert_eq!(review.files(InspectionLimits { rows: 0, bytes: 1 }), Err(Error::InvalidInput));
+    for bad in [tag, wrong, "--all", "HEAD"] {
+        assert!(matches!(Repository::open_reviewed(path, None, bad), Err(Error::InvalidInput)));
+        assert!(matches!(repo.review(bad), Err(Error::InvalidInput)));
+    }
+    let missing = "f".repeat(tip.len());
+    assert!(matches!(Repository::open_reviewed(path, None, &missing), Err(Error::Git)));
+    let edits = [Edit::Replace { path: "note", data: b"reused\n" }];
+    let prepared = review.prepare_edit("main", &edits, &info()).unwrap();
+    assert_eq!(release(review.oid()), b'y');
+    assert_eq!(review.files(limits).unwrap(), files);
+    assert!(matches!(review.prepare_edit("main", &edits, &info()), Err(WriteError::Stale)));
+    assert_eq!(repo.publish_edit(prepared, "main", info().committer), Err(WriteError::Stale));
+    stop.store(true, Ordering::Release);
+    assert_eq!(review.files(limits), Err(Error::Cancelled));
+    assert!(matches!(review.prepare_edit("main", &edits, &info()), Err(WriteError::Failure(Error::Cancelled))));
+    assert!(matches!(Repository::open_reviewed(path, Some(&stop), tip), Err(Error::Cancelled)));
+}
+
+fn result(outcome: Result<String, WriteError>) {
+    match outcome {
+        Ok(id) => println!("{}", id),
+        Err(WriteError::Stale) => println!("stale"),
+        Err(WriteError::Conflict) => println!("conflict"),
+        Err(WriteError::Failure(Error::Limit)) => println!("limit"),
+        Err(WriteError::Failure(Error::InvalidInput)) => println!("invalid"),
+        Err(WriteError::Failure(Error::Timeout)) => println!("timeout"),
+        Err(WriteError::Failure(Error::Cancelled)) => println!("cancelled"),
+        Err(WriteError::Unconfirmed(Error::Timeout)) => println!("uncertain"),
+        Err(_) => panic!("unexpected write outcome"),
+    }
+}
+
+fn handoff(path: &str, tip: &str, mode: &str) {
+    let stop = AtomicBool::new(false);
+    let now = Instant::try_now().unwrap();
+    assert!(matches!(Repository::open_until(path, None, now), Err(Error::Timeout)));
+    let seconds = if mode == "cancel" { 30 } else { 2 };
+    let until = now.checked_add(Duration::from_secs(seconds)).unwrap();
+    // One slot. The submitting thread owns the stop flag and computes the
+    // deadline before queueing. Late publication cannot restart that budget.
+    let prepared = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let repo = Repository::open_until(path, Some(&stop), until).unwrap();
+            let edits = [Edit::Replace { path: "note", data: b"worker\n" }];
+            let review = repo.review(tip).unwrap();
+            let change = review.prepare_edit("main", &edits, &info()).unwrap();
+            prepared.store(true, Ordering::Release);
+            if mode == "cancel" {
+                while !stop.load(Ordering::Acquire) { thread::sleep(Duration::from_millis(5)); }
+            } else if mode == "deadline" {
+                thread::sleep(Duration::from_secs(2));
+            }
+            result(review.repository().publish_edit(change, "main", info().committer));
+        });
+        if mode == "cancel" {
+            while !prepared.load(Ordering::Acquire) { thread::sleep(Duration::from_millis(5)); }
+            stop.store(true, Ordering::Release);
+        }
+        worker.join().unwrap();
+    });
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = args[1].as_str();
+    let path = args[2].as_str();
+    if mode == "reuse" {
+        reuse(path, &args[3], &args[4], &args[5], &args[6]);
+        return;
+    }
+    if matches!(mode, "cancel" | "deadline" | "uncertain") {
+        handoff(path, &args[3], mode);
+        return;
+    }
+    if mode == "cancel-page" {
+        pages::cancel(path, &args[3], &args[4], &args[5]);
+        return;
+    }
+    let repo = Repository::open(path).unwrap();
+    let who = info().committer;
+    match mode {
+        "page" => pages::run(&repo, &args[3..]),
+        "unborn" => {
+            let head = repo.symbolic_head().unwrap().unwrap();
+            assert_eq!(head.branch.as_str(), "main");
+            assert_eq!(head.oid, None);
+        }
+        "detached" => assert_eq!(repo.symbolic_head().unwrap(), None),
+        "inspect" => inspect(&repo, &args[3], &args[4], &args[5], &args[6]),
+        "patch" => match repo.commit_patch(&args[3], MAX_LIST_BYTES).unwrap() {
+            Patch::Complete(data) => io::stdout().write_all(&data).unwrap(),
+            Patch::Truncated => panic!("expected complete patch"),
+        },
+        "edit" => {
+            let tip = args[3].as_str();
+            let data = if args[5].is_empty() { None } else { Some(args[5].as_bytes()) };
+            let edits = [Edit::Rename { from: "bin/tool", path: "moved/item", data }];
+            let change = repo.prepare_edit("main", Some(tip), &edits, &info()).unwrap();
+            assert_eq!(repo.resolve("main").unwrap().as_str(), tip);
+            if release(change.oid()) == b'y' {
+                result(repo.publish_edit(change, &args[4], who));
+            }
+        }
+        "create" => {
+            let found = repo.witness(&args[3], &[Target::Tag("release")]).unwrap().unwrap();
+            assert_eq!(release(&found.expected), b'y');
+            result(repo.create_ref_guarded(Target::Branch("created"), &args[3], found.guard(), who)
+                .map(|_| "created".to_string()));
+        }
+        "delete" => {
+            let survivor = Guard { target: Target::Branch(&args[5]), expected: &args[6] };
+            result(repo.delete_ref_guarded(Target::Branch(&args[3]), &args[4], survivor, who)
+                .map(|_| "deleted".to_string()));
+        }
+        "merge" => {
+            let target = Tip { branch: "main", oid: &args[3] };
+            let source = Tip { branch: "topic", oid: &args[4] };
+            let strategy = match args[5].as_str() {
+                "ff" => MergeMode::FastForward,
+                "merge" => MergeMode::MergeCommit,
+                "squash" => MergeMode::Squash,
+                _ => MergeMode::Replay { limit: args[5].parse::<usize>().unwrap() },
+            };
+            result(repo.merge(target, source, strategy, &info()));
+        }
+        _ => panic!("unknown mode"),
+    }
+}

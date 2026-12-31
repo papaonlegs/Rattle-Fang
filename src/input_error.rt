@@ -1,3 +1,4 @@
+mod list;
 mod report;
 
 use crate::{ApplicationError, JsonError, Response, Status};
@@ -55,11 +56,13 @@ impl InputErrors {
     pub fn as_slice(&self) -> &[InputError] { &self.errors }
 
     /// Build `{"errors":[...]}` with the objects of `InputError::response`, in the order of the calls.
-    /// The status is 422 if every error is `Invalid` and 400 otherwise.
+    /// Long paths can exceed the 65,536 bytes of a response. The body then has the first errors that
+    /// fit, followed by `"truncated":true`. The status is 422 if every kept error is `Invalid`, also
+    /// one that does not fit, and 400 otherwise.
     pub fn response(&self) -> Result<Response, ApplicationError> { respond(report::several(&self.errors)) }
 }
 
-/// A body that cannot be written, such as a path that is not UTF-8, is never sent in part.
+/// A body that cannot be written, such as one for a path that is not UTF-8, is never sent in part.
 fn respond(answer: Result<(Status, Vec<u8>), JsonError>) -> Result<Response, ApplicationError> {
     let (status, body) = answer.map_err(|_| ApplicationError::Internal)?;
     Response::json(status, body).map_err(|_| ApplicationError::Internal)
@@ -129,11 +132,54 @@ fn unusual_paths_are_escaped_or_refused() {
     let path = "\"\\\n\u{e9}".as_bytes().to_vec();
     check(InputError::new(InputErrorKind::Missing, path).response(), 400,
         b"{\"error\":\"missing\",\"field\":\"\\\"\\\\\\u000a\xc3\xa9\"}");
-    // One path that cannot be written refuses the whole response.
     for path in [b"\xff".to_vec(), vec![b'x'; crate::BODY_LIMIT]] {
-        let mut errors = collect(&[InputErrorKind::Missing]);
-        errors.keep::<u64>(Err(InputError::new(InputErrorKind::Missing, path.clone())));
-        assert!(matches!(errors.response(), Err(ApplicationError::Internal)));
         assert!(matches!(InputError::new(InputErrorKind::Missing, path).response(), Err(ApplicationError::Internal)));
+    }
+    // One path that is not UTF-8 refuses the whole response, also behind the end of a cut list.
+    for first in [Vec::new(), vec![b'x'; crate::BODY_LIMIT]] {
+        let mut errors = InputErrors::new();
+        errors.keep::<u64>(Err(InputError::new(InputErrorKind::Missing, first)));
+        errors.keep::<u64>(Err(InputError::new(InputErrorKind::Missing, b"\xff".to_vec())));
+        assert!(matches!(errors.response(), Err(ApplicationError::Internal)));
+    }
+}
+
+#[test]
+fn a_long_list_keeps_the_first_errors_that_fit() {
+    let (rule, other) = (InputErrorKind::Invalid, InputErrorKind::Missing);
+    let long = "\n".repeat(2048);
+    let object = format!("{{\"error\":\"invalid\",\"field\":\"{}\"}}", "\\u000a".repeat(2048));
+    let mut errors = InputErrors::new();
+    for _ in 0..31 { errors.keep::<u64>(Err(InputError::new(rule, long.as_bytes().to_vec()))); }
+    // A sixth error of this size does not fit.
+    let body = format!("{{\"errors\":[{}],\"truncated\":true}}", vec![object.as_str(); 5].join(","));
+    check(errors.response(), 422, body.as_bytes());
+    // The last error is not in the body, but it still decides the status.
+    errors.keep::<u64>(Err(InputError::new(other, Vec::new())));
+    check(errors.response(), 400, body.as_bytes());
+    // One path that fits in no response leaves an empty list.
+    let mut errors = InputErrors::new();
+    errors.keep::<u64>(Err(InputError::new(other, vec![b'x'; crate::BODY_LIMIT])));
+    errors.keep::<u64>(Err(InputError::new(other, b"a".to_vec())));
+    check(errors.response(), 400, b"{\"errors\":[],\"truncated\":true}");
+}
+
+#[test]
+fn a_list_is_cut_only_past_the_exact_limit() {
+    let kind = InputErrorKind::Invalid;
+    let small = "{\"error\":\"invalid\",\"field\":\"a\"}";
+    let frame = "{\"errors\":[,{\"error\":\"invalid\",\"field\":\"\"}]}".len() + small.len();
+    for (extra, complete) in [(0usize, true), (1, false)] {
+        let path = "x".repeat(crate::BODY_LIMIT - frame + extra);
+        let mut errors = InputErrors::new();
+        errors.keep::<u64>(Err(InputError::new(kind, b"a".to_vec())));
+        errors.keep::<u64>(Err(InputError::new(kind, path.as_bytes().to_vec())));
+        let body = if complete {
+            format!("{{\"errors\":[{},{{\"error\":\"invalid\",\"field\":\"{}\"}}]}}", small, path)
+        } else {
+            format!("{{\"errors\":[{}],\"truncated\":true}}", small)
+        };
+        assert_eq!(body.len() == crate::BODY_LIMIT, complete);
+        check(errors.response(), 422, body.as_bytes());
     }
 }

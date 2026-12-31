@@ -1,0 +1,179 @@
+#![dialect(Rust)]
+
+// Built against both exact package trees. The driver appends either the
+// baseline or candidate entry points in a disposable process consumer root.
+use fang::{ApplicationError, BodyLimits, BodyReader, ConcurrentConfig, RequestError,
+    Response, Router, RouterBuilder, Server, ServerConfig, StreamWriter};
+use fang_https_openssl::HttpsServer;
+use fang_process_stream::ProcessStream;
+use rattle_process::{Command, Group, Stdio};
+use std::io::{self, Read, Write};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const BLOCK: usize = 16384;
+const SIZE: usize = 8388608;
+
+fn config() -> ServerConfig {
+    ServerConfig { read_timeout: Duration::from_secs(20), write_timeout: Duration::from_secs(20),
+        idle_timeout: Duration::from_secs(20), ..ServerConfig::default() }
+}
+
+fn limits() -> BodyLimits { BodyLimits { bytes: SIZE, time: Duration::from_secs(20) } }
+
+fn https(args: &[String]) -> io::Result<HttpsServer> {
+    let chain = std::fs::read(args[3].as_str())?;
+    let key = std::fs::read(args[4].as_str())?;
+    HttpsServer::bind("127.0.0.1:0".parse().unwrap(), config(), 2, Duration::from_secs(5), &chain, &key)
+}
+
+fn ready(port: u16) -> io::Result<()> {
+    println!("READY {}", port);
+    io::stdout().flush()
+}
+
+fn held() {
+    io::stdout().write_all(b"HELD\n").unwrap();
+    io::stdout().flush().unwrap();
+}
+
+fn block() -> Vec<u8> {
+    let mut bytes = vec![0; BLOCK];
+    for (i, b) in bytes.iter_mut().enumerate() { *b = (i % 256) as u8; }
+    bytes
+}
+
+fn verify(mut offset: usize, bytes: &[u8]) -> usize {
+    for &byte in bytes {
+        assert_eq!(byte, (offset % 256) as u8);
+        offset += 1;
+    }
+    offset
+}
+
+fn download(writer: &mut StreamWriter) -> Result<(), RequestError> {
+    let bytes = block();
+    for _ in 0..SIZE / BLOCK { writer.write(&bytes)?; }
+    Ok(())
+}
+
+fn process() -> Result<Response, ApplicationError> {
+    let end = Instant::now().checked_add(Duration::from_secs(20)).ok_or(ApplicationError::Internal)?;
+    let child = Command::new(b"/usr/bin/head").arg(b"-c").arg(b"8388608").arg(b"/dev/zero")
+        .stdin(Stdio::Null).stdout(Stdio::Pipe).stderr(Stdio::Null)
+        .group(Group::NewGroup).spawn().map_err(|_| ApplicationError::Internal)?;
+    let mut response = ProcessStream::new(child, (), end, SIZE)
+        .and_then(|stream| stream.response(Vec::new(), Some(SIZE)))
+        .map_err(|_| ApplicationError::Internal)?;
+    response.content_type(b"application/octet-stream").map_err(|_| ApplicationError::Internal)?;
+    Ok(response)
+}
+
+fn wait(gate: &AtomicBool) -> Result<(), RequestError> {
+    held();
+    let start = Instant::now();
+    while !gate.load(Ordering::Acquire) {
+        if start.elapsed() >= Duration::from_secs(15) { return Err("release timeout"); }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+fn routes() -> RouterBuilder {
+    let mut builder = RouterBuilder::new(&[]);
+    builder.add_pattern_with_context(b"GET", b"/health", |_, _| Response::text("healthy"), &[]).unwrap();
+    builder
+}
+
+fn sync_routes(fixed: bool) -> Router {
+    let mut builder = routes();
+    let gate = Arc::new(AtomicBool::new(false));
+    let binary = gate.clone();
+    builder.add_pattern_with_context(b"GET", b"/hold", move |_, _| {
+        let signal = binary.clone();
+        let mut response = Response::stream(move |writer: &mut StreamWriter| {
+            writer.write(b"\0\xff")?;
+            wait(&signal)?;
+            writer.write(b"\x11")
+        });
+        response.content_type(b"application/octet-stream").unwrap();
+        Ok(response)
+    }, &[]).unwrap();
+    let events = gate.clone();
+    builder.add_pattern_with_context(b"GET", b"/events", move |_, _| {
+        let signal = events.clone();
+        Ok(Response::sse(move |writer: &mut StreamWriter| {
+            writer.send_data("one")?;
+            wait(&signal)?;
+            writer.send_data("two")
+        }))
+    }, &[]).unwrap();
+    let pending = gate.clone();
+    builder.add_pattern_with_context(b"GET", b"/wait", move |_, _| {
+        wait(&pending).map_err(|_| ApplicationError::Internal)?;
+        Response::text("done")
+    }, &[]).unwrap();
+    builder.add_pattern_with_context(b"POST", b"/release", move |_, _| {
+        gate.store(true, Ordering::Release);
+        Response::text("ok")
+    }, &[]).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/download", move |_, _| {
+        let mut response = if fixed { known_size()? } else { Response::stream(download) };
+        response.content_type(b"application/octet-stream").unwrap();
+        Ok(response)
+    }, &[]).unwrap();
+    builder.add_pattern_with_reader(b"POST", b"/upload", limits(), |_, _, reader: &mut BodyReader| {
+        let mut part = vec![0u8; BLOCK];
+        let mut total = 0;
+        loop {
+            let count = reader.read(&mut part).map_err(|_| ApplicationError::BadRequest)?;
+            if count == 0 { break; }
+            total = verify(total, &part[..count]);
+        }
+        assert_eq!(total, SIZE);
+        Response::text("stored")
+    }).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/process", |_, _| process(), &[]).unwrap();
+    builder.build().unwrap()
+}
+
+fn tls_worker(server: &HttpsServer, router: &Router, stop: &AtomicBool) -> io::Result<()> {
+    while !stop.load(Ordering::Acquire) { server.serve_one_with_stop(router, stop)?; }
+    Ok(())
+}
+
+fn synchronous(args: &[String], stop: &AtomicBool) -> io::Result<()> {
+    let router = sync_routes(args[1].as_str() == "fixed");
+    if args[2].as_str() == "http" {
+        let server = Server::bind("127.0.0.1:0", config())?;
+        ready(server.local_addr()?.port())?;
+        return server.run_concurrent(&router, stop, ConcurrentConfig {
+            workers: 2, queue_capacity: 2, drain_timeout: Duration::from_secs(2),
+        });
+    }
+    let server = https(args)?;
+    ready(server.local_addr()?.port())?;
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| tls_worker(&server, &router, stop));
+        tls_worker(&server, &router, stop)?;
+        worker.join().unwrap()
+    })
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    assert_eq!(args.len(), 5);
+    assert!(matches!(args[2].as_str(), "http" | "https"));
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let serving = scope.spawn(|| serve(&args, &stop));
+        let mut close = [0; 1];
+        let result = io::stdin().read_exact(&mut close);
+        stop.store(true, Ordering::Release);
+        serving.join().unwrap()?;
+        result?;
+        assert_eq!(close, [b'q']);
+        Ok(())
+    })
+}

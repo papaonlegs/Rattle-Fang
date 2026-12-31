@@ -1,0 +1,154 @@
+#![dialect(Rust)]
+
+//! Bound the lifetime of an application-owned unpublished object.
+mod download;
+mod single_file;
+pub use self::single_file::SingleFile;
+pub mod ranges;
+pub use self::download::{Download, Request, Snapshot, Window};
+#[cfg(test)]
+mod tests;
+
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+pub const MAX_CHUNK: usize = 1_048_576;
+pub const MAX_ACTIVE: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error { Invalid, Busy, Limit, Incomplete, Storage, Digest, Range, Closed }
+
+/// One exclusive, application-selected unpublished object. All writes are
+/// synchronous. Seal must flush delayed errors. Only publish may expose bytes.
+/// A failed publish must preserve the previous object and permit discard.
+pub trait Pending {
+    fn write(&mut self, data: &[u8]) -> Result<usize, Error>;
+    fn seal(&mut self) -> Result<(), Error>;
+    fn publish(&mut self) -> Result<(), Error>;
+    fn discard(&mut self);
+}
+
+/// Adapt a streaming provider at the call site. Pass () to omit hashing.
+pub trait Digest {
+    fn update(&mut self, bytes: &[u8]) -> Result<(), Error>;
+    fn finish(self) -> Result<Option<[u8; 32]>, Error>;
+}
+
+impl Digest for () {
+    fn update(&mut self, _bytes: &[u8]) -> Result<(), Error> { Ok(()) }
+    fn finish(self) -> Result<Option<[u8; 32]>, Error> { Ok(None) }
+}
+
+pub struct Uploads {
+    active: Arc<AtomicUsize>,
+    limit: usize,
+    bytes: u64,
+}
+
+struct Permit(Arc<AtomicUsize>);
+impl Drop for Permit {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Release); }
+}
+
+impl Uploads {
+    pub fn new(limit: usize, bytes: u64) -> Result<Self, Error> {
+        if limit == 0 || limit > MAX_ACTIVE { return Err(Error::Invalid); }
+        Ok(Self { active: Arc::new(AtomicUsize::new(0)), limit, bytes })
+    }
+
+    pub fn active(&self) -> usize { self.active.load(Ordering::Acquire) }
+
+    fn reserve(&self) -> Result<Permit, Error> {
+        let mut current = self.active();
+        loop {
+            if current >= self.limit { return Err(Error::Busy); }
+            match self.active.compare_exchange_weak(current, current + 1,
+                Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(Permit(self.active.clone())),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Allocate the staging object only after admission. The opener owns
+    /// cleanup of partial allocations if it cannot return a Pending object.
+    pub fn begin<P: Pending, D: Digest, F: FnOnce() -> Result<P, Error>>(
+        &self, expected: Option<u64>, digest: D, open: F,
+    ) -> Result<Upload<P, D>, Error> {
+        let limit = expected.unwrap_or(self.bytes);
+        if limit > self.bytes { return Err(Error::Limit); }
+        let permit = self.reserve()?;
+        let guard = Guard { object: open()?, published: false, _permit: permit };
+        Ok(Upload { guard, expected, limit, count: 0, digest })
+    }
+}
+
+struct Guard<P: Pending> {
+    object: P,
+    published: bool,
+    _permit: Permit,
+}
+
+impl<P: Pending> Drop for Guard<P> {
+    fn drop(&mut self) {
+        if !self.published { self.object.discard(); }
+    }
+}
+
+pub struct Upload<P: Pending, D: Digest> {
+    guard: Guard<P>,
+    expected: Option<u64>,
+    limit: u64,
+    count: u64,
+    digest: D,
+}
+
+impl<P: Pending, D: Digest> Upload<P, D> {
+    pub fn bytes(&self) -> u64 { self.count }
+
+    /// An error consumes the handle so a prefix can never be published.
+    pub fn append(mut self, bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() > MAX_CHUNK || bytes.len() as u64 > self.limit - self.count {
+            return Err(Error::Limit);
+        }
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let n = self.guard.object.write(&bytes[offset..])?;
+            if n == 0 || n > bytes.len() - offset { return Err(Error::Storage); }
+            offset += n;
+        }
+        if !bytes.is_empty() { self.digest.update(bytes)?; }
+        self.count += bytes.len() as u64;
+        Ok(self)
+    }
+
+    /// Only call after a successful end of input, including multipart framing.
+    pub fn finish(mut self) -> Result<Staged<P>, Error> {
+        if self.expected.unwrap_or(self.count) != self.count { return Err(Error::Incomplete); }
+        self.guard.object.seal()?;
+        let info = Info { bytes: self.count, digest: self.digest.finish()? };
+        Ok(Staged { guard: self.guard, info })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Info {
+    pub bytes: u64,
+    pub digest: Option<[u8; 32]>,
+}
+
+pub struct Staged<P: Pending> {
+    guard: Guard<P>,
+    info: Info,
+}
+
+impl<P: Pending> Staged<P> {
+    pub fn info(&self) -> Info { self.info }
+
+    pub fn commit(mut self) -> Result<Info, Error> {
+        self.guard.object.publish()?;
+        self.guard.published = true;
+        Ok(self.info)
+    }
+
+    pub fn discard(self) { drop(self); }
+}

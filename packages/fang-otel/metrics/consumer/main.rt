@@ -1,0 +1,85 @@
+#![dialect(Rust)]
+
+//! Fixed loopback endpoint for synthetic, non-secret collector fixtures only.
+use fang_http_client::{Header, Method, Origin, Pool, Request, TcpConnector, Timeouts};
+use fang_otel::{encode_batch, Context, Kind, Span};
+use fang_otel_metrics::{Error, Meter, Resource, Temporality, MAX_RESPONSE_BYTES};
+use std::time::Duration;
+
+const START_NS: u64 = 1_700_000_000_000_000_000;
+
+fn transport(error: fang_http_client::Error) -> Error {
+    match error {
+        fang_http_client::Error::Timeout => Error::Timeout,
+        _ => Error::Transport,
+    }
+}
+
+fn post(path: &[u8], body: &[u8], timeout: Duration) -> Result<Vec<u8>, Error> {
+    let origin = Origin::new("127.0.0.1:14318".parse().unwrap(), "localhost").map_err(transport)?;
+    let pool = Pool::new(TcpConnector, origin, 1, timeout).map_err(transport)?;
+    let mut request = Request::new(Method::Post, path).map_err(transport)?;
+    let content = Header::new(b"Content-Type", b"application/x-protobuf").map_err(transport)?;
+    request.add_header(content).map_err(transport)?;
+    let mut lease = pool.checkout(Timeouts {
+        total: timeout, connect: timeout, read: timeout, write: timeout,
+    }).map_err(transport)?;
+    let mut writer = lease.start(&request, body.len(), None).map_err(transport)?;
+    writer.write(body).map_err(transport)?;
+    let mut response = writer.finish().map_err(transport)?;
+    if response.head().status() != 200 { return Err(Error::Transport); }
+    let mut protobuf = false;
+    for field in response.head().fields() {
+        if field.name().eq_ignore_ascii_case(b"content-type") {
+            if protobuf || !field.value().eq_ignore_ascii_case(b"application/x-protobuf") {
+                return Err(Error::Response);
+            }
+            protobuf = true;
+        }
+    }
+    if !protobuf { return Err(Error::Response); }
+    let mut reply = Vec::new();
+    let mut chunk = [0; 256];
+    loop {
+        let n = response.read(&mut chunk).map_err(transport)?;
+        if n == 0 { return Ok(reply); }
+        if n > MAX_RESPONSE_BYTES - reply.len() { return Err(Error::Response); }
+        reply.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap();
+    let temporality = match mode.as_str() {
+        "delta" | "down" | "malformed" => Temporality::Delta,
+        "cumulative" => Temporality::Cumulative,
+        _ => panic!("expected delta, cumulative, down or malformed"),
+    };
+    let resource = Resource { service: "fixture", version: "1.2" };
+    let mut meter = Meter::new(resource, temporality, START_NS, 2).unwrap();
+    meter.observe(1_000).unwrap();
+    meter.observe(10_001).unwrap();
+    meter.collect(START_NS + 1_000_000_000).unwrap();
+    meter.observe(1_000_001).unwrap();
+    meter.close(START_NS + 3_000_000_000).unwrap();
+
+    let timeout = Duration::from_secs(3);
+    let result = meter.export(2, timeout, |body, limit| post(b"/v1/metrics", body, limit));
+    if mode == "down" || mode == "malformed" {
+        let expected = if mode == "down" { Error::Transport } else { Error::Response };
+        assert_eq!(result, Err(expected));
+        assert_eq!(meter.counts().points_dropped, 4);
+        assert_eq!(meter.queued(), 0);
+        return;
+    }
+    assert_eq!(result, Ok(2));
+    assert_eq!(meter.counts().points_accepted, 4);
+
+    // Keep correlation at service and instrumentation scope level. Trace IDs
+    // are fixed synthetic fixture values and never become metric dimensions.
+    let context = Context::new([1; 16], [2; 8], true).unwrap();
+    let span = Span::new(context, None, "synthetic", Kind::Server,
+        START_NS, START_NS + 1_000_000, Some(200)).unwrap();
+    let body = encode_batch(resource.service, &[span]).unwrap();
+    post(b"/v1/traces", &body, timeout).unwrap();
+}

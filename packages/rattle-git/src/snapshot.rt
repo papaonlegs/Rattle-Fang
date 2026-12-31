@@ -1,0 +1,285 @@
+//! A named ref is observed once. Reachability and peeling use only captured IDs.
+
+use crate::{Error, InspectionLimits, Page, Repository, Signature, Target, WriteError, decode, process, publish,
+    validate};
+use rattle_process::ExitStatus;
+
+pub const MAX_VISIBLE_REFS: usize = 64;
+
+// Git retrieves the raw and dereferenced fields from the same ref record.
+// The starred atoms dereference one level. A nested tag needs a further
+// lookup by immutable ID, never a second observation of the tag name.
+const TAG_RECORD: &str = "--format=%(objecttype)%00%(*objecttype)%00%(*objectname)%00%(refname)%00%(objectname)%00%(flag)";
+const TAG_SUMMARY: &str = "--format=%(objecttype)%00%(*objecttype)%00%(*objectname)%00%(refname)%00%(objectname)%00%(creatordate:unix)%00%(subject)%00";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub branch: String,
+    /// None denotes an unborn branch.
+    pub oid: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagSnapshot {
+    pub raw: String,
+    pub commit: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagSummary {
+    pub name: String,
+    /// The actual ref target, including the tag object for annotated tags.
+    pub oid: String,
+    /// The recursively peeled commit. None denotes a tag on a tree or blob.
+    pub commit: Option<String>,
+    /// Unix seconds of the tagger, or of the committer for a lightweight tag.
+    /// None denotes an object without such a date.
+    pub created: Option<i64>,
+    /// First paragraph of the annotation, or of the commit message for a lightweight tag.
+    pub subject: String,
+}
+
+enum Referent {
+    Commit(String),
+    Other,
+    Nested(String),
+}
+
+fn referent(raw: &str, kind: &str, peeled_kind: &str, peeled: &str, width: usize) -> Result<Referent, Error> {
+    match kind {
+        "commit" if peeled_kind.is_empty() && peeled.is_empty() => Ok(Referent::Commit(raw.to_string())),
+        "tree" | "blob" if peeled_kind.is_empty() && peeled.is_empty() => Ok(Referent::Other),
+        "tag" if validate::oid(peeled, width) => match peeled_kind {
+            "commit" => Ok(Referent::Commit(peeled.to_string())),
+            "tree" | "blob" => Ok(Referent::Other),
+            "tag" => Ok(Referent::Nested(peeled.to_string())),
+            _ => Err(Error::InvalidData),
+        },
+        _ => Err(Error::InvalidData),
+    }
+}
+
+// The second list holds the index and the inner tag of each row that needs
+// further peeling.
+fn summaries(data: &[u8], width: usize, limit: usize) -> Result<(Vec<TagSummary>, Vec<(usize, String)>), Error> {
+    let mut input = decode::text(data)?;
+    let mut rows = Vec::new();
+    let mut nested = Vec::new();
+    while !input.is_empty() {
+        if rows.len() == limit { return Err(Error::Limit); }
+        let kind = decode::take(&mut input, "\0")?;
+        let peeled_kind = decode::take(&mut input, "\0")?;
+        let peeled = decode::take(&mut input, "\0")?;
+        let name = decode::take(&mut input, "\0")?.strip_prefix("refs/tags/").ok_or(Error::InvalidData)?;
+        if !validate::name(name) { return Err(Error::InvalidData); }
+        let oid = decode::oid(decode::take(&mut input, "\0")?, width)?;
+        let created = match decode::take(&mut input, "\0")? {
+            "" => None,
+            value => Some(value.parse::<i64>().map_err(|_| Error::InvalidData)?),
+        };
+        let subject = decode::take(&mut input, "\0")?.to_string();
+        if !decode::take(&mut input, "\n")?.is_empty() { return Err(Error::InvalidData); }
+        let commit = match referent(&oid, kind, peeled_kind, peeled, width)? {
+            Referent::Commit(id) => Some(id),
+            Referent::Other => None,
+            Referent::Nested(id) => {
+                nested.push((rows.len(), id));
+                None
+            }
+        };
+        rows.push(TagSummary { name: name.to_string(), oid, commit, created, subject });
+    }
+    Ok((rows, nested))
+}
+
+#[test]
+fn tag_summaries_reject_partial_or_inconsistent_records() {
+    let raw = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let target = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let row = |kind: &str, peeled_kind: &str, peeled: &str, name: &str, created: &str| {
+        format!("{}\0{}\0{}\0{}\0{}\0{}\0a\nb\0\n", kind, peeled_kind, peeled, name, raw, created)
+    };
+    let one = |data: &str| summaries(data.as_bytes(), 40, 1);
+    let good = row("tag", "commit", target, "refs/tags/v1", "7");
+    let (rows, nested) = one(&good).unwrap();
+    assert!(nested.is_empty());
+    assert_eq!(rows, vec![TagSummary { name: "v1".to_string(), oid: raw.to_string(),
+        commit: Some(target.to_string()), created: Some(7), subject: "a\nb".to_string() }]);
+    let (rows, _) = one(&row("blob", "", "", "refs/tags/v1", "")).unwrap();
+    assert_eq!(rows[0].commit, None);
+    assert_eq!(rows[0].created, None);
+    let (rows, nested) = one(&row("tag", "tag", target, "refs/tags/v1", "7")).unwrap();
+    assert_eq!(rows[0].commit, None);
+    assert_eq!(nested, vec![(0, target.to_string())]);
+    assert_eq!(one(&format!("{}{}", good, good)), Err(Error::Limit));
+    for bad in [
+        good[..good.len() - 1].to_string(),
+        good[..good.len() - 2].to_string(),
+        row("tag", "commit", "", "refs/tags/v1", "7"),
+        row("tag", "note", target, "refs/tags/v1", "7"),
+        row("commit", "commit", target, "refs/tags/v1", "7"),
+        row("commit", "", "", "refs/heads/v1", "7"),
+        row("commit", "", "", "refs/tags/", "7"),
+        row("commit", "", "", "refs/tags/v1", "today"),
+    ] {
+        assert_eq!(one(&bad), Err(Error::InvalidData));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Guard<'a> {
+    pub target: Target<'a>,
+    /// Always the raw ref value, even for an annotated tag.
+    pub expected: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Witness<'a> {
+    pub target: Target<'a>,
+    pub expected: String,
+}
+
+impl Witness<'_> {
+    pub fn guard(&self) -> Guard<'_> {
+        Guard { target: self.target, expected: self.expected.as_str() }
+    }
+}
+
+impl Repository<'_> {
+    /// Detached HEAD has no symbolic name. Resolve the name once, then read
+    /// that exact branch, even if HEAD itself changes in between.
+    pub fn symbolic_head(&self) -> Result<Option<Head>, Error> {
+        let args = ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"];
+        let (status, data) = process::outcome(self.path, self.control, &args, 2048)?;
+        match status {
+            ExitStatus::Exited(1) if data.is_empty() => return Ok(None),
+            ExitStatus::Exited(0) => {}
+            _ => return Err(Error::Git),
+        }
+        let full = decode::line(&data)?;
+        let branch = full.strip_prefix("refs/heads/").ok_or(Error::InvalidData)?;
+        if !validate::name(branch) { return Err(Error::InvalidData); }
+        let oid = self.direct_id(full)?;
+        Ok(Some(Head { branch: branch.to_string(), oid }))
+    }
+
+    fn peel(&self, oid: &str) -> Result<Option<String>, Error> {
+        let spec = format!("{}^{{}}", oid);
+        let raw = self.git(&["rev-parse", "--verify", &spec], self.width + 1)?;
+        let peeled = decode::oid(decode::line(&raw)?, self.width)?;
+        match self.git(&["cat-file", "-t", &peeled], 16)?.as_slice() {
+            b"commit\n" => Ok(Some(peeled)),
+            b"blob\n" | b"tree\n" => Ok(None),
+            _ => Err(Error::InvalidData),
+        }
+    }
+
+    pub fn tag_snapshot(&self, name: &str) -> Result<TagSnapshot, Error> {
+        let full = Target::Tag(name).full()?;
+        let data = self.git(&["for-each-ref", "--count=1", "--sort=refname", TAG_RECORD, &full], 2048)?;
+        if data.is_empty() {
+            self.check_missing(&full)?;
+            return Err(Error::Git);
+        }
+        let mut line = decode::line(&data)?;
+        let kind = decode::take(&mut line, "\0")?;
+        let peeled_kind = decode::take(&mut line, "\0")?;
+        let peeled = decode::take(&mut line, "\0")?;
+        if line.split_once("\0").ok_or(Error::InvalidData)?.0 != full.as_str() {
+            self.check_missing(&full)?;
+            return Err(Error::Git);
+        }
+        let raw = publish::direct(line, &full, self.width).ok_or(Error::InvalidData)?.to_string();
+        let commit = match referent(&raw, kind, peeled_kind, peeled, self.width)? {
+            Referent::Commit(id) => Some(id),
+            Referent::Other => None,
+            Referent::Nested(id) => self.peel(&id)?,
+        };
+        Ok(TagSnapshot { raw, commit })
+    }
+
+    /// Newest creator date first, then by name. Tags without a date come last.
+    pub fn newest_tags(&self, limits: InspectionLimits) -> Result<Page<TagSummary>, Error> {
+        limits.check()?;
+        let count = format!("--count={}", limits.rows + 1);
+        let data = self.git(&["for-each-ref", "--sort=refname", "--sort=-creatordate", &count, TAG_SUMMARY,
+            "refs/tags/"], limits.bytes)?;
+        let (mut tags, nested) = summaries(&data, self.width, limits.rows + 1)?;
+        if !nested.is_empty() {
+            let mut names = String::new();
+            for (_, id) in &nested {
+                names.push_str(id);
+                names.push_str("^{}\n");
+            }
+            let targets = self.object_kinds(&names, nested.len())?;
+            for ((index, _), (id, kind)) in nested.into_iter().zip(targets) {
+                match kind.as_str() {
+                    "commit" => tags[index].commit = Some(id),
+                    "tree" | "blob" => {}
+                    _ => return Err(Error::InvalidData),
+                }
+            }
+        }
+        Ok(Page::first(tags, limits.rows))
+    }
+
+    /// In caller order, find the first selected direct ref whose captured
+    /// commit contains the requested commit. Do not silently widen the set.
+    pub fn witness<'a>(&self, oid: &str, visible: &[Target<'a>]) -> Result<Option<Witness<'a>>, Error> {
+        if visible.len() > MAX_VISIBLE_REFS { return Err(Error::Limit); }
+        let mut names = Vec::new();
+        for target in visible {
+            let full = target.full()?;
+            if names.contains(&full) { return Err(Error::InvalidInput); }
+            names.push(full);
+        }
+        let id = self.verify_commit(oid)?;
+        for (index, full) in names.iter().enumerate() {
+            let expected = match self.direct_id(full)? {
+                Some(value) => value,
+                None => continue,
+            };
+            let target = visible[index];
+            let commit = match target {
+                Target::Branch(_) => self.verify_commit(&expected)?,
+                Target::Tag(_) => match self.peel(&expected)? {
+                    Some(value) => value,
+                    None => continue,
+                },
+            };
+            if id == commit || self.ancestor_pair(&id, &commit)? {
+                return Ok(Some(Witness { target, expected }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn guard_name(&self, name: &str, guard: Guard<'_>) -> Result<String, WriteError> {
+        let source = guard.target.full()?;
+        if source.as_str() == name || !validate::oid(guard.expected, self.width) {
+            return Err(Error::InvalidInput.into());
+        }
+        self.expect_ref(&source, Some(guard.expected))?;
+        Ok(source)
+    }
+
+    pub fn create_ref_guarded(&self, target: Target<'_>, at: &str, guard: Guard<'_>, who: Signature<'_>)
+        -> Result<(), WriteError> {
+        who.check()?;
+        let name = target.full()?;
+        let commit = self.verify_commit(at)?;
+        let source = self.guard_name(&name, guard)?;
+        self.expect_ref(&name, None)?;
+        self.publish_reviewed(&name, None, Some(&commit), Some((&source, guard.expected)), who)
+    }
+
+    pub fn delete_ref_guarded(&self, target: Target<'_>, expected: &str, survivor: Guard<'_>, who: Signature<'_>)
+        -> Result<(), WriteError> {
+        who.check()?;
+        let name = target.full()?;
+        if !validate::oid(expected, self.width) { return Err(Error::InvalidInput.into()); }
+        let source = self.guard_name(&name, survivor)?;
+        self.expect_ref(&name, Some(expected))?;
+        self.publish_reviewed(&name, Some(expected), None, Some((&source, survivor.expected)), who)
+    }
+}

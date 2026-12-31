@@ -1,0 +1,129 @@
+#![dialect(Rust)]
+
+//! A single-scheme gate and a standalone Basic extractor. The application owns
+//! the verifier, authenticated principal type and authorization decisions.
+
+mod parse;
+#[cfg(test)]
+mod tests;
+
+use fang::{ApplicationError, Request, RequestValues, Response, Status};
+use std::any::Any;
+
+pub const MAX_TOKEN_BYTES: usize = 1024;
+pub const MAX_USER_BYTES: usize = 128;
+pub const MAX_PASSWORD_BYTES: usize = 256;
+pub const BASIC_BYTES: usize = MAX_USER_BYTES + 1 + MAX_PASSWORD_BYTES;
+pub const GIT_BASIC_BYTES: usize = 96;
+
+/// Both profiles use canonical Base64 and the same printable ASCII subset.
+#[derive(Clone, Copy)]
+pub enum BasicProfile {
+    /// Up to eight spaces, 516 encoded bytes and 385 decoded bytes.
+    Application,
+    /// One space, 128 encoded bytes and 96 decoded bytes.
+    Git,
+}
+
+/// A redacted parsing result. The application chooses status and challenge.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BasicError { Missing, Repeated, Malformed, ScratchTooSmall }
+
+/// Pass the username and password to one synchronous decision. The decoded
+/// slices cannot be returned. Clear the profile-sized prefix on every normal
+/// return, including a partial decode or an application rejection. Callers
+/// requiring an approved erasure primitive can apply it to their own buffer.
+pub fn with_basic<T, F: FnOnce(&[u8], &[u8]) -> T>(
+    request: &Request, profile: BasicProfile, scratch: &mut [u8], check: F,
+) -> Result<T, BasicError> {
+    let limit = match profile {
+        BasicProfile::Application => BASIC_BYTES,
+        BasicProfile::Git => GIT_BASIC_BYTES,
+    };
+    let answer = match request.unique_header(b"Authorization") {
+        Err(_) => Err(BasicError::Repeated),
+        Ok(None) => Err(BasicError::Missing),
+        Ok(Some(_)) if scratch.len() < limit => Err(BasicError::ScratchTooSmall),
+        Ok(Some(field)) => match parse::basic(field, profile, &mut scratch[..limit]) {
+            Some((username, password)) => Ok(check(username, password)),
+            None => Err(BasicError::Malformed),
+        },
+    };
+    let used = scratch.len().min(limit);
+    for byte in &mut scratch[..used] { *byte = 0; }
+    answer
+}
+
+#[derive(Clone, Copy)]
+pub enum Scheme { Bearer, Basic }
+
+/// Valid only for the check. No Debug or Display implementation.
+pub enum Credentials<'a> {
+    Bearer(&'a [u8]),
+    Basic { username: &'a [u8], password: &'a [u8] },
+}
+
+/// The verifier could not make a decision. No diagnostics cross the boundary.
+pub struct Unavailable;
+
+// Give the request slot a concrete private type. The principal itself is
+// checked with the same Any operation used by RequestValues.
+struct Verified(Box<dyn Any>);
+
+fn challenge(scheme: Scheme) -> Result<Option<Response>, ApplicationError> {
+    let value: &[u8] = match scheme {
+        Scheme::Bearer => b"Bearer realm=\"application\"",
+        Scheme::Basic => b"Basic realm=\"application\"",
+    };
+    let mut response = Response::new(Status::Unauthorized, Vec::new()).ok_or(ApplicationError::Internal)?;
+    response.add_header(b"WWW-Authenticate", value).map_err(|_| ApplicationError::Internal)?;
+    Ok(Some(response))
+}
+
+/// Return this result directly from a pre-handler. Only a successful check
+/// and successful insertion of the owned identity allow dispatch.
+pub fn authenticate<I, F>(request: &Request, values: &mut RequestValues, scheme: Scheme, check: F)
+    -> Result<Option<Response>, ApplicationError>
+where I: Any + Drop + 'static, F: Fn(Credentials<'_>) -> Result<Option<I>, Unavailable> {
+    if values.get::<Verified>().is_some() { return Err(ApplicationError::Internal); }
+    let decision = match scheme {
+        Scheme::Bearer => {
+            let Ok(Some(field)) = request.unique_header(b"Authorization") else { return challenge(scheme); };
+            let Some(token) = parse::bearer(field) else { return challenge(scheme); };
+            check(Credentials::Bearer(token))
+        }
+        Scheme::Basic => {
+            let mut scratch = [0; BASIC_BYTES];
+            match with_basic(request, BasicProfile::Application, &mut scratch, |username, password| {
+                check(Credentials::Basic { username, password })
+            }) {
+                Ok(result) => result,
+                Err(_) => return challenge(scheme),
+            }
+        }
+    };
+    match decision {
+        Ok(Some(principal)) => {
+            let owned: Box<dyn Any> = Box::new(principal);
+            values.insert(Verified(owned)).map_err(|_| ApplicationError::Internal)?;
+            Ok(None)
+        }
+        Ok(None) => challenge(scheme),
+        Err(_) => Err(ApplicationError::ServiceUnavailable),
+    }
+}
+
+/// A missing gate or mismatched principal type is an application error.
+/// Other middleware storing an ordinary I cannot impersonate the private slot.
+pub fn identity<I: Any + Drop + 'static>(values: &RequestValues) -> Result<&I, ApplicationError> {
+    let verified = values.get::<Verified>().ok_or(ApplicationError::Internal)?;
+    verified.0.downcast_ref::<I>().ok_or(ApplicationError::Internal)
+}
+
+/// Check a role or resource predicate on the authenticated principal.
+pub fn require<'a, I: Any + Drop + 'static>(values: &'a RequestValues, allows: fn(&I) -> bool)
+    -> Result<&'a I, ApplicationError> {
+    let principal = identity::<I>(values)?;
+    if !allows(principal) { return Err(ApplicationError::Forbidden); }
+    Ok(principal)
+}

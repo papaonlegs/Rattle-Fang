@@ -1,0 +1,197 @@
+#![dialect(Rust)]
+
+//! A single service's explicitly refreshed numerical endpoint cache.
+//! The application supplies trusted answers and monotonic milliseconds.
+mod time;
+#[cfg(test)]
+mod tests;
+
+use fang_discovery::{Endpoint, Health, StaticEndpoints, MAX_ENDPOINTS};
+
+pub const MAX_TTL_MS: u64 = 86_400_000;
+pub const MAX_STALE_MS: u64 = 300_000;
+pub const MAX_REFRESH_MS: u64 = 60_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    Configuration,
+    ClockRollback,
+    Overflow,
+    Superseded,
+    TooManyRecords,
+    InvalidTtl,
+    Expired,
+    Unapproved,
+    Duplicate,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Freshness {
+    Empty,
+    Fresh,
+    Stale,
+    Expired,
+}
+
+#[derive(Clone, Copy)]
+pub struct Record {
+    pub endpoint: Endpoint,
+    pub ttl_ms: u64,
+}
+
+/// Opaque revision scoped to the issuing Cache. Route reports to that same owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Generation(u64);
+
+/// The latest started lookup supersedes incomplete earlier lookups.
+/// Losing a ticket never blocks a subsequent refresh.
+pub struct Refresh {
+    generation: Generation,
+    started_ms: u64,
+}
+
+pub struct Selection {
+    pub endpoint: Endpoint,
+    pub generation: Generation,
+    pub freshness: Freshness,
+}
+
+struct Snapshot {
+    members: StaticEndpoints,
+    generation: Generation,
+    expires_ms: u64,
+    cutoff_ms: u64,
+    failed: bool,
+}
+
+impl Snapshot {
+    fn freshness(&self, now_ms: u64) -> Freshness {
+        if self.members.is_empty() { return Freshness::Empty; }
+        if now_ms < self.expires_ms { return Freshness::Fresh; }
+        if time::stale_allowed(self.failed, now_ms, self.expires_ms, self.cutoff_ms) {
+            Freshness::Stale
+        } else {
+            Freshness::Expired
+        }
+    }
+}
+
+pub struct Cache {
+    approved: Vec<Endpoint>,
+    stale_ms: u64,
+    last_ms: u64,
+    serial: u64,
+    pending: Option<(Generation, u64)>,
+    current: Snapshot,
+}
+
+impl Cache {
+    /// An exact operator-approved set for one service. Zero disables stale use.
+    pub fn new(approved: &[Endpoint], stale_ms: u64) -> Result<Self, Error> {
+        if approved.is_empty() || approved.len() > MAX_ENDPOINTS as usize || stale_ms > MAX_STALE_MS {
+            return Err(Error::Configuration);
+        }
+        let capacity = approved.len() as u32;
+        let mut unique = StaticEndpoints::new(capacity).ok_or(Error::Configuration)?;
+        for endpoint in approved {
+            unique.insert(*endpoint).map_err(|_| Error::Duplicate)?;
+        }
+        Ok(Self {
+            approved: approved.to_vec(), stale_ms, last_ms: 0, serial: 0, pending: None,
+            current: Snapshot {
+                members: StaticEndpoints::new(capacity).ok_or(Error::Configuration)?,
+                generation: Generation(0), expires_ms: 0, cutoff_ms: 0, failed: false,
+            },
+        })
+    }
+
+    fn tick(&mut self, now_ms: u64) -> Result<(), Error> {
+        if now_ms < self.last_ms { return Err(Error::ClockRollback); }
+        self.last_ms = now_ms;
+        Ok(())
+    }
+
+    /// Take the ticket out of the cache before performing asynchronous lookup.
+    pub fn begin(&mut self, now_ms: u64) -> Result<Refresh, Error> {
+        self.tick(now_ms)?;
+        self.serial = self.serial.checked_add(1).ok_or(Error::Overflow)?;
+        let generation = Generation(self.serial);
+        self.pending = Some((generation, now_ms));
+        Ok(Refresh { generation, started_ms: now_ms })
+    }
+
+    fn finish(&mut self, refresh: &Refresh, now_ms: u64) -> Result<(), Error> {
+        if self.pending != Some((refresh.generation, refresh.started_ms)) { return Err(Error::Superseded); }
+        self.pending = None;
+        self.tick(now_ms)
+    }
+
+    /// Report a transport failure explicitly. Repeated failures do not move
+    /// either deadline. An invalid or unauthorized answer is never a failure grant.
+    pub fn failed(&mut self, refresh: Refresh, now_ms: u64) -> Result<(), Error> {
+        self.finish(&refresh, now_ms)?;
+        self.current.failed = true;
+        Ok(())
+    }
+
+    fn approved(&self, endpoint: Endpoint) -> bool {
+        self.approved.iter().any(|entry| {
+            entry.identifier() == endpoint.identifier() && entry.address() == endpoint.address() &&
+                entry.port() == endpoint.port()
+        })
+    }
+
+    /// Atomically install an entire trusted answer. Empty success withdraws
+    /// all members. Every installed member needs a new health observation.
+    pub fn publish(&mut self, refresh: Refresh, now_ms: u64, records: &[Record])
+        -> Result<Generation, Error> {
+        self.finish(&refresh, now_ms)?;
+        self.current.failed = false;
+        if now_ms - refresh.started_ms >= MAX_REFRESH_MS { return Err(Error::Expired); }
+        if records.len() > self.approved.len() { return Err(Error::TooManyRecords); }
+        let mut members = StaticEndpoints::new(self.approved.len() as u32)
+            .ok_or(Error::Configuration)?;
+        let mut ttl_ms = MAX_TTL_MS;
+        for record in records {
+            if record.ttl_ms == 0 || record.ttl_ms > MAX_TTL_MS { return Err(Error::InvalidTtl); }
+            if !self.approved(record.endpoint) { return Err(Error::Unapproved); }
+            members.insert(record.endpoint).map_err(|_| Error::Duplicate)?;
+            ttl_ms = ttl_ms.min(record.ttl_ms);
+        }
+        let expires_ms = if records.is_empty() { now_ms } else {
+            time::deadline(refresh.started_ms, ttl_ms).ok_or(Error::Overflow)?
+        };
+        if !records.is_empty() && expires_ms <= now_ms { return Err(Error::Expired); }
+        let cutoff_ms = if records.is_empty() { now_ms } else {
+            time::deadline(expires_ms, self.stale_ms).ok_or(Error::Overflow)?
+        };
+        self.current = Snapshot {
+            members, generation: refresh.generation, expires_ms, cutoff_ms, failed: false,
+        };
+        Ok(refresh.generation)
+    }
+
+    /// Reject late observations, including a previous occurrence of the same ID.
+    pub fn set_health(&mut self, generation: Generation, id: u64, health: Health) -> bool {
+        self.current.generation == generation && self.current.members.set_health(id, health)
+    }
+
+    pub fn expires_ms(&self) -> Option<u64> {
+        if self.current.members.is_empty() { None } else { Some(self.current.expires_ms) }
+    }
+
+    pub fn freshness(&mut self, now_ms: u64) -> Result<Freshness, Error> {
+        self.tick(now_ms)?;
+        Ok(self.current.freshness(now_ms))
+    }
+
+    /// A local bounded scan. Selection never starts a lookup or a connection.
+    pub fn select(&mut self, now_ms: u64) -> Result<Option<Selection>, Error> {
+        let freshness = self.freshness(now_ms)?;
+        if freshness == Freshness::Expired || freshness == Freshness::Empty {
+            return Ok(None);
+        }
+        let Some(endpoint) = self.current.members.select() else { return Ok(None); };
+        Ok(Some(Selection { endpoint, generation: self.current.generation, freshness }))
+    }
+}

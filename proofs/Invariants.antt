@@ -5,7 +5,7 @@ from Prim.Native.Nat use ◌+◌, ◌-◌, ◌^◌, ◌<◌, ◌≤◌
 from Rattle.fang.crate.given use content_length-decode-given, context-slots-place-given,
     cors-field_list-impl-FieldList-contains_all-given, cors-field_list-impl-FieldList-contains_members-given,
     cors-lists-member_length-given, hpack_context-impl-Table-evict_to-given,
-    html-escaping-escape-given, input_error-report-several-given, mime-lookup-last_extension-given,
+    html-escaping-escape-given, input_error-report-several-given, json_scan-plain_end-given, mime-lookup-last_extension-given,
     protocol-head_lines-impl-Lines-run-given, protocol-unsigned-parse_u64-given, protocol-whitespace-trim_ows-given,
     text_input-values-all-given, text_input-values-optional-given, trusted_proxies-policy-last_entry-given,
     trusted_proxies-policy-impl-Networks-client_ip-given, trusted_proxies-policy-impl-Networks-contains-given
@@ -20,6 +20,7 @@ from Rattle.fang.specs.Cors use member_length, members, permits, permits_all
 from Rattle.fang.specs.HeadLines use plain
 from Rattle.fang.specs.Html use escaped
 from Rattle.fang.specs.InputErrors use only_rules
+from Rattle.fang.specs.JsonStrings use plain_run
 from Rattle.fang.specs.Mime use last_extension
 from Rattle.fang.specs.TextInput use all, found_first, values
 from Rattle.fang.specs.TrustedProxies use Ip, Selects, commaless, hops, trusts, unread
@@ -90,6 +91,14 @@ abbrev pub html-escaping-escape {𝓁} : html-escaping-escape-given {𝓁, _}
 html-escaping-escape = record {
   loop-byte = λ now.
       (now.out ++ escaped now.byte-iterator ≡ escaped now.bytes.now) × (length now.out ≤ now.cap);
+}
+
+-- The bytes passed so far, then the run from here, are the run from the start.
+abbrev pub json_scan-plain_end {𝓁} : json_scan-plain_end-given {𝓁, _}
+json_scan-plain_end = record {
+  loop-at = λ now.
+      now.at + plain_run (drop now.at now.bytes.now) ≡ now.from + plain_run (drop now.from now.bytes.now);
+  loop-at-measure = λ now. length now.bytes - now.at;
 }
 
 -- No dot is at `start` or after it.

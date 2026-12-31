@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "policy": "Exact source pins from f70b6f570f7e798e04aa18d544b4a60d7c736b43 with fang-postgres and fang-tls-openssl updated to 553336e5154ebbeecfcc51225a39e95b9e5cbbf0 for #663. Any source change requires independent repin.",
+  "policy": "Exact source pins from f70b6f570f7e798e04aa18d544b4a60d7c736b43 with fang-tls-openssl updated to 553336e5154ebbeecfcc51225a39e95b9e5cbbf0, fang-postgres to 836bf97f6da49b5ce0d194f046859406c8d29f1d and the public key verifier to blob 9101c87aec79b72d116b9f8c1618d144161a0c9c. Any source change requires independent repin.",
   "rows": [
     {
       "path": "packages/fang-api-auth/.bazelrc",
@@ -135,7 +135,7 @@
     {
       "path": "packages/fang-openssl-backend/provenance/verify-source.sh",
       "mode": "100755",
-      "sha": "a7302e65a9c0a74a45aa9922073944c65dda290d"
+      "sha": "9101c87aec79b72d116b9f8c1618d144161a0c9c"
     },
     {
       "path": "packages/fang-openssl-backend/source_repository.bzl",
@@ -150,7 +150,7 @@
     {
       "path": "packages/fang-postgres/BUILD.bazel",
       "mode": "100644",
-      "sha": "a8b1989df8903c45f4158f985e112240767f8492"
+      "sha": "0b560fda9c114cac8800abbe30330e4f95e36986"
     },
     {
       "path": "packages/fang-postgres/MODULE.bazel",
@@ -190,22 +190,27 @@
     {
       "path": "packages/fang-postgres/src/lib.rt",
       "mode": "100644",
-      "sha": "8b7e7f9c9bef0a5fe306fac633150a4fbd2601bf"
+      "sha": "bbcb7f9facd4b63b7d38297e7ae4ace9fd5c373d"
     },
     {
       "path": "packages/fang-postgres/src/pool.rt",
       "mode": "100644",
-      "sha": "04368e51a40e7586b1eb132edb033cef230f02a1"
+      "sha": "acf5083b4845bd73a106009080863dd07047fe54"
     },
     {
       "path": "packages/fang-postgres/src/protocol.rt",
       "mode": "100644",
-      "sha": "f06b8484c5e410efda329d63a5e58b759772db81"
+      "sha": "bb6318f821d0d67815a3ff99635514a570f8e986"
     },
     {
       "path": "packages/fang-postgres/src/slots.rt",
       "mode": "100644",
       "sha": "8ef85a1b7d6590ae61caaf1f0f26a124d1f1ae00"
+    },
+    {
+      "path": "packages/fang-postgres/src/transaction.rt",
+      "mode": "100644",
+      "sha": "ccc5a22d5788e01feade7ed5ffb2aff3670e307e"
     },
     {
       "path": "packages/fang-postgres/src/wire.rt",

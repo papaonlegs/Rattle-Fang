@@ -1,0 +1,132 @@
+#![dialect(Rust)]
+
+//! Synchronous application diagnostics for an explicitly selected writer.
+use std::io::{self, Write};
+
+mod policy;
+mod render;
+#[cfg(test)]
+mod tests;
+
+pub const MAX_LABEL_BYTES: usize = 32;
+pub const MAX_CAUSES: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Level { Trace, Debug, Info, Warn, Error }
+
+impl Level {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Trace => "TRACE",
+            Self::Debug => "DEBUG",
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Format { Text, Json }
+
+/// A reviewed application catalog symbol. Syntax validation does not detect secrets.
+#[derive(Clone, Copy)]
+pub struct Label(&'static str);
+
+impl Label {
+    pub fn new(symbol: &'static str) -> Option<Self> {
+        if symbol.is_empty() || symbol.len() > MAX_LABEL_BYTES { return None; }
+        for (index, byte) in symbol.bytes().enumerate() {
+            if !policy::symbol_byte(byte, index == 0) { return None; }
+        }
+        Some(Self(symbol))
+    }
+}
+
+/// A caller-supplied logical module and one-based source line.
+#[derive(Clone, Copy)]
+pub struct Source {
+    module: Label,
+    line: u32,
+}
+
+impl Source {
+    pub fn new(module: Label, line: u32) -> Option<Self> {
+        if line == 0 { None } else { Some(Self { module, line }) }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Cause {
+    code: Label,
+    source: Option<Source>,
+}
+
+pub struct Event {
+    level: Level,
+    timestamp_ms: u64,
+    code: Label,
+    /// Application-approved, non-secret correlation values.
+    pub request_id: Option<u64>,
+    pub trace_id: Option<[u8; 16]>,
+    pub attempt: Option<u32>,
+    pub elapsed_ms: Option<u64>,
+    pub retryable: Option<bool>,
+    pub source: Option<Source>,
+    causes: [Option<Cause>; MAX_CAUSES],
+}
+
+impl Event {
+    /// timestamp_ms is Unix epoch milliseconds from the caller's clock.
+    pub fn new(level: Level, timestamp_ms: u64, code: Label) -> Self {
+        Self {
+            level, timestamp_ms, code, request_id: None, trace_id: None,
+            attempt: None, elapsed_ms: None, retryable: None, source: None,
+            causes: [None; MAX_CAUSES],
+        }
+    }
+
+    /// Append the next inner cause. A full chain stays unchanged on refusal.
+    pub fn push_cause(&mut self, code: Label, source: Option<Source>) -> bool {
+        for slot in &mut self.causes {
+            if slot.is_none() {
+                *slot = Some(Cause { code, source });
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub struct Logger<W: Write> {
+    writer: W,
+    minimum: Option<Level>,
+    format: Format,
+}
+
+impl<W: Write> Logger<W> {
+    pub fn new(writer: W, minimum: Option<Level>, format: Format) -> Self {
+        Self { writer, minimum, format }
+    }
+
+    /// Check before constructing an event when collecting its fields costs work.
+    pub fn enabled(&self, level: Level) -> bool {
+        match self.minimum {
+            Some(minimum) => (level as u8) >= (minimum as u8),
+            None => false,
+        }
+    }
+
+    /// Return Ok(false) when filtered. Write failures may leave an incomplete line.
+    pub fn log(&mut self, event: &Event) -> io::Result<bool> {
+        if !self.enabled(event.level) { return Ok(false); }
+        let line = render::line(self.format, event);
+        self.writer.write_all(line.as_bytes())?;
+        Ok(true)
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> { self.writer.flush() }
+
+    /// Return the writer without requesting a flush.
+    pub fn into_inner(self) -> W { self.writer }
+}

@@ -50,7 +50,7 @@ DEPENDENCIES = {
     "fang_tls_openssl": (("core","std"), ("crypto","ffi","lib"), (), (), False),
     "fang_crypto": (("core","fang_tls_openssl","std"), ("lib","policy"), (), ("Lib",), False),
     "fang_api_auth": (("core","fang_crypto","fang_tls_openssl","std"), ("lib","policy","tests"), ("Lib",), ("Lib",), False),
-    "fang_postgres": (("core","std"), ("accounting","connection","dml","lib","pool","protocol","slots","wire"),
+    "fang_postgres": (("core","std"), ("accounting","connection","dml","lib","pool","protocol","slots","transaction","wire"),
                       ("Lib",), ("Invariants","Lib"), True),
 }
 TEST_NAMES = tuple("fang_session_store::tests::"+name for name in (
@@ -1207,6 +1207,9 @@ def controls(value,mode,baseline):
     check("typing-transitive-layout",lib+".typing",inputs(remove=(tls+".contracts.layouts",)),IN)
     check("store-proof",lib+".theorem",drop("--antt","Lib.antt="+source+"proofs/Lib.antt",(source+"proofs/Lib.antt",)),CMD)
     rtc=d+"/"+RATTLE+"/library/std/std.rtc"
+    for suffix in (".rti",".rtb",".contracts",".theorem"):
+        check("pg-transaction-source-"+suffix,pg+suffix,
+              inputs(remove=("external/fang_postgres+/src/transaction.rt",)),IN)
     check("pg-consteval",pg+".contracts",drop("--codegen-interface",rtc,(rtc,)),CMD)
     for name,role,flag,word,path in (
         ("pg-spec",pg+".contracts","--antt","Lib.antt","external/fang_postgres+/specs/Lib.antt"),
@@ -1290,7 +1293,7 @@ def controls(value,mode,baseline):
     for field in ("actions","depSetOfFiles","artifacts","pathFragments","targets"):
         equivalent[field].reverse()
     require(checked(equivalent,mode)==baseline,"equivalent graph record order changed admission")
-    require(len(result)==len(set(result))==(158 if mode=="native" else 141),"wrong actual graph control inventory")
+    require(len(result)==len(set(result))==(162 if mode=="native" else 145),"wrong actual graph control inventory")
     return result
 
 def negative_controls(value,name,accepted):

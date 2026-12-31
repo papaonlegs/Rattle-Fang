@@ -1,0 +1,208 @@
+#![dialect(Rust)]
+
+//! A closed scalar schema and fixed precedence for caller-supplied sources.
+use crate::{Config, Entry, Error as ParseError, MAX_ENTRIES, MAX_INPUT_BYTES, Value, bounds, layers};
+use std::io;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind { Text, Boolean, Integer }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source { Schema, Defaults, File, Environment, Explicit, Secret }
+
+/// No supplied key, name, path, byte, callback error or source value is retained.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    Invalid(Source, ParseError),
+    UnknownKey(Source),
+    WrongType(Source),
+    InvalidMapping,
+    InvalidPath,
+    SecretBuffer,
+    SecretRead,
+    Merge(layers::MergeError),
+}
+
+/// Include any delimiter after the prefix. Each underscore in a schema key
+/// becomes one separator in the uppercase environment name.
+#[derive(Clone, Copy)]
+pub struct EnvNames<'a> {
+    pub prefix: &'a str,
+    pub separator: &'a str,
+}
+
+impl<'a> EnvNames<'a> {
+    fn valid(&self) -> bool {
+        let prefix = self.prefix.as_bytes();
+        bounds::key_bytes(prefix.len()) && prefix[0].is_ascii_uppercase()
+            && prefix.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+            && bounds::separator_bytes(self.separator.len())
+            && self.separator.as_bytes().iter().all(|b| b"_.-".contains(b))
+    }
+
+    fn matches(&self, key: &str, mut suffix: &[u8]) -> bool {
+        for &byte in key.as_bytes() {
+            if byte == b'_' {
+                if !suffix.starts_with(self.separator.as_bytes()) { return false; }
+                suffix = &suffix[self.separator.len()..];
+            } else {
+                let upper = if crate::lower(byte) { b'A' + (byte - b'a') } else { byte };
+                if suffix.first() != Some(&upper) { return false; }
+                suffix = &suffix[1..];
+            }
+        }
+        suffix.is_empty()
+    }
+}
+
+fn schema_keys(schema: &[(&str, Kind)]) -> Result<(), Error> {
+    if schema.len() > MAX_ENTRIES { return Err(Error::Invalid(Source::Schema, ParseError::EntryLimit)); }
+    for (index, &(key, _)) in schema.iter().enumerate() {
+        let bytes = key.as_bytes();
+        if !bounds::key_bytes(bytes.len()) { return Err(Error::Invalid(Source::Schema, ParseError::KeyLimit)); }
+        if !crate::lower(bytes[0]) || !bytes.iter().all(|b| crate::key_tail(*b)) {
+            return Err(Error::Invalid(Source::Schema, ParseError::InvalidKey));
+        }
+        for &(earlier, _) in &schema[..index] {
+            if earlier == key { return Err(Error::Invalid(Source::Schema, ParseError::DuplicateKey)); }
+        }
+    }
+    Ok(())
+}
+
+fn declared<'a>(schema: &[(&'a str, Kind)], key: &str, source: Source)
+    -> Result<(&'a str, Kind), Error> {
+    for &(name, kind) in schema {
+        if key == name { return Ok((name, kind)); }
+    }
+    Err(Error::UnknownKey(source))
+}
+
+fn text(bytes: &[u8]) -> Result<&str, ParseError> {
+    if !bounds::text_bytes(bytes.len()) { return Err(ParseError::TextLimit); }
+    let raw = std::str::from_utf8(bytes).map_err(|_| ParseError::Utf8)?;
+    if bytes.iter().any(|b| *b < 32 || *b == 127) { return Err(ParseError::Syntax); }
+    Ok(raw)
+}
+
+fn convert(kind: Kind, bytes: &[u8]) -> Result<Value<'_>, ParseError> {
+    match kind {
+        Kind::Text => Ok(Value::Text(text(bytes)?)),
+        Kind::Integer => Ok(Value::Integer(crate::integer(bytes)?)),
+        Kind::Boolean => match bytes {
+            b"true" => Ok(Value::Boolean(true)),
+            b"false" => Ok(Value::Boolean(false)),
+            _ => Err(ParseError::UnsupportedValue),
+        }
+    }
+}
+
+fn validate(schema: &[(&str, Kind)], parsed: &Config<'_>, source: Source) -> Result<(), Error> {
+    for entry in parsed.entries() {
+        let (_, wanted) = declared(schema, entry.key(), source)?;
+        let actual = match entry.value() {
+            Value::Text(_) => Kind::Text,
+            Value::Integer(_) => Kind::Integer,
+            Value::Boolean(_) => Kind::Boolean,
+        };
+        if actual != wanted { return Err(Error::WrongType(source)); }
+    }
+    Ok(())
+}
+
+fn charge(left: &mut usize, bytes: usize, source: Source) -> Result<(), Error> {
+    if bytes > *left { return Err(Error::Invalid(source, ParseError::InputLimit)); }
+    *left -= bytes;
+    Ok(())
+}
+
+fn insert<'a>(out: &mut Config<'a>, key: &'a str, value: Value<'a>, source: Source)
+    -> Result<(), Error> {
+    if out.get(key).is_some() { return Err(Error::Invalid(source, ParseError::DuplicateKey)); }
+    out.entries.push(Entry { key, value });
+    Ok(())
+}
+
+fn environment<'a>(schema: &[(&'a str, Kind)], names: EnvNames<'_>, pairs: &[(&str, &'a [u8])])
+    -> Result<Config<'a>, Error> {
+    let source = Source::Environment;
+    if !names.valid() { return Err(Error::InvalidMapping); }
+    if pairs.len() > MAX_ENTRIES { return Err(Error::Invalid(source, ParseError::EntryLimit)); }
+    let mut left = MAX_INPUT_BYTES;
+    let mut out = Config { entries: Vec::new() };
+    for &(name, raw) in pairs {
+        charge(&mut left, name.len(), source)?;
+        charge(&mut left, raw.len(), source)?;
+        if !name.starts_with(names.prefix) { continue; }
+        let suffix = &name.as_bytes()[names.prefix.len()..];
+        let mut field = None;
+        for &(key, kind) in schema {
+            if names.matches(key, suffix) {
+                field = Some((key, kind));
+                break;
+            }
+        }
+        let (key, kind) = field.ok_or(Error::UnknownKey(source))?;
+        let value = convert(kind, raw).map_err(|err| Error::Invalid(source, err))?;
+        insert(&mut out, key, value, source)?;
+    }
+    Ok(out)
+}
+
+fn overrides<'a>(schema: &[(&'a str, Kind)], values: &[(&str, Value<'a>)])
+    -> Result<Config<'a>, Error> {
+    let source = Source::Explicit;
+    if values.len() > MAX_ENTRIES { return Err(Error::Invalid(source, ParseError::EntryLimit)); }
+    let mut left = MAX_INPUT_BYTES;
+    let mut out = Config { entries: Vec::new() };
+    for &(key, value) in values {
+        charge(&mut left, key.len(), source)?;
+        let (name, _) = declared(schema, key, source)?;
+        let bytes = match value {
+            Value::Text(raw) => {
+                text(raw.as_bytes()).map_err(|err| Error::Invalid(source, err))?;
+                raw.len()
+            }
+            Value::Integer(number) => {
+                if number < 0 { return Err(Error::Invalid(source, ParseError::IntegerRange)); }
+                8
+            }
+            Value::Boolean(_) => 1,
+        };
+        charge(&mut left, bytes, source)?;
+        insert(&mut out, name, value, source)?;
+    }
+    validate(schema, &out, source)?;
+    Ok(out)
+}
+
+/// All schema keys are optional. A later source cannot hide an invalid earlier one.
+/// The result borrows schema keys, parsed input bytes and supplied winning text.
+pub fn resolve<'a>(schema: &[(&'a str, Kind)], defaults: &Config<'a>, file: &Config<'a>,
+    names: EnvNames<'_>, variables: &[(&str, &'a [u8])], explicit: &[(&str, Value<'a>)])
+    -> Result<Config<'a>, Error> {
+    schema_keys(schema)?;
+    validate(schema, defaults, Source::Defaults)?;
+    validate(schema, file, Source::File)?;
+    let env = environment(schema, names, variables)?;
+    let last = overrides(schema, explicit)?;
+    layers::merge(&[defaults, file, &env, &last]).map_err(Error::Merge)
+}
+
+/// Explicit opt-in. The application opens an authorized file and fills the
+/// supplied slice until EOF or capacity, returning the total bytes read.
+/// The extra byte detects excess data. The caller owns and clears the buffer.
+pub fn secret_file<'a, F>(path: &str, cap: usize, buffer: &'a mut [u8], read: F)
+    -> Result<Value<'a>, Error>
+where F: FnOnce(&str, &mut [u8]) -> io::Result<usize> + Drop {
+    if !bounds::path_bytes(path.len()) || !path.starts_with('/')
+        || path.as_bytes().iter().any(|b| *b < 32 || *b == 127 || *b == b'\\')
+        || path[1..].split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Err(Error::InvalidPath);
+    }
+    if cap == 0 || !bounds::text_bytes(cap) || buffer.len() <= cap { return Err(Error::SecretBuffer); }
+    let count = read(path, &mut buffer[..cap + 1]).map_err(|_| Error::SecretRead)?;
+    if count > cap { return Err(Error::Invalid(Source::Secret, ParseError::TextLimit)); }
+    let raw = text(&buffer[..count]).map_err(|err| Error::Invalid(Source::Secret, err))?;
+    Ok(Value::Text(raw))
+}

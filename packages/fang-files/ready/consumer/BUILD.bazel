@@ -1,0 +1,30 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "transfers",
+    root = "main.rt",
+    srcs = ["main.rt", "sha256.rt", "storage.rt"],
+    deps = [
+        "@fang//:fang",
+        "@fang_files//:fang_files",
+        "@fang_files_linux//:fang_files_linux",
+        "@fang_files_ready//:fang_files_ready",
+        "@fang_https_openssl//:fang_https_openssl",
+        "@fang_resilience//:fang_resilience",
+        "@rattle//library/std",
+    ],
+    cc_deps = [],
+    axioms = [
+        "fang_files_linux::ffi::fang_files_close",
+        "fang_files_linux::ffi::fang_files_create",
+        "fang_files_linux::ffi::fang_files_publish",
+        "fang_files_linux::ffi::fang_files_read",
+        "fang_files_linux::ffi::fang_files_root",
+        "fang_files_linux::ffi::fang_files_seal",
+        "fang_files_linux::ffi::fang_files_snapshot",
+        "fang_files_linux::ffi::fang_files_write",
+        "fang_https_openssl::ffi::*",
+    ],
+    foreign_stack = 524288,
+    fallback = False,
+)

@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_auth",
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "auth_test",
+    crate = ":fang_auth",
+    fallback = False,
+)
+
+rattle_binary(
+    name = "roles",
+    root = "example/roles.rt",
+    srcs = ["example/roles.rt"],
+    deps = [":fang_auth", "@fang//:fang", "@rattle//library/std"],
+    proofs = [],
+    fallback = False,
+)

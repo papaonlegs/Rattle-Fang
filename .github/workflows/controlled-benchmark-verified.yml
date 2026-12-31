@@ -1,0 +1,308 @@
+name: Fang proof-strict controlled comparison
+
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Exact lowercase base commit
+        type: string
+        required: true
+      base_tree:
+        description: Independently reviewed exact base Git tree
+        type: string
+        required: true
+      head:
+        description: Exact lowercase candidate commit
+        type: string
+        required: true
+      head_tree:
+        description: Independently reviewed exact candidate Git tree
+        type: string
+        required: true
+      profile:
+        description: Separate controlled connection profile
+        type: choice
+        options:
+          - new-tcp
+          - keep-alive
+        default: new-tcp
+      measure:
+        description: Also measure after exact graph acceptance (default build evidence only)
+        type: boolean
+        default: false
+      approval:
+        description: Reviewed proof, kind, profile, actual approved images; A/B also two same-profile strict A/A proof and measurement artifact pairs (JSON)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  strict:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.label.name == 'benchmark-strict-build-evidence' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
+      BASE_TREE: ${{ inputs.base_tree }}
+      CANDIDATE: ${{ inputs.head || github.event.pull_request.head.sha }}
+      CANDIDATE_TREE: ${{ inputs.head_tree }}
+      CONTROLLED_PROFILE: ${{ inputs.profile || 'new-tcp' }}
+      CONTROLLED_PAIR_SOURCE: manual-dispatch
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require explicit immutable pair and profile
+        run: |
+          set -euo pipefail
+          for identity in "$BASE" "$CANDIDATE"; do
+            [[ "$identity" =~ ^[0-9a-f]{40}$ ]]
+          done
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            for identity in "$BASE_TREE" "$CANDIDATE_TREE"; do [[ "$identity" =~ ^[0-9a-f]{40}$ ]]; done
+          fi
+          test "$BASE" != "$CANDIDATE"
+          case "$CONTROLLED_PROFILE" in new-tcp|keep-alive) ;; *) exit 1 ;; esac
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Restrict the labeled same-repository request to exact build-only source paths
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = hvckfy/Rattle-Fang
+          git fetch --no-tags --depth=1 origin "$BASE"
+          git fetch --no-tags --depth=1 origin "$CANDIDATE"
+          git diff --name-only -z "$BASE" "$CANDIDATE" | python3 -I -c '
+          import sys
+          changed = set(sys.stdin.buffer.read().decode().rstrip("\0").split("\0"))
+          strict = {"benchmarks/strict_build_inputs.py", "benchmarks/strict_graph.py",
+                    "benchmarks/strict_logic_inventory.json", "benchmarks/strict_pair.py",
+                    "benchmarks/strict_admission.py", "benchmarks/test_strict_build_inputs.py",
+                    "benchmarks/test_strict_admission.py", "benchmarks/strict-controlled.md",
+                    ".github/workflows/controlled-benchmark-verified.yml"}
+          v4 = {".github/workflows/controlled-benchmark.yml", "benchmarks/controlled_tcp.py",
+                "benchmarks/test_new_tcp_controlled.py", "PLAN.md", "docs/GUARANTEES.md", "docs/benchmarks.md"}
+          if changed not in (strict, strict | v4):
+              raise SystemExit("unreviewed paths in labeled strict build-only PR")
+          '
+          printf 'BASE_TREE=%s\nCANDIDATE_TREE=%s\n' "$(git rev-parse "$BASE^{tree}")" \
+            "$(git rev-parse "$CANDIDATE^{tree}")" >> "$GITHUB_ENV"
+      - name: Verify the exact harness and unchanged workload inputs
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -I benchmarks/strict_build_inputs.py check-client --repo "$GITHUB_WORKSPACE" --revision "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/strict-proof" "$RUNNER_TEMP/controlled-bin" "$RUNNER_TEMP/controlled-output"
+          python3 -I benchmarks/strict_build_inputs.py --help
+          python3 -I benchmarks/strict_graph.py --help
+          python3 -I benchmarks/strict_pair.py --help
+          python3 -I benchmarks/strict_admission.py --help
+          python3 -I -m unittest discover -s benchmarks -p 'test_strict_build_inputs.py'
+          python3 -I -m unittest discover -s benchmarks -p 'test_strict_admission.py'
+          python3 -I -m unittest discover -s benchmarks -p 'test_[cr][ou]*.py'
+          bash scripts/test-rss-diagnostic.sh
+      - name: Verify unchanged opt-in new-TCP driver
+        if: env.CONTROLLED_PROFILE == 'new-tcp'
+        run: python3 -I -m unittest discover -s benchmarks -p 'test_new_tcp_controlled.py'
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Test and build the native HTTP/1 generator
+        run: |
+          bash benchmarks/client/build.sh "$RUNNER_TEMP/controlled-bin/client" 2>&1 | tee "$RUNNER_TEMP/controlled-output/client-build.log"
+      - name: Build and verify both exact proof-strict images
+        run: |
+          set -euo pipefail
+          harness="$GITHUB_WORKSPACE"
+          tree="$RUNNER_TEMP/revision"
+          scratch="$RUNNER_TEMP/strict-benchmarks"
+          proof="$RUNNER_TEMP/strict-proof"
+          bins="$RUNNER_TEMP/controlled-bin"
+          log="$RUNNER_TEMP/controlled-output/fang-build.log"
+          exec 3>&1
+          trap 'cat "$log" >&3' EXIT
+          {
+            git worktree add --detach "$tree" HEAD
+            for arm in base head; do
+              if [[ "$arm" == base ]]; then revision="$BASE"; expected_tree="$BASE_TREE"
+              else revision="$CANDIDATE"; expected_tree="$CANDIDATE_TREE"; fi
+              git fetch --no-tags --depth=1 origin "$revision"
+              git -C "$tree" checkout --detach "$revision"
+              target="$proof/$arm"
+              mkdir "$target"
+              python3 -I "$harness/benchmarks/strict_build_inputs.py" prepare \
+                --repo "$tree" --scratch "$scratch" --rattle "$RATTLE_WORKSPACE" \
+                --revision "$revision" --tree "$expected_tree" --evidence "$target/source.json"
+              cp "$tree/benchmarks/BUILD.bazel" "$target/original.BUILD.bazel"
+              cp "$tree/benchmarks/MODULE.bazel" "$target/original.MODULE.bazel"
+              cp "$tree/benchmarks/fang_server.rt" "$target/original.fang_server.rt"
+              cp "$scratch/BUILD.bazel" "$target/overlay.BUILD.bazel"
+              cp "$scratch/MODULE.bazel" "$target/overlay.MODULE.bazel"
+              cp "$scratch/fang_server.rt" "$target/overlay.fang_server.rt"
+              cp "$scratch/.bazelversion" "$target/overlay.bazelversion"
+              (
+                cd "$scratch"
+                test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+                test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+                startup=(--batch "--output_base=$RUNNER_TEMP/strict-bazel-$arm")
+                flags=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false)
+                download='--remote_download_regex=^bazel-out/[^/]+/bin/(fang_server([.]verdict)?|external/rattle[^/]*/rattle)$'
+                bazel "${startup[@]}" build "${flags[@]}" "$download" //:fang_server
+                bazel "${startup[@]}" cquery "${flags[@]}" --output=files //:fang_server > "$target/cquery.txt"
+                raw="$RUNNER_TEMP/strict-$arm-raw.json"
+                bazel "${startup[@]}" aquery "${flags[@]}" --output=jsonproto \
+                  --include_commandline=true --include_artifacts=true --include_param_files=true \
+                  'deps(//:fang_server)' > "$raw"
+                python3 -I "$harness/benchmarks/strict_graph.py" --graph "$raw" \
+                  --source "$target/source.json" --report "$target/graph.json" --projection "$target/projection.json"
+                exec_root="$(bazel "${startup[@]}" info "${flags[@]}" execution_root)"
+                python3 -I "$harness/benchmarks/strict_build_inputs.py" bind-images \
+                  --manifest "$target/source.json" --repo "$tree" --scratch "$scratch" \
+                  --rattle "$RATTLE_WORKSPACE" --exec-root "$exec_root" --graph-report "$target/graph.json" \
+                  --bin-dir "$bins" --evidence "$target/image.json"
+                rm -- "$raw"
+              )
+              # Only the owned scratch directory is removed, never either
+              # checked-out revision or any selected retained evidence.
+              test "$scratch" = "$RUNNER_TEMP/strict-benchmarks"
+              rm -rf -- "$scratch"
+            done
+            python3 -I "$harness/benchmarks/strict_pair.py" \
+              --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --harness "$GITHUB_SHA" \
+              --harness-tree "$(git rev-parse HEAD^{tree})" --base "$BASE" --base-tree "$BASE_TREE" \
+              --head "$CANDIDATE" --head-tree "$CANDIDATE_TREE" --profile "$CONTROLLED_PROFILE" \
+              --proof-dir "$proof" --bin-dir "$bins"
+            sha256sum "$bins/$BASE" "$bins/$CANDIDATE" "$bins/client"
+          } > "$log" 2>&1
+      - name: Retain both actual images and exact strict proof companion before any measurement
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-controlled-strict-proof-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/strict-proof/
+          retention-days: 30
+          if-no-files-found: error
+      - name: Retain independent host and measured image observations
+        if: github.event_name == 'workflow_dispatch' && inputs.measure
+        run: |
+          set -o pipefail
+          # This step runs in a separate shell. Record the same soft limit the sampler will inherit.
+          soft_limit=$(ulimit -Sn)
+          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then
+            ulimit -Sn 8192
+          fi
+          init_ns="$(sudo readlink /proc/1/ns/cgroup)"
+          if [[ ! "$init_ns" =~ ^cgroup:\[[1-9][0-9]*\]$ ]]; then
+            echo "::error::Cannot establish the runner init cgroup namespace."
+            exit 1
+          fi
+          export FANG_CONTROLLED_INIT_CGROUP_NS="$init_ns"
+          printf 'FANG_CONTROLLED_INIT_CGROUP_NS=%s\n' "$init_ns" >> "$GITHUB_ENV"
+          {
+            printf 'run=%s attempt=%s workflow_sha=%s profile=%s pair_source=%s\n' \
+              "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$CONTROLLED_PROFILE" "$CONTROLLED_PAIR_SOURCE"
+            printf 'base=%s head=%s rattle=%s\n' "$BASE" "$CANDIDATE" "$RATTLE_COMMIT"
+            printf 'pair_manifest_sha256=%s image=%s\n' "${CONTROLLED_PAIR_MANIFEST_SHA256:-}" "${ImageVersion:-}"
+            git show -s --format='%H %T' HEAD "$BASE" "$CANDIDATE"
+            sha256sum benchmarks/controlled_tcp.py benchmarks/controlled.py benchmarks/run.py
+            for binary in "$RUNNER_TEMP/controlled-bin/$BASE" "$RUNNER_TEMP/controlled-bin/$CANDIDATE" "$RUNNER_TEMP/controlled-bin/client"; do
+              sha256sum "$binary"
+              stat -c '%s %n' "$binary"
+            done
+            "$RUNNER_TEMP/controlled-bin/client" --version
+            bazel --version
+            python3 -I - <<'PY'
+          import json, os, platform, resource
+          from pathlib import Path
+          cpus = sorted(os.sched_getaffinity(0))
+          topology = {cpu: {name: (Path(f"/sys/devices/system/cpu/cpu{cpu}/topology") / name).read_text().strip()
+                            for name in ("physical_package_id", "core_id", "thread_siblings_list")} for cpu in cpus}
+          group = Path("/proc/self/cgroup").read_text()
+          mounts = [line for line in Path("/proc/self/mountinfo").read_text().splitlines() if " - cgroup2 " in line]
+          paths = [line[3:] for line in group.splitlines() if line.startswith("0::")]
+          if len(paths) != 1 or not paths[0].startswith("/"):
+              raise ValueError("unavailable cgroup-v2 process identity")
+          group_path = Path(paths[0])
+          root = Path("/sys/fs/cgroup")
+          quota_chain = []
+          for ancestor in [Path("/"), *reversed(group_path.parents[:-1]), group_path] if group_path != Path("/") else [Path("/")]:
+              limit = root / str(ancestor).lstrip("/") / "cpu.max"
+              quota_chain.append({"path": str(ancestor), "cpu_max": limit.read_text().strip() if limit.is_file() else None})
+          info = Path("/proc/cpuinfo").read_text().splitlines()
+          print(json.dumps({"uname": platform.uname()._asdict(),
+                            "cpu_model": next((line.split(":", 1)[1].strip() for line in info if line.startswith("model name")), None),
+                            "cpu_affinity": cpus, "topology": topology, "cpu_quota_chain": quota_chain,
+                            "cgroup": group, "cgroup_mounts": mounts, "python_version": platform.python_version(),
+                            "open_file_limit": resource.getrlimit(resource.RLIMIT_NOFILE)[0],
+                            "cgroup_ns": os.readlink("/proc/self/ns/cgroup"),
+                            "init_cgroup_ns": os.environ["FANG_CONTROLLED_INIT_CGROUP_NS"]}, sort_keys=True))
+          PY
+          } | tee "$RUNNER_TEMP/controlled-output/host-identity.log"
+      - name: Independently fetch and replay actual prior strict proof and calibration evidence
+        if: github.event_name == 'workflow_dispatch' && inputs.measure
+        env:
+          STRICT_MEASUREMENT_APPROVAL: ${{ inputs.approval }}
+          STRICT_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I benchmarks/strict_admission.py --pair "$RUNNER_TEMP/strict-proof/pair.json" \
+            --host "$RUNNER_TEMP/controlled-output/host-identity.log" \
+            --approval "$RUNNER_TEMP/controlled-output/measurement-approval.json"
+      - name: Run the balanced samples in an isolated loopback namespace
+        if: github.event_name == 'workflow_dispatch' && inputs.measure
+        run: |
+          set -o pipefail
+          driver=benchmarks/controlled.py
+          capacity_env=()
+          if [[ "$CONTROLLED_PROFILE" == new-tcp ]]; then
+            driver=benchmarks/controlled_tcp.py
+            if [[ ! "${FANG_CONTROLLED_INIT_CGROUP_NS:-}" =~ ^cgroup:\[[1-9][0-9]*\]$ ]]; then
+              echo "::error::Missing validated runner init cgroup namespace."
+              exit 1
+            fi
+            capacity_env=("FANG_CONTROLLED_INIT_CGROUP_NS=$FANG_CONTROLLED_INIT_CGROUP_NS")
+          fi
+          # Preserve the shared sampler's minimum headroom for 1,024 concurrent clients.
+          soft_limit=$(ulimit -Sn)
+          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then
+            ulimit -Sn 8192
+          fi
+          sudo ip netns add controlled
+          sudo ip -n controlled link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/controlled --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" "${capacity_env[@]}" python3 -I "$driver" measure \
+              --base "$BASE" --head "$CANDIDATE" \
+              --bin-dir "$RUNNER_TEMP/controlled-bin" --output "$RUNNER_TEMP/controlled-output" \
+              2>&1 | tee "$RUNNER_TEMP/controlled-output/harness.log"
+      - name: Replay completed raw measurement and exact approved host/capacity
+        if: github.event_name == 'workflow_dispatch' && inputs.measure
+        run: |
+          python3 -I benchmarks/strict_admission.py --pair "$RUNNER_TEMP/strict-proof/pair.json" \
+            --host "$RUNNER_TEMP/controlled-output/host-identity.log" \
+            --approval "$RUNNER_TEMP/controlled-output/measurement-approval.json" \
+            --postcheck "$RUNNER_TEMP/controlled-output"
+      - name: Retain separate raw controlled measurement
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.measure && always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-controlled-strict-measure-${{ env.CONTROLLED_PROFILE }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/controlled-output/
+          retention-days: 30
+          if-no-files-found: error

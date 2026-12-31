@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "base_manifest_sha256": "a2cea51534b723e8fc864a68ef09503a376c047b783304b3861f9eee1d1c40c9",
+  "candidate_manifest_sha256": "85c0893d29c99b478c14e018f6d2ed19d5acf7a0c8f2bc104a7ad933cdeeb51e",
+  "classification": "additive",
+  "issue": 788,
+  "reason": "Send bounded event IDs on parked SSE streams, so that a client can resume after a disconnect, and borrow a JSON string that is written without escapes (#796). Existing declarations keep their behavior."
+}

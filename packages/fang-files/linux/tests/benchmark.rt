@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+
+//! Single-worker measurement of one write, seal, publish and identical snapshot read.
+use fang_files::{Download, Error, Pending, Request, Snapshot, Uploads, MAX_CHUNK};
+use fang_files_linux::Root;
+use std::time::Instant;
+
+struct Memory<'a> {
+    destination: &'a mut Vec<u8>,
+    staging: Vec<u8>,
+}
+
+impl Pending for Memory<'_> {
+    fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
+        self.staging.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn seal(&mut self) -> Result<(), Error> { Ok(()) }
+    fn publish(&mut self) -> Result<(), Error> {
+        std::mem::swap(self.destination, &mut self.staging);
+        Ok(())
+    }
+    fn discard(&mut self) { self.staging.clear(); }
+}
+
+struct Bytes(Vec<u8>);
+
+impl Snapshot for Bytes {
+    fn length(&self) -> Option<u64> { Some(self.0.len() as u64) }
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        let bytes = &self.0[offset as usize..];
+        let n = bytes.len().min(out.len());
+        out[..n].copy_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+}
+
+fn read<S: Snapshot>(source: S, chunks: usize, pattern: &mut [u8], scratch: &mut [u8]) {
+    let length = (chunks * MAX_CHUNK) as u64;
+    let mut download = Download::new(source, Request::Get, None, length).unwrap();
+    assert_eq!(download.content_length(), Some(length));
+    for index in 0..chunks {
+        pattern[0] = (index % 251) as u8;
+        let mut used = 0;
+        while used < scratch.len() {
+            let n = download.read(&mut scratch[used..]).unwrap();
+            assert!(n > 0);
+            used += n;
+        }
+        assert!(&pattern[..] == &scratch[..]);
+    }
+    assert_eq!(download.read(scratch), Ok(0));
+}
+
+fn main() {
+    let path = std::env::args().nth(1).unwrap();
+    let chunks = std::env::args().nth(2).unwrap().parse::<usize>().unwrap();
+    let memory = path == "memory";
+    assert!(chunks == 1 || chunks == 100 || (!memory && chunks == 5120));
+    let bytes = chunks * MAX_CHUNK;
+    let mut pattern = vec![1u8; MAX_CHUNK];
+    let mut scratch = vec![0u8; MAX_CHUNK];
+    let pool = Uploads::new(1, bytes as u64).unwrap();
+    let write_start = Instant::now();
+    let written;
+    let read_start;
+    if memory {
+        let mut data = Vec::new();
+        let mut upload = pool.begin(Some(bytes as u64), (), || Ok(Memory {
+            destination: &mut data, staging: Vec::with_capacity(bytes),
+        })).unwrap();
+        for index in 0..chunks {
+            pattern[0] = (index % 251) as u8;
+            upload = upload.append(&pattern).unwrap();
+        }
+        upload.finish().unwrap().commit().unwrap();
+        written = write_start.elapsed().as_nanos();
+        read_start = Instant::now();
+        read(Bytes(data), chunks, &mut pattern, &mut scratch);
+    } else {
+        let root = Root::open(&path).unwrap();
+        let mut upload = root.begin(&pool, 1, Some(bytes as u64), ()).unwrap();
+        for index in 0..chunks {
+            pattern[0] = (index % 251) as u8;
+            upload = upload.append(&pattern).unwrap();
+        }
+        upload.finish().unwrap().commit().unwrap();
+        written = write_start.elapsed().as_nanos();
+        read_start = Instant::now();
+        read(root.snapshot(1).unwrap(), chunks, &mut pattern, &mut scratch);
+    }
+    let elapsed = read_start.elapsed().as_nanos();
+    println!("bytes={} write_ns={} read_ns={}", bytes, written, elapsed);
+}

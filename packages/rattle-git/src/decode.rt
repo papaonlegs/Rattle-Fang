@@ -1,0 +1,108 @@
+//! Git's record terminators are mandatory, including on the final record.
+
+use crate::{Change, Commit, Delta, Entry, Error, History, MAX_ENTRIES, Reference, validate};
+
+pub(crate) fn text(bytes: &[u8]) -> Result<&str, Error> {
+    std::str::from_utf8(bytes).map_err(|_| Error::InvalidData)
+}
+
+pub(crate) fn take<'a>(input: &mut &'a str, delimiter: &str) -> Result<&'a str, Error> {
+    let source = *input;
+    let (value, rest) = source.split_once(delimiter).ok_or(Error::InvalidData)?;
+    *input = rest;
+    Ok(value)
+}
+
+pub(crate) fn line(bytes: &[u8]) -> Result<&str, Error> {
+    let mut input = text(bytes)?;
+    let value = take(&mut input, "\n")?;
+    if !input.is_empty() || value.is_empty() { return Err(Error::InvalidData); }
+    Ok(value)
+}
+
+pub(crate) fn oid(value: &str, width: usize) -> Result<String, Error> {
+    if !validate::oid(value, width) { return Err(Error::InvalidData); }
+    Ok(value.to_string())
+}
+
+pub(crate) fn refs(data: &[u8], width: usize, prefix: &str, limit: usize) -> Result<Vec<Reference>, Error> {
+    let mut input = text(data)?;
+    let mut result = Vec::new();
+    while !input.is_empty() {
+        if result.len() >= limit { return Err(Error::Limit); }
+        let target = oid(take(&mut input, "\0")?, width)?;
+        let name = take(&mut input, "\n")?.strip_prefix(prefix).ok_or(Error::InvalidData)?;
+        if !validate::name(name) { return Err(Error::InvalidData); }
+        result.push(Reference { name: name.to_string(), oid: target });
+    }
+    Ok(result)
+}
+
+pub(crate) fn history(data: &[u8], width: usize, count: usize) -> Result<History, Error> {
+    let mut input = text(data)?;
+    let mut commits = Vec::new();
+    let mut has_more = false;
+    while !input.is_empty() {
+        if has_more { return Err(Error::InvalidData); }
+        let id = oid(take(&mut input, "\0")?, width)?;
+        let timestamp = take(&mut input, "\0")?.parse::<i64>().map_err(|_| Error::InvalidData)?;
+        let author = take(&mut input, "\0")?;
+        let subject = take(&mut input, "\0")?;
+        if commits.len() == count {
+            has_more = true;
+        } else {
+            commits.push(Commit {
+                oid: id, timestamp, author: author.to_string(), subject: subject.to_string(),
+            });
+        }
+    }
+    if commits.is_empty() { return Err(Error::InvalidData); }
+    Ok(History { commits, has_more })
+}
+
+pub(crate) fn entries(data: &[u8], width: usize, limit: usize) -> Result<Vec<Entry>, Error> {
+    let mut input = text(data)?;
+    let mut result = Vec::new();
+    while !input.is_empty() {
+        if result.len() >= limit { return Err(Error::Limit); }
+        let mode = take(&mut input, " ")?;
+        let kind = take(&mut input, " ")?;
+        let target = oid(take(&mut input, "\t")?, width)?;
+        let name = take(&mut input, "\0")?;
+        let valid_mode = match kind {
+            "tree" => mode == "040000",
+            "commit" => mode == "160000",
+            "blob" => mode == "100644" || mode == "100755" || mode == "120000",
+            _ => false,
+        };
+        if !valid_mode || name.contains("/") || !validate::path(name) { return Err(Error::InvalidData); }
+        result.push(Entry {
+            mode: mode.to_string(), kind: kind.to_string(), oid: target, name: name.to_string(),
+        });
+    }
+    Ok(result)
+}
+
+// --numstat -z --no-renames gives exactly two tab-separated counts and
+// one literal NUL-terminated path, even for names containing tabs or LF.
+pub(crate) fn changes(data: &[u8]) -> Result<Vec<Change>, Error> {
+    let mut input = text(data)?;
+    let mut result = Vec::new();
+    while !input.is_empty() {
+        if result.len() >= MAX_ENTRIES { return Err(Error::Limit); }
+        let mut row = take(&mut input, "\0")?;
+        let added = take(&mut row, "\t")?;
+        let removed = take(&mut row, "\t")?;
+        if !validate::path(row) { return Err(Error::InvalidData); }
+        let delta = if added == "-" && removed == "-" {
+            Delta::Binary
+        } else {
+            Delta::Lines {
+                added: added.parse::<u64>().map_err(|_| Error::InvalidData)?,
+                removed: removed.parse::<u64>().map_err(|_| Error::InvalidData)?,
+            }
+        };
+        result.push(Change { path: row.to_string(), delta });
+    }
+    Ok(result)
+}

@@ -1,0 +1,167 @@
+#![dialect(Rust)]
+
+//! Stateless JSON-only MCP over HTTP. The application owns all grants.
+mod wire;
+pub mod tools;
+#[cfg(test)]
+mod tests;
+
+use fang::{ApplicationError, Cors, Request, Response, Status};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind { Tool, Resource, Prompt }
+
+/// Resource keys are ASCII URIs. Tool and prompt names use the portable
+/// ASCII subset. Interactive entries may ask for one string called "input".
+pub struct Entry {
+    pub kind: Kind,
+    pub key: &'static str,
+    pub description: &'static str,
+    pub input: bool,
+}
+
+impl Entry {
+    fn valid(&self) -> bool {
+        let name = self.key.as_bytes();
+        let limit = if self.kind == Kind::Resource { 256 } else { 128 };
+        if name.is_empty() || name.len() > limit || self.description.len() > 256 { return false; }
+        if self.kind == Kind::Resource {
+            return !self.input && resource_key(name);
+        }
+        name.iter().all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'_' | b'-' | b'.'))
+    }
+}
+
+// Catalog keys are carried verbatim in Mcp-Name. They are never resolved.
+fn resource_key(key: &[u8]) -> bool {
+    let Some(colon) = key.iter().position(|c| *c == b':') else { return false; };
+    if colon == 0 || !key[0].is_ascii_alphabetic() ||
+        !key[..colon].iter().all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(c)) ||
+        !key[colon..].starts_with(b"://") || key.len() <= colon + 3 { return false; }
+    let mut i = colon + 3;
+    while i < key.len() {
+        if key[i] == b'%' {
+            if i + 2 >= key.len() || !key[i+1].is_ascii_hexdigit() || !key[i+2].is_ascii_hexdigit() {
+                return false;
+            }
+            i += 3;
+        } else {
+            if !key[i].is_ascii_alphanumeric() && !b"-._~:/?#[]@!$&'()*+,;=".contains(&key[i]) {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    true
+}
+
+pub struct Budget<'a> {
+    request: &'a Request,
+    started: Instant,
+    timeout: Duration,
+    cancelled: &'a AtomicBool,
+}
+
+impl<'a> Budget<'a> {
+    pub fn stopped(&self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) || self.request.interruption().is_some() {
+            return true;
+        }
+        let Ok(now) = Instant::try_now() else { return true; };
+        match now.checked_duration_since(self.started) {
+            Some(elapsed) => elapsed >= self.timeout,
+            None => true,
+        }
+    }
+}
+
+/// A principal is an opaque stable application ID. Check both the current
+/// credential and per-entry grant again before releasing a result.
+pub trait Application {
+    fn principal(&self, request: &Request) -> Option<u64>;
+    fn allows(&self, principal: u64, entry: &Entry) -> bool;
+    fn invoke(&self, principal: u64, entry: &Entry, input: Option<&str>,
+        budget: &Budget<'_>) -> Result<String, ()>;
+}
+
+pub struct Server<A> {
+    app: A,
+    entries: &'static [Entry],
+    origin: &'static str,
+    limit: usize,
+    active: AtomicUsize,
+    timeout: Duration,
+}
+
+struct Permit<'a>(&'a AtomicUsize);
+impl<'a> Permit<'a> {
+    fn enter(active: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        let mut count = active.load(Ordering::Acquire);
+        loop {
+            if count >= limit { return None; }
+            match active.compare_exchange(count, count+1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(now) => count = now,
+            }
+        }
+        Some(Self(active))
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Release); }
+}
+
+impl<A: Application> Server<A> {
+    /// An empty origin permits requests with no Origin header only.
+    pub fn new(app: A, entries: &'static [Entry], origin: &'static str,
+        concurrency: usize, timeout: Duration) -> Option<Self> {
+        if entries.len() > 16 || concurrency == 0 || concurrency > 256 ||
+            timeout.is_zero() || timeout > Duration::from_secs(60) { return None; }
+        if !origin.is_empty() && (!origin.starts_with("https://") ||
+            Cors::new().allow_origin(origin.as_bytes()).is_err()) { return None; }
+        for (i, entry) in entries.iter().enumerate() {
+            if !entry.valid() || entries[..i].iter().any(|e| e.kind == entry.kind && e.key == entry.key) {
+                return None;
+            }
+        }
+        Some(Self { app, entries, origin, limit: concurrency, active: AtomicUsize::new(0), timeout })
+    }
+
+    pub fn post(&self, req: &Request, cancelled: &AtomicBool) -> Result<Response, ApplicationError> {
+        if let Some(origin) = req.unique_header(b"Origin").map_err(|_| ApplicationError::Forbidden)? {
+            if self.origin.is_empty() || origin != self.origin.as_bytes() { return Err(ApplicationError::Forbidden); }
+        }
+        if req.method() != b"POST" || req.raw_query().is_some() ||
+            req.unique_header(b"Authorization").is_err() { return Err(ApplicationError::BadRequest); }
+        let Some(_permit) = Permit::enter(&self.active, self.limit) else {
+            return wire::empty(Status::TooManyRequests);
+        };
+        let Ok(started) = Instant::try_now() else { return wire::empty(Status::ServiceUnavailable); };
+        let budget = Budget { request: req, started, timeout: self.timeout, cancelled };
+        if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+        let principal = self.app.principal(req);
+        if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+        let Some(principal) = principal else { return wire::challenge(); };
+
+        // Remember the exact entries disclosed in this response, including
+        // list descriptors. Recheck after the application has returned.
+        let mut disclosed = Vec::new();
+        let reply = self.dispatch(req, principal, &budget, &mut disclosed);
+        if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+        let current = self.app.principal(req);
+        if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+        if current != Some(principal) { return wire::challenge(); }
+        for index in disclosed {
+            let allowed = self.app.allows(principal, &self.entries[index]);
+            if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+            if !allowed { return Err(ApplicationError::Forbidden); }
+        }
+        match reply {
+            Err(ApplicationError::BadRequest) => wire::invalid_request(),
+            other => other,
+        }
+    }
+}

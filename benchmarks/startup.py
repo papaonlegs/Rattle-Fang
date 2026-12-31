@@ -201,7 +201,7 @@ def main():
     binaries = {arm: args.bin_dir / revision for arm, revision in REVISIONS.items()}
     binaries["client"] = args.bin_dir / "client"
     binaries["control"] = binaries["base"]
-    metadata = run.metadata(cpus, binaries, args.output)
+    metadata = run.metadata(cpus, binaries, args.output, historical_go_client=True)
     identify(metadata, places, run.binary_identity(binaries))
     root = Path("/sys/devices/system/cpu")
     metadata["topology"] = {

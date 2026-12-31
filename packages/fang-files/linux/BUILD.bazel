@@ -1,0 +1,76 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+CFLAGS = ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+
+cc_library(
+    name = "linux_shim",
+    srcs = ["shim.c"],
+    hdrs = ["shim.h"],
+    copts = CFLAGS,
+)
+
+# Instrument the same source to force failures and precise replacement timing.
+cc_library(
+    name = "shim_source",
+    testonly = True,
+    hdrs = ["shim.h"],
+    textual_hdrs = ["shim.c"],
+)
+
+cc_test(
+    name = "confinement_test",
+    srcs = ["tests/confinement.c"],
+    copts = CFLAGS,
+    deps = [":shim_source"],
+    size = "small",
+)
+
+rattle_library(
+    name = "fang_files_linux",
+    deps = ["@fang_files//:fang_files", "@rattle//library/std"],
+    cc_deps = [":linux_shim"],
+    visibility = ["//visibility:public"],
+)
+
+FILES_IMPORTS = [
+    "fang_files_linux::ffi::fang_files_close",
+    "fang_files_linux::ffi::fang_files_create",
+    "fang_files_linux::ffi::fang_files_publish",
+    "fang_files_linux::ffi::fang_files_read",
+    "fang_files_linux::ffi::fang_files_root",
+    "fang_files_linux::ffi::fang_files_seal",
+    "fang_files_linux::ffi::fang_files_snapshot",
+    "fang_files_linux::ffi::fang_files_write",
+]
+
+rattle_binary(
+    name = "storage",
+    root = "tests/storage.rt",
+    srcs = ["tests/storage.rt"],
+    deps = [":fang_files_linux", "@fang_files//:fang_files", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = FILES_IMPORTS,
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+rattle_binary(
+    name = "benchmark",
+    root = "tests/benchmark.rt",
+    srcs = ["tests/benchmark.rt"],
+    deps = [":fang_files_linux", "@fang_files//:fang_files", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = FILES_IMPORTS,
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+cc_binary(
+    name = "direct",
+    srcs = ["tests/direct.c"],
+    copts = CFLAGS,
+    deps = [":linux_shim"],
+)

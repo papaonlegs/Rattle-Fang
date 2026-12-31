@@ -51,6 +51,27 @@ fn source_pair() -> (TcpStream, TcpStream) {
 
 fn input() -> Input { Input { bytes: [0; 1024], next: 0, end: 0, seen: None } }
 
+#[test]
+fn a_connection_loses_its_registration_before_its_socket_closes() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (mut client, stream) = requested(&listener);
+    // This holds the socket like the kernel does while it looks at it for another worker.
+    let held = stream.try_clone().unwrap();
+    pool.admit(stream, None, Instant::now());
+    assert!(pool.step(&mut input()));
+    assert!(pool.is_empty());
+    client.write_all(b"x").unwrap();
+    let start = Instant::now();
+    while !readiness::has_bytes(&held) {
+        assert!(start.elapsed() < Duration::from_secs(5), "the byte did not arrive");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(pool.readiness.look().unwrap(), None);
+}
+
 fn deferred_reply(source: TcpStream, flag: Arc<AtomicBool>) -> Box<Reply> {
     Box::new(Reply { version: Version::V10, is_head: false,
         response: crate::Response::text("").unwrap(),

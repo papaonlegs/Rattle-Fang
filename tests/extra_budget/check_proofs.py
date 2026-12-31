@@ -57,12 +57,19 @@ CASES = (
     ("append_within", "total <= cap as u128", "total < cap as u128"),
     ("append_within", "let total = used as u128 + addition as u128;",
      "let total = used as u128;"),
+    ("may_advance", "if cancelled { return false; }", "if cancelled { return true; }"),
+    ("may_advance", "if publishing { pending && !ready }", "if publishing { !ready }"),
+    ("may_advance", "else { ready && !pending }", "else { !pending }"),
 )
 EQUIVALENT = ("if !allow || limit > MAX_EXTRA { return None; }",
               "if limit > MAX_EXTRA || !allow { return None; }")
 COMPLETION_EQUIVALENT = (
     "if server_body_limit > 67108864 || body > server_body_limit { return None; }",
     "if body > server_body_limit || server_body_limit > 67108864 { return None; }",
+)
+STATE_EQUIVALENT = (
+    "if publishing { pending && !ready } else { ready && !pending }",
+    "if !publishing { ready && !pending } else { pending && !ready }",
 )
 
 
@@ -287,7 +294,8 @@ def main(report_path=None):
             install(equivalent_bytes)
             positive("equivalent", equivalent_bytes)
             print("equivalent extra budget guard accepted by native tests", flush=True)
-            completion_equivalent_bytes = replace_one(original, *COMPLETION_EQUIVALENT).encode("utf-8")
+            admission = replace_one(original, *COMPLETION_EQUIVALENT)
+            completion_equivalent_bytes = replace_one(admission, *STATE_EQUIVALENT).encode("utf-8")
             install(completion_equivalent_bytes)
             positive("completion_equivalent", completion_equivalent_bytes)
             print("equivalent completion admission accepted by native tests", flush=True)

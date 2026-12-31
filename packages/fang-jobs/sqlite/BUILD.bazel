@@ -1,0 +1,31 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_jobs_sqlite",
+    deps = [
+        "@fang_jobs//:fang_jobs",
+        "@fang_sqlite//:fang_sqlite",
+        "@rattle//library/std",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "queue_test",
+    crate = ":fang_jobs_sqlite",
+    cc_deps = [],
+    axioms = [
+        "fang_sqlite::ffi::fang_sqlite_open",
+        "fang_sqlite::ffi::fang_sqlite_close",
+        "fang_sqlite::ffi::fang_sqlite_bind",
+        "fang_sqlite::ffi::fang_sqlite_cell",
+        "fang_sqlite::ffi::fang_sqlite_columns",
+        "fang_sqlite::ffi::fang_sqlite_copy",
+        "fang_sqlite::ffi::fang_sqlite_finish",
+        "fang_sqlite::ffi::fang_sqlite_prepare",
+        "fang_sqlite::ffi::fang_sqlite_step",
+        "fang_sqlite::ffi::fang_sqlite_tx",
+    ],
+    foreign_stack = 524288,
+    fallback = False,
+)

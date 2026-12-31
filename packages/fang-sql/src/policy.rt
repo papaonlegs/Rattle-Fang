@@ -1,6 +1,6 @@
 #![dialect(Rattle)]
 
-// PostgreSQL identifier components use a strict ASCII subset. These guards
+// PostgreSQL and SQLite identifier components use a strict ASCII subset. These guards
 // are called by the public constructor, not by a detached specification model.
 #[total]
 pub(super) fn ident_length(n: usize) -> bool

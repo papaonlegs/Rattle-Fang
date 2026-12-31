@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! A bounded borrowed AST. Only the PostgreSQL dialect is implemented.
+//! One bounded borrowed AST with separate PostgreSQL, SQLite and MySQL plan types.
 //! Values are never rendered into SQL. Identifier tokens have a separate type.
 mod policy;
 #[cfg(test)]
@@ -11,6 +11,8 @@ pub const MAX_PREDICATES: usize = 64;
 pub const MAX_JOINS: usize = 8;
 pub const MAX_ORDERS: usize = 8;
 pub const MAX_SLOTS: usize = 128;
+/// Matches the positional parameter cap of the optional fang-mysql driver.
+pub const MAX_MYSQL_SLOTS: usize = 64;
 pub const MAX_SQL_BYTES: usize = 32 * 1024;
 pub const MAX_VALUE_BYTES: usize = 64 * 1024;
 pub const MAX_BOUND_BYTES: usize = 256 * 1024;
@@ -19,7 +21,7 @@ pub const MAX_BOUND_BYTES: usize = 256 * 1024;
 pub enum Error { Identifier, InvalidShape, DuplicateColumn, Limit, TextNul, NullComparison }
 
 /// One ASCII identifier component, never an expression or a dotted string.
-/// Quoting preserves case and permits reserved words used as names.
+/// Quoting permits reserved names. Case sensitivity follows the target engine.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Id<'a>(&'a str);
 
@@ -105,34 +107,86 @@ pub enum Statement<'a> {
     Delete { table: Table<'a>, predicates: &'a [Predicate<'a>] },
 }
 
-/// A PostgreSQL-specific plan. No generic dialect guessing, execute method or raw builder.
-pub struct PostgresPlan<'a> { sql: String, parameters: Vec<Value<'a>>, charged: usize }
+/// Only the PostgreSQL adapter accepts this plan with numbered placeholders.
+pub struct PostgresPlan<'a> { sql: String, parameters: Vec<Value<'a>> }
 
 impl<'a> PostgresPlan<'a> {
     pub fn sql(&self) -> &str { self.sql.as_str() }
     pub fn parameters(&self) -> &[Value<'a>] { &self.parameters }
+}
+
+/// Only the SQLite adapter accepts this plan with anonymous placeholders.
+/// The validated statement determines the driver operation without SQL parsing.
+pub struct SqlitePlan<'a> {
+    sql: String,
+    parameters: Vec<Value<'a>>,
+    returns_rows: bool,
+}
+
+impl<'a> SqlitePlan<'a> {
+    pub fn sql(&self) -> &str { self.sql.as_str() }
+    pub fn parameters(&self) -> &[Value<'a>] { &self.parameters }
+    pub fn returns_rows(&self) -> bool { self.returns_rows }
+}
+
+/// MySQL and MariaDB share this backtick-quoted prepared-statement profile.
+pub struct MysqlPlan<'a> { sql: String, parameters: Vec<Value<'a>> }
+
+impl<'a> MysqlPlan<'a> {
+    pub fn sql(&self) -> &str { self.sql.as_str() }
+    pub fn parameters(&self) -> &[Value<'a>] { &self.parameters }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialect { Postgres, Sqlite, Mysql }
+
+struct Renderer<'a> {
+    dialect: Dialect,
+    sql: String,
+    parameters: Vec<Value<'a>>,
+    charged: usize,
+}
+
+impl<'a> Renderer<'a> {
     fn text(&mut self, sql: &str) -> Result<(), Error> {
         if sql.len() > MAX_SQL_BYTES - self.sql.len() { return Err(Error::Limit); }
         self.sql.push_str(sql);
         Ok(())
     }
     fn id(&mut self, id: Id<'_>) -> Result<(), Error> {
-        self.text("\"")?;
+        let quote = if self.dialect == Dialect::Mysql { "`" } else { "\"" };
+        self.text(quote)?;
         self.text(id.0)?;
-        self.text("\"")
+        self.text(quote)
     }
     fn qualified(&mut self, prefix: Option<Id<'_>>, name: Id<'_>) -> Result<(), Error> {
         if let Some(p) = prefix { self.id(p)?; self.text(".")?; }
         self.id(name)
     }
-    fn table(&mut self, t: Table<'_>) -> Result<(), Error> { self.qualified(t.schema, t.name) }
+    fn table(&mut self, t: Table<'_>) -> Result<(), Error> {
+        if self.dialect == Dialect::Sqlite {
+            if let Some(schema) = t.schema {
+                let name = schema.0.as_bytes();
+                if !name.eq_ignore_ascii_case(b"main") && !name.eq_ignore_ascii_case(b"temp") {
+                    return Err(Error::InvalidShape);
+                }
+            }
+        }
+        self.qualified(t.schema, t.name)
+    }
     fn column(&mut self, c: Column<'_>) -> Result<(), Error> { self.qualified(c.table, c.name) }
     fn bind(&mut self, value: Value<'a>) -> Result<(), Error> {
         let slot = policy::next_slot(self.parameters.len()).ok_or(Error::Limit)?;
+        if self.dialect == Dialect::Mysql && slot > MAX_MYSQL_SLOTS { return Err(Error::Limit); }
         let n = value.charge()?;
         if n > MAX_BOUND_BYTES - self.charged { return Err(Error::Limit); }
-        self.text("$")?;
-        self.text(&slot.to_string())?;
+        match self.dialect {
+            Dialect::Postgres => {
+                self.text("$")?;
+                self.text(&slot.to_string())?;
+            }
+            Dialect::Sqlite | Dialect::Mysql => self.text("?")?,
+        }
         self.parameters.push(value);
         self.charged += n;
         Ok(())
@@ -155,19 +209,46 @@ impl<'a> PostgresPlan<'a> {
     }
 }
 
-fn assignments(values: &[Set<'_>]) -> Result<(), Error> {
+fn assignments(dialect: Dialect, values: &[Set<'_>]) -> Result<(), Error> {
     if values.is_empty() { return Err(Error::InvalidShape); }
     if values.len() > MAX_COLUMNS { return Err(Error::Limit); }
     for i in 0..values.len() {
         for earlier in &values[..i] {
-            if earlier.column == values[i].column { return Err(Error::DuplicateColumn); }
+            let current = values[i].column;
+            // SQLite and MySQL resolve ASCII case variants to the same quoted column.
+            let duplicate = match dialect {
+                Dialect::Postgres => earlier.column == current,
+                Dialect::Sqlite | Dialect::Mysql => earlier.column.0.as_bytes().eq_ignore_ascii_case(current.0.as_bytes()),
+            };
+            if duplicate { return Err(Error::DuplicateColumn); }
         }
     }
     Ok(())
 }
 
 pub fn render_postgres<'a>(stmt: &Statement<'a>) -> Result<PostgresPlan<'a>, Error> {
-    let mut p = PostgresPlan { sql: String::new(), parameters: Vec::new(), charged: 0 };
+    let rendered = render(stmt, Dialect::Postgres)?;
+    Ok(PostgresPlan { sql: rendered.sql, parameters: rendered.parameters })
+}
+
+/// Render directly from the AST. All bound values, including LIMIT, remain separate.
+pub fn render_sqlite<'a>(stmt: &Statement<'a>) -> Result<SqlitePlan<'a>, Error> {
+    let rendered = render(stmt, Dialect::Sqlite)?;
+    Ok(SqlitePlan {
+        sql: rendered.sql,
+        parameters: rendered.parameters,
+        returns_rows: matches!(stmt, Statement::Select { .. }),
+    })
+}
+
+/// Render the common AST for the existing MySQL/MariaDB binary protocol driver.
+pub fn render_mysql<'a>(stmt: &Statement<'a>) -> Result<MysqlPlan<'a>, Error> {
+    let rendered = render(stmt, Dialect::Mysql)?;
+    Ok(MysqlPlan { sql: rendered.sql, parameters: rendered.parameters })
+}
+
+fn render<'a>(stmt: &Statement<'a>, dialect: Dialect) -> Result<Renderer<'a>, Error> {
+    let mut p = Renderer { dialect, sql: String::new(), parameters: Vec::new(), charged: 0 };
     match stmt {
         Statement::Select { table, columns, joins, predicates, order, limit } => {
             if columns.is_empty() { return Err(Error::InvalidShape); }
@@ -188,7 +269,7 @@ pub fn render_postgres<'a>(stmt: &Statement<'a>) -> Result<PostgresPlan<'a>, Err
             if let Some(n) = limit { p.text(" LIMIT ")?; p.bind(Value::I64(i64::from(*n)))?; }
         }
         Statement::Insert { table, values } => {
-            assignments(values)?; p.text("INSERT INTO ")?; p.table(*table)?; p.text(" (")?;
+            assignments(dialect, values)?; p.text("INSERT INTO ")?; p.table(*table)?; p.text(" (")?;
             for (i, v) in values.iter().enumerate() {
                 if i != 0 { p.text(", ")?; } p.id(v.column)?;
             }
@@ -199,7 +280,7 @@ pub fn render_postgres<'a>(stmt: &Statement<'a>) -> Result<PostgresPlan<'a>, Err
             p.text(")")?;
         }
         Statement::Update { table, values, predicates } => {
-            assignments(values)?; p.text("UPDATE ")?; p.table(*table)?; p.text(" SET ")?;
+            assignments(dialect, values)?; p.text("UPDATE ")?; p.table(*table)?; p.text(" SET ")?;
             for (i, v) in values.iter().enumerate() {
                 if i != 0 { p.text(", ")?; } p.id(v.column)?; p.text(" = ")?; p.bind(v.value)?;
             }

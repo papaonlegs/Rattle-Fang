@@ -76,12 +76,16 @@ handler is fine. If it comes close to that number, choose one of these:
   as a database query, or when waits are short and CPU matters more than memory.
   Each worker is a native thread, and peak memory grows with their number.
 
-On a [separate machine](benchmarks.md#handlers-that-wait-1-ms), with 256 clients
-and a wait of 1 ms, 64 blocking workers serve 27% fewer requests per second than
-Axum. Both methods remove that difference. 256 workers use 12.9 MiB and 33 µs
-of server CPU per request, the deferred reply 4.9 MiB and 46 µs. With a wait of
-20 ms and 1,024 clients, the deferred reply uses less memory and slightly less
-CPU than 1,024 blocking workers in the [hosted evaluation](#hosted-evaluation-results).
+In the [VM comparison at `88e46a5`](benchmarks.md#handlers-that-wait-1-ms),
+256 clients waited 1 ms per request. With 64 blocking workers, Fang served
+27% fewer requests per second than Axum. With 256 workers or deferred replies,
+the throughput intervals against Axum included zero. The 256 workers used
+12.9 MiB and 33 µs of server CPU per request. Deferred replies used
+4.9 MiB and 46 µs.
+
+The [hosted evaluation](#hosted-evaluation-results) used a 20 ms wait
+and 1,024 clients. Deferred replies used less memory and slightly less
+CPU than 1,024 blocking workers in that workload.
 [Issue #299](https://github.com/hvckfy/Rattle-Fang/issues/299) tracks the CPU
 cost of deferred replies.
 
@@ -166,8 +170,12 @@ candidate adds an explicitly configured fixed-concurrent HTTP/1 listener, not
 another kind of synchronous deferred callback. Fresh hosted verification of
 this exact source, proofs, native wire/ownership cases and matched performance
 is required before release. It does not activate on ordinary fixed, adaptive,
-serial, HTTP/2 or HTTPS serving. The old timer/readable continuation
-API is unchanged.
+serial, HTTP/2 or synchronous HTTPS serving. The optional
+[HTTPS readiness owner](../packages/fang-https-openssl/README.md#readiness-and-completion)
+uses the same issuer, receiver, route policy and final serializer. Its completion
+count cannot exceed the listener connection capacity. An application can
+reserve room for short requests by choosing a smaller count. The old
+timer/readable continuation API is unchanged.
 
 Register a buffered-request route with
 `RouterBuilder::add_pattern_with_completion(method, pattern, body_cap, handler, layers)`.
@@ -207,8 +215,13 @@ before a coordinator invokes or waits for a password KDF; reacquire a scoped
 lease only for the later transactional work. The core itself never invokes
 a database or cryptographic provider.
 
-A coordinator chooses a status exactly once with `set_status(Status)`. This
-profile accepts named Status variants; the Other constructor is not accepted.
+A coordinator chooses a named status once with `set_status(Status)`. It can
+instead call `see_other(b"/projects")` for a 303 with a validated local
+destination. Both choices reject a second status. After either choice,
+`set_cookie(name, value)` uses the ordinary cookie grammar, a root path,
+Secure, HttpOnly and SameSite=Lax. Check each result before publishing.
+The application supplies the value and controls the redirect. Secure cookies
+require HTTPS on the browser side, including behind a terminating proxy.
 `append(&[u8])` checks the already charged body limit before copying, and 204,
 205 and 304 reject nonempty bodies.
 
@@ -228,7 +241,8 @@ standard cookies, Location and authorization/authentication/challenge fields
 WWW-Authenticate, Cookie, Set-Cookie and their standardized variants).
 Application body and custom-field confidentiality remain the application's
 responsibility; generic custom fields are not an authentication guarantee.
-Content-Type has one validated helper; 401 has a fixed Bearer challenge; `retry_after` only
+Use `content_type` for the media type. A final 401 gets the route's selected
+challenge. The `retry_after` helper only
 accepts typed 0–86,400 seconds on 429/503. Combined app and protected policy
 metadata is at most 32 fields and 8,192 initialized bytes. The actual matched
 CORS, nosniff, Referrer-Policy and request ID are captured during the admitted
@@ -298,16 +312,28 @@ measured +1.33% and +1.34%, about 50 KiB
 checks remain required before integration. Ordinary serving semantics
 remain unchanged, not necessarily its resource footprint.
 
-This is not a general Future
-executor, automatic DB lease manager, or complete Fang-Atuin auth/session
-implementation. This first serving slice captures only the built-in router
-policy fields and fixes the completion challenge to Bearer. It has no
-configured protected static application-field policy (such as Atuin-Version
-or X-Clacks-Overhead), Token-versus-Bearer challenge profile, or pinned stock
-Atuin client interoperability oracle. Adding a normal custom response field
-does not make it an immutable protected policy field. Those broader #508
-acceptance items remain open; the existing ordinary response/challenge
-behavior is unchanged.
+### Route-owned application fields
+
+`add_pattern_with_completion` defaults to Bearer. Select
+`CompletionChallenge::Token` with `add_pattern_with_completion_challenge`
+or supply the challenge and a slice of name/value pairs with
+`add_pattern_with_completion_policy`. Registration copies bounded printable
+fields and refuses duplicates and reserved fields. The route selected by
+the compiled matcher owns these values. They apply to its admitted result,
+early middleware reply and dispatch error. For an early 401 the router checks
+the response after the last post-handler. It adds a missing challenge, keeps
+one matching scheme (case insensitive), and rejects any other value with an
+internal error. CORS preflight still precedes route selection. Request parsing
+failures and unrelated routes receive no such fields.
+
+The [independent consumer](../tests/consumer/completion_example.rt) checks
+Atuin-Version and X-Clacks-Overhead on the wire and tries to override them.
+The [composed listener fixture](../packages/fang-https-openssl/tests/https_integration.py)
+checks delayed browser redirects, heartbeat progress and binary admission.
+The [stock CLI fixture](../tests/completion-atuin/README.md) exercises the
+version and challenge fields with an unmodified Atuin 18.29.0 client.
+These cover HTTP behavior. Database leases, authentication and the complete
+Atuin client protocol remain the application's responsibility.
 
 The native pool controls use real epoll ADD and MOD failures, a real TCP reset after an unread response, a read-half close that still receives its answer, and stop before a blocked, parked-Ready or already-claimed publication can reach the wire. They check retained producer charge and source removal separately from socket-slot release. Exact hosted execution of these new controls is pending.
 

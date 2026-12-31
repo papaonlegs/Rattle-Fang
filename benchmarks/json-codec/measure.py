@@ -228,7 +228,7 @@ def main():
     output.mkdir(exist_ok=True)
     binaries = {name: (args.bin_dir / name).resolve() for name in ("base", "head", "large-head", "client")}
     affinity = sorted(os.sched_getaffinity(0))
-    env = dict(os.environ, GOMAXPROCS=str(len(affinity)))
+    env = os.environ.copy()
     report = {"base": args.base, "head": args.head, "status": "incomplete", "samples": [],
               "metadata": run.metadata(affinity, binaries, output),
               "binary_sha256": {name: digest(path) for name, path in binaries.items()},

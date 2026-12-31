@@ -1,0 +1,92 @@
+//! Parse only a bounded Authorization field. No query or cookie fallback.
+
+use crate::{BASIC_BYTES, BasicProfile, MAX_PASSWORD_BYTES, MAX_TOKEN_BYTES, MAX_USER_BYTES};
+
+const MAX_SPACES: usize = 8;
+const MAX_BASIC_BYTES: usize = ((BASIC_BYTES + 2) / 3) * 4;
+
+fn token(value: &[u8]) -> bool {
+    if value.is_empty() || value.len() > MAX_TOKEN_BYTES || value[0] == b'=' { return false; }
+    let mut padding = false;
+    for &byte in value {
+        if byte == b'=' {
+            padding = true;
+        } else if padding || (!byte.is_ascii_alphanumeric() && !b"-._~+/".contains(&byte)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn digit(value: u8) -> Option<u8> {
+    if value >= b'A' && value <= b'Z' { Some(value - b'A') }
+    else if value >= b'a' && value <= b'z' { Some(26 + (value - b'a')) }
+    else if value >= b'0' && value <= b'9' { Some(52 + (value - b'0')) }
+    else if value == b'+' { Some(62) }
+    else if value == b'/' { Some(63) }
+    else { None }
+}
+
+pub(super) fn basic<'a>(field: &[u8], profile: BasicProfile, bytes: &'a mut [u8])
+    -> Option<(&'a [u8], &'a [u8])> {
+    let (spaces, encoded) = match profile {
+        BasicProfile::Application => (MAX_SPACES, MAX_BASIC_BYTES),
+        BasicProfile::Git => (1, 128),
+    };
+    let input = payload(field, b"Basic", spaces, encoded)?;
+    if input.is_empty() || input.len() % 4 != 0 { return None; }
+    let padding = if input.ends_with(b"==") { 2 } else if input.ends_with(b"=") { 1 } else { 0 };
+    if input.len() / 4 * 3 - padding > bytes.len() { return None; }
+    // Padding can occur only in the final group. Reject nonzero unused
+    // bits so two base64 spellings cannot decode to the same credentials.
+    let mut offset = 0;
+    let mut written = 0;
+    while offset < input.len() {
+        let group = &input[offset..offset + 4];
+        offset += 4;
+        let first = digit(group[0])?;
+        let second = digit(group[1])?;
+        bytes[written] = (first << 2) | (second >> 4);
+        written += 1;
+        if group[2] == b'=' {
+            if group[3] != b'=' || offset != input.len() || second & 15 != 0 { return None; }
+            break;
+        }
+        let third = digit(group[2])?;
+        bytes[written] = ((second & 15) << 4) | (third >> 2);
+        written += 1;
+        if group[3] == b'=' {
+            if offset != input.len() || third & 3 != 0 { return None; }
+            break;
+        }
+        let fourth = digit(group[3])?;
+        bytes[written] = ((third & 3) << 6) | fourth;
+        written += 1;
+    }
+    let bytes = &bytes[..written];
+    if bytes.iter().any(|b| *b < 32 || *b > 126) { return None; }
+    let colon = bytes.iter().position(|b| *b == b':')?;
+    let username = &bytes[..colon];
+    let password = &bytes[colon + 1..];
+    if username.is_empty() || username.len() > MAX_USER_BYTES
+        || password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
+        return None;
+    }
+    Some((username, password))
+}
+
+fn payload<'a>(field: &'a [u8], name: &[u8], spaces: usize, limit: usize) -> Option<&'a [u8]> {
+    if field.len() <= name.len() || field.len() > name.len() + spaces + limit
+        || !field[..name.len()].eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let mut start = name.len();
+    while start < field.len() && field[start] == b' ' { start += 1; }
+    if start == name.len() || start - name.len() > spaces || field.len() - start > limit { return None; }
+    Some(&field[start..])
+}
+
+pub(super) fn bearer(field: &[u8]) -> Option<&[u8]> {
+    let data = payload(field, b"Bearer", MAX_SPACES, MAX_TOKEN_BYTES)?;
+    if token(data) { Some(data) } else { None }
+}

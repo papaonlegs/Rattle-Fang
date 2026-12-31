@@ -1,0 +1,247 @@
+#![dialect(Rust)]
+
+use crate::{Application, Budget, Entry, Kind, Server};
+use fang::{quote_json_string, ApplicationError as Error, JsonError, JsonText, Request, Response, Status};
+
+type Reply = Result<Response, Error>;
+const MODERN: &str = "2026-07-28";
+const LEGACY: &str = "2025-11-25";
+const CAPS: &str = r#"{"tools":{},"resources":{},"prompts":{}}"#;
+const INFO: &str = r#"{"name":"fang-mcp","version":"0.1.0"}"#;
+
+pub(super) fn empty(status: Status) -> Reply {
+    Response::new(status, Vec::new()).ok_or(Error::Internal)
+}
+
+pub(super) fn challenge() -> Reply {
+    let mut res = empty(Status::Unauthorized)?;
+    res.add_header(b"WWW-Authenticate", b"Bearer").map_err(|_| Error::Internal)?;
+    Ok(res)
+}
+
+fn send(status: Status, id: &str, member: &str, payload: &str) -> Reply {
+    let body = format!(r#"{{"jsonrpc":"2.0","id":{},"{}":{}}}"#, id, member, payload);
+    let mut res = Response::json(status, body.into_bytes()).map_err(|_| Error::Internal)?;
+    res.add_header(b"Cache-Control", b"no-store").map_err(|_| Error::Internal)?;
+    Ok(res)
+}
+
+fn result(id: &str, payload: &str) -> Reply { send(Status::Ok, id, "result", payload) }
+
+fn failure(status: Status, id: &str, code: i64, message: &str) -> Reply {
+    send(status, id, "error", &format!(r#"{{"code":{},"message":{}}}"#, code, quote(message)?))
+}
+
+pub(super) fn invalid_request() -> Reply {
+    failure(Status::BadRequest, "null", -32600, "Invalid Request")
+}
+
+fn quote(value: &str) -> Result<String, Error> {
+    let bytes = quote_json_string(value.as_bytes()).map_err(|_| Error::Internal)?;
+    String::from_utf8(bytes).map_err(|_| Error::Internal)
+}
+
+fn field<'a>(value: &JsonText<'a>, name: &str) -> Result<Option<JsonText<'a>>, Error> {
+    value.field(name).map_err(|_| Error::BadRequest)
+}
+
+fn text(value: &JsonText<'_>, name: &str, limit: usize) -> Result<String, Error> {
+    let bytes = field(value, name)?.ok_or(Error::BadRequest)?.decode_string().map_err(|_| Error::BadRequest)?;
+    if bytes.len() > limit { return Err(Error::BadRequest); }
+    String::from_utf8(bytes).map_err(|_| Error::BadRequest)
+}
+
+fn object<'a>(value: &JsonText<'a>, name: &str) -> Result<JsonText<'a>, Error> {
+    let item = field(value, name)?.ok_or(Error::BadRequest)?;
+    if item.as_bytes().first() != Some(&b'{') { return Err(Error::BadRequest); }
+    Ok(item)
+}
+
+fn valid_client(params: &JsonText<'_>, info_name: &str, capabilities: &str) -> bool {
+    let Ok(info) = object(params, info_name) else { return false; };
+    text(&info, "name", 256).is_ok() && text(&info, "version", 64).is_ok()
+        && object(params, capabilities).is_ok()
+}
+
+// Field lookup also rejects non-objects and duplicate decoded keys.
+fn legacy_params(params: &JsonText<'_>) -> bool {
+    match field(params, "_meta") {
+        Ok(None) => true,
+        Ok(Some(meta)) => matches!(field(&meta, "io.modelcontextprotocol/protocolVersion"), Ok(None)),
+        Err(_) => false,
+    }
+}
+
+fn matches_header(req: &Request, name: &[u8], expected: &str) -> bool {
+    req.unique_header(name) == Ok(Some(expected.as_bytes()))
+}
+
+fn header_error(id: &str) -> Reply {
+    failure(Status::BadRequest, id, -32020, "Header mismatch")
+}
+
+fn descriptor(entry: &Entry) -> Result<String, Error> {
+    let key = quote(entry.key)?;
+    let description = quote(entry.description)?;
+    Ok(match entry.kind {
+        Kind::Tool => {
+            let schema = if entry.input {
+                r#"{"type":"object","properties":{"input":{"type":"string","maxLength":4096}},"required":["input"]}"#
+            } else { r#"{"type":"object","properties":{}}"# };
+            format!(r#"{{"name":{},"description":{},"inputSchema":{}}}"#, key, description, schema)
+        }
+        Kind::Resource => format!(r#"{{"uri":{},"name":{},"description":{},"mimeType":"text/plain"}}"#,
+            key, key, description),
+        Kind::Prompt => {
+            let args = if entry.input { r#"[{"name":"input","required":true}]"# } else { "[]" };
+            format!(r#"{{"name":{},"description":{},"arguments":{}}}"#, key, description, args)
+        }
+    })
+}
+
+impl<A: Application> Server<A> {
+    fn list(&self, user: u64, id: &str, kind: Kind, label: &str, budget: &Budget<'_>,
+        disclosed: &mut Vec<usize>) -> Reply {
+        let mut rows = String::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.kind != kind { continue; }
+            if budget.stopped() { return empty(Status::ServiceUnavailable); }
+            if self.app.allows(user, entry) {
+                disclosed.push(index);
+                if !rows.is_empty() { rows.push(','); }
+                rows.push_str(&descriptor(entry)?);
+            }
+        }
+        result(id, &format!(r#"{{"{}":[{}]}}"#, label, rows))
+    }
+
+    fn call(&self, user: u64, id: &str, kind: Kind, key: &str, params: &JsonText<'_>,
+        budget: &Budget<'_>, disclosed: &mut Vec<usize>) -> Reply {
+        let Some(index) = self.entries.iter().position(|e| e.kind == kind && e.key == key) else {
+            return failure(Status::Ok, id, -32602, "Unknown entry");
+        };
+        let entry = &self.entries[index];
+        if !self.app.allows(user, entry) { return failure(Status::Ok, id, -32602, "Unknown entry"); }
+        let input = if entry.input {
+            let Ok(value) = object(params, "arguments").and_then(|args| text(&args, "input", 4096)) else {
+                return failure(Status::Ok, id, -32602, "Expected string input");
+            };
+            Some(value)
+        } else {
+            if field(params, "arguments")?.is_some() && object(params, "arguments").is_err() {
+                return failure(Status::Ok, id, -32602, "Expected object");
+            }
+            None
+        };
+        if budget.stopped() { return empty(Status::ServiceUnavailable); }
+        disclosed.push(index);
+        let reply = self.app.invoke(user, entry, input.as_deref(), budget);
+        if budget.stopped() { return empty(Status::ServiceUnavailable); }
+        let value = match reply {
+            Ok(data) if data.len() <= 8192 => quote(&data)?,
+            _ if kind == Kind::Tool => return result(id,
+                r#"{"isError":true,"content":[{"type":"text","text":"Tool execution failed"}]}"#),
+            _ => return failure(Status::Ok, id, -32603, "Invocation failed"),
+        };
+        let payload = match kind {
+            Kind::Tool => format!(r#"{{"content":[{{"type":"text","text":{}}}]}}"#, value),
+            Kind::Resource => format!(r#"{{"contents":[{{"uri":{},"mimeType":"text/plain","text":{}}}]}}"#,
+                quote(key)?, value),
+            Kind::Prompt => format!(r#"{{"messages":[{{"role":"user","content":{{"type":"text","text":{}}}}}]}}"#, value),
+        };
+        result(id, &payload)
+    }
+
+    pub(super) fn dispatch(&self, req: &Request, user: u64, budget: &Budget<'_>,
+        disclosed: &mut Vec<usize>) -> Reply {
+        let body = match req.json() {
+            Ok(document) => document,
+            Err(JsonError::MediaType) => return failure(Status::UnsupportedMediaType, "null", -32600, "Expected application/json"),
+            Err(JsonError::TooLarge | JsonError::TooDeep) => return invalid_request(),
+            Err(_) => return failure(Status::BadRequest, "null", -32700, "Parse error"),
+        };
+        if text(&body, "jsonrpc", 8).ok().as_deref() != Some("2.0") ||
+            field(&body, "result")?.is_some() || field(&body, "error")?.is_some() {
+            return invalid_request();
+        }
+        let method = text(&body, "method", 64)?;
+        let version = req.unique_header(b"MCP-Protocol-Version");
+        let Some(id) = field(&body, "id")? else {
+            let valid_params = match field(&body, "params") {
+                Ok(None) => true,
+                Ok(Some(p)) => legacy_params(&p),
+                Err(_) => false,
+            };
+            if method == "notifications/initialized" && valid_params &&
+                (version == Ok(None) || version == Ok(Some(LEGACY.as_bytes()))) { return empty(Status::Accepted); }
+            return empty(Status::BadRequest);
+        };
+        if id.as_bytes().len() > 512 || (id.decode_string().is_err() &&
+            !matches!(body.field_i64("id"), Ok(Some(_)))) {
+            return failure(Status::BadRequest, "null", -32600, "Invalid id");
+        }
+        let id = std::str::from_utf8(id.as_bytes()).map_err(|_| Error::BadRequest)?;
+        let Ok(version) = version else { return header_error(id); };
+        let params = match field(&body, "params")? {
+            Some(p) if p.as_bytes().first() == Some(&b'{') => p,
+            None => JsonText::parse(b"{}").map_err(|_| Error::Internal)?,
+            _ => return failure(Status::Ok, id, -32602, "Expected params object"),
+        };
+        let modern = version == Some(MODERN.as_bytes());
+        if modern {
+            let Ok(meta) = object(&params, "_meta") else { return header_error(id); };
+            if text(&meta, "io.modelcontextprotocol/protocolVersion", 32).ok().as_deref() != Some(MODERN)
+                || !matches_header(req, b"Mcp-Method", &method) { return header_error(id); }
+            if !valid_client(&meta, "io.modelcontextprotocol/clientInfo", "io.modelcontextprotocol/clientCapabilities") {
+                return failure(Status::Ok, id, -32602, "Invalid client metadata");
+            }
+        } else if version.is_some() && version != Some(LEGACY.as_bytes()) {
+            return send(Status::BadRequest, id, "error",
+                r#"{"code":-32022,"message":"Unsupported protocol version","data":{"supported":["2026-07-28","2025-11-25"]}}"#);
+        } else if method != "initialize" && version.is_none() {
+            return header_error(id);
+        } else if !legacy_params(&params) {
+            return header_error(id);
+        }
+        let target = match method.as_str() {
+            "tools/call" => Some((Kind::Tool, "name")),
+            "resources/read" => Some((Kind::Resource, "uri")),
+            "prompts/get" => Some((Kind::Prompt, "name")),
+            _ => None,
+        };
+        if let Some((kind, key)) = target {
+            let Ok(name) = text(&params, key, 256) else { return failure(Status::Ok, id, -32602, "Missing key"); };
+            if modern && !matches_header(req, b"Mcp-Name", &name) { return header_error(id); }
+            return self.call(user, id, kind, &name, &params, budget, disclosed);
+        }
+        if modern && req.has_header(b"Mcp-Name") { return header_error(id); }
+        match method.as_str() {
+            "initialize" if !modern => {
+                if text(&params, "protocolVersion", 32).is_err() ||
+                    !valid_client(&params, "clientInfo", "capabilities") {
+                    return failure(Status::Ok, id, -32602, "Invalid initialization parameters");
+                }
+                result(id, &format!(r#"{{"protocolVersion":"{}","serverInfo":{},"capabilities":{}}}"#, LEGACY, INFO, CAPS))
+            }
+            "server/discover" if modern => result(id, &format!(
+                r#"{{"supportedVersions":["{}","{}"],"capabilities":{},"_meta":{{"io.modelcontextprotocol/serverInfo":{}}}}}"#,
+                MODERN, LEGACY, CAPS, INFO)),
+            "ping" => result(id, "{}"),
+            "tools/list" => self.list(user, id, Kind::Tool, "tools", budget, disclosed),
+            "resources/list" => self.list(user, id, Kind::Resource, "resources", budget, disclosed),
+            "resources/templates/list" => result(id, r#"{"resourceTemplates":[]}"#),
+            "prompts/list" => self.list(user, id, Kind::Prompt, "prompts", budget, disclosed),
+            _ => failure(if modern { Status::NotFound } else { Status::Ok }, id, -32601, "Method not found"),
+        }
+    }
+}
+
+#[test]
+fn descriptors_escape_application_text() {
+    for kind in [Kind::Tool, Kind::Prompt, Kind::Resource] {
+        let e = Entry { kind, description: "line\n\"☃", input: false, key: "key" };
+        let encoded = descriptor(&e).unwrap();
+        let data = JsonText::parse(encoded.as_bytes()).unwrap();
+        assert_eq!(text(&data, "description", 255).unwrap(), e.description);
+    }
+}

@@ -1,0 +1,55 @@
+#![dialect(Rust)]
+
+//! Use the driver's disposable TLS fixture with a session-local table.
+use fang_mysql::{Config, Connection, Error, Reply, Value};
+use fang_uuid::Uuid;
+use fang_uuid_mysql::{Error as DecodeError, bind, bind_optional, decode};
+use std::fs::File;
+use std::io::Read;
+use std::time::Duration;
+
+fn main() -> Result<(), Error> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 4 { return Err(Error::InvalidInput); }
+    let mut password = Vec::new();
+    File::open(args[1].as_str()).map_err(|_| Error::Io)?
+        .take(1025).read_to_end(&mut password).map_err(|_| Error::Io)?;
+    let address = "127.0.0.1:13306".parse().map_err(|_| Error::InvalidInput)?;
+    let config = Config::new(address, "localhost", &args[2], "fang", "fang", &password)?;
+    let timeout = Duration::from_secs(8);
+    let mut db = Connection::connect(&config, timeout, timeout)?;
+    let Reply::Rows(version) = db.execute("SELECT VERSION()", &[])? else { return Err(Error::Protocol); };
+    assert!(matches!(&version.rows[0][0], Value::Text(bytes) if bytes.starts_with(args[3].as_bytes())));
+
+    db.execute("CREATE TEMPORARY TABLE uuid_fixture (
+        id BINARY(16), variable VARBINARY(16), narrow_id BINARY(15),
+        wide_id BINARY(17), printable CHAR(16) CHARACTER SET utf8mb4)", &[])?;
+    for (canonical, hex) in [
+        ("00000000-0000-0000-0000-000000000000", "00000000000000000000000000000000"),
+        ("ffffffff-ffff-ffff-ffff-ffffffffffff", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"),
+        ("00112233-4455-6677-8899-aabbccddeeff", "00112233445566778899AABBCCDDEEFF"),
+        ("8000ffee-dcba-0000-c0ef-102030405000", "8000FFEEDCBA0000C0EF102030405000"),
+    ] {
+        let id = Uuid::parse_canonical(canonical.as_bytes()).unwrap();
+        db.execute("INSERT INTO uuid_fixture VALUES (?, ?, X'01', X'01', '0123456789abcdef')",
+            &[bind(&id), bind_optional(Some(&id))])?;
+        let reply = db.execute("SELECT id, variable, narrow_id, wide_id, printable,
+            CAST(HEX(id) AS CHAR CHARACTER SET utf8mb4) FROM uuid_fixture WHERE id = ?", &[bind(&id)])?;
+        let Reply::Rows(set) = reply else { return Err(Error::Protocol); };
+        assert_eq!(set.rows.len(), 1);
+        let row = &set.rows[0];
+        assert_eq!(decode(&set.columns[0], &row[0]), Ok(Some(id)));
+        assert_eq!(decode(&set.columns[1], &row[1]), Err(DecodeError::UnexpectedColumn));
+        assert_eq!(decode(&set.columns[2], &row[2]), Err(DecodeError::Length));
+        assert_eq!(decode(&set.columns[3], &row[3]), Err(DecodeError::Length));
+        assert_eq!(decode(&set.columns[4], &row[4]), Err(DecodeError::UnexpectedColumn));
+        assert!(matches!(&row[5], Value::Text(raw) if raw.as_slice() == hex.as_bytes()));
+    }
+    db.execute("INSERT INTO uuid_fixture (id) VALUES (?)", &[bind_optional(None)])?;
+    let reply = db.execute("SELECT id, variable FROM uuid_fixture WHERE id IS NULL", &[])?;
+    let Reply::Rows(nulls) = reply else { return Err(Error::Protocol); };
+    assert_eq!(nulls.rows.len(), 1);
+    assert_eq!(decode(&nulls.columns[0], &nulls.rows[0][0]), Ok(None));
+    assert_eq!(decode(&nulls.columns[1], &nulls.rows[0][1]), Err(DecodeError::UnexpectedColumn));
+    Ok(())
+}

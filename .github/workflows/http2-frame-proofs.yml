@@ -1,0 +1,91 @@
+name: Fang HTTP/2 frame bounds
+
+on:
+  pull_request:
+    paths:
+      - 'src/http2_frame.rt'
+      - 'src/http2_frame/**'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'tests/http2_frame/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazelversion'
+      - '.github/workflows/http2-frame-proofs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  numeric-contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check production theorem and typing chain
+        run: |
+          set -euo pipefail
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:fang
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=text \
+            'mnemonic("RattleTheorem", outputs(".*/fang[.]tests[.]theorem", deps(//:fang)))' > "$RUNNER_TEMP/frame-theorem.txt"
+          grep -E '^[[:space:]]*Target: //:fang[.]tests$' "$RUNNER_TEMP/frame-theorem.txt"
+          # The pinned rule builds a separate theorem with tests. The
+          # production shared library's typing action reads fang.theorem,
+          # not fang.tests.theorem. Check both actual theorem producers.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=text \
+            'mnemonic("RattleTheorem", outputs(".*/fang[.]theorem", deps(//:fang)))' > "$RUNNER_TEMP/frame-production-theorem.txt"
+          grep -E '^[[:space:]]*Target: //:fang$' "$RUNNER_TEMP/frame-production-theorem.txt"
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=text \
+            'mnemonic("RattleTyping", outputs(".*/fang[.]typing", inputs(".*/fang[.]theorem", deps(//:fang))))' > "$RUNNER_TEMP/frame-typing.txt"
+          grep -E '^[[:space:]]*Target: //:fang$' "$RUNNER_TEMP/frame-typing.txt"
+      - name: Check root protocol harness and finite wire fixtures
+        run: |
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --test_output=all //:protocol_test
+          # At this compiler pin, native verdicts with no declared axioms
+          # do not emit an axiom ledger. Inspect the actual action and every
+          # command argument, instead of treating a missing file as evidence.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'mnemonic("RattleVerdict", outputs(".*/protocol_test_harness[.]verdict", inputs(".*/fang[.]tests[.]linked-theorem", deps(//:protocol_test))))' > "$RUNNER_TEMP/frame-verdict.json"
+          python3 -I tests/http2_frame/check_proofs.py --verdict-action "$RUNNER_TEMP/frame-verdict.json"
+          if test -e bazel-bin/protocol_test_harness.verdict.axioms; then
+            test -f bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -s bazel-bin/protocol_test_harness.verdict.axioms
+          fi
+      - name: Reject each planted numerical defect and accept both positive controls
+        run: python3 -I tests/http2_frame/check_proofs.py

@@ -1,0 +1,275 @@
+// Adapted from Fang-Atuin ca23ff34422712debc7572da6b75ee57f863b2ef
+// packages/atuin-record-codec/src/lib.rt (validate_parts, PageWriter and BorrowedPage).
+// The three arms receive the same formatted UUIDs. No strings are pre-quoted.
+use fang::JsonStringRef;
+
+const PAGE_ARMS: &[&[u8]] = &[b"buffer", b"fixed", b"nested"];
+const MAX_LABEL_BYTES: usize = 1024;
+const MAX_DATA_BYTES: usize = 32768;
+const MAX_KEY_BYTES: usize = 8192;
+const MAX_PAGE_ROWS: usize = 128;
+const EMPTY_BATCH: usize = 256;
+const SINGLE_BATCH: usize = 16;
+
+struct RowMetadata {
+    id: [u8; 36],
+    host: [u8; 36],
+    idx: i64,
+    timestamp: i64,
+}
+
+struct PageInput {
+    fixture: Fixture,
+    rows: Vec<RowMetadata>,
+}
+
+impl PageInput {
+    fn new(escaped: bool, rows: usize) -> Self {
+        let fixture = Fixture::new(escaped, rows);
+        let mut metadata = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut id = *b"01234567-89ab-4cde-8123-456789abcd00";
+            id[34] = b'0' + (row / 10) as u8;
+            id[35] = b'0' + (row % 10) as u8;
+            metadata.push(RowMetadata {
+                id,
+                host: *b"abcdef01-2345-4678-9012-3456789abcde",
+                idx: row as i64,
+                timestamp: 1700000000000000000 + row as i64,
+            });
+        }
+        Self { fixture, rows: metadata }
+    }
+}
+
+fn check_limits(row: &RowMetadata, fields: &[&[u8]; 7]) -> Result<(), JsonError> {
+    if row.idx < 0 || row.timestamp < 0 { return Err(JsonError::Invalid); }
+    if fields[3].len() > MAX_LABEL_BYTES || fields[4].len() > MAX_LABEL_BYTES ||
+        fields[5].len() > MAX_DATA_BYTES || fields[6].len() > MAX_KEY_BYTES {
+        return Err(JsonError::TooLarge);
+    }
+    Ok(())
+}
+
+fn checked_plain(value: &[u8]) -> Result<bool, JsonError> {
+    let plain = classify(value)?;
+    if !plain && value.contains(&0) { return Err(JsonError::Invalid); }
+    Ok(plain)
+}
+
+fn checked_ref(value: &[u8], limits: JsonLimits) -> Result<JsonStringRef<'_>, JsonError> {
+    let text = JsonStringRef::new(value, limits)?;
+    if !text.is_plain_ascii() && value.contains(&0) { return Err(JsonError::Invalid); }
+    Ok(text)
+}
+
+impl FixedPage {
+    fn nonnegative(&mut self, value: i64) -> Result<(), JsonError> {
+        let mut digits = [0u8; 20];
+        let mut pos = digits.len();
+        let mut rest = value as u64;
+        loop {
+            pos -= 1;
+            digits[pos] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            if rest == 0 { break; }
+        }
+        self.put(&digits[pos..])
+    }
+
+    fn checked_text(&mut self, value: &[u8], plain: bool) -> Result<(), JsonError> {
+        if plain {
+            self.put(b"\"")?;
+            self.put(value)?;
+            self.put(b"\"")
+        } else {
+            let quoted = quote_json_string_with_limits(value, self.limits)?;
+            self.put(&quoted)
+        }
+    }
+
+    fn push_row(&mut self, row: &RowMetadata, fields: &[&[u8]; 7]) -> Result<(), JsonError> {
+        check_limits(row, fields)?;
+        let version = checked_plain(fields[3])?;
+        let tag = checked_plain(fields[4])?;
+        let data = checked_plain(fields[5])?;
+        let key = checked_plain(fields[6])?;
+        if self.out.len() > 1 { self.put(b",")?; }
+        self.put(b"{\"id\":")?;
+        self.text(&row.id)?;
+        self.put(b",\"idx\":")?;
+        self.nonnegative(row.idx)?;
+        self.put(b",\"host\":{\"id\":")?;
+        self.text(&row.host)?;
+        self.put(b",\"name\":\"\"},\"timestamp\":")?;
+        self.nonnegative(row.timestamp)?;
+        self.put(b",\"version\":")?;
+        self.checked_text(fields[3], version)?;
+        self.put(b",\"tag\":")?;
+        self.checked_text(fields[4], tag)?;
+        self.put(b",\"data\":{\"data\":")?;
+        self.checked_text(fields[5], data)?;
+        self.put(b",\"content_encryption_key\":")?;
+        self.checked_text(fields[6], key)?;
+        self.put(b"}}")
+    }
+}
+
+type PageEncoder = fn(&PageInput, JsonLimits) -> Result<Vec<u8>, JsonError>;
+
+fn encoder(arm: &[u8]) -> Result<PageEncoder, JsonError> {
+    match arm {
+        b"fixed" => Ok(fixed_page),
+        b"nested" => Ok(nested_page),
+        b"buffer" => Ok(buffer_page),
+        _ => Err(JsonError::Invalid),
+    }
+}
+
+fn fresh_page(input: &PageInput, limits: JsonLimits, arm: &[u8]) -> Result<Vec<u8>, JsonError> {
+    let encode = encoder(arm)?;
+    encode(input, limits)
+}
+
+fn page_hint(input: &PageInput, limits: JsonLimits) -> Result<usize, JsonError> {
+    let count = input.rows.len();
+    if count > MAX_PAGE_ROWS || limits.max_bytes() > MAX_DOCUMENT_BYTES { return Err(JsonError::TooLarge); }
+    Ok(reserve(count, false).min(limits.max_bytes()))
+}
+
+fn fixed_page(input: &PageInput, limits: JsonLimits) -> Result<Vec<u8>, JsonError> {
+    let hint = page_hint(input, limits)?;
+    let mut page = FixedPage { out: Vec::with_capacity(hint), limits };
+    page.put(b"[")?;
+    for (i, row) in input.rows.iter().enumerate() {
+        page.push_row(row, &input.fixture.fields(i))?;
+    }
+    page.put(b"]")?;
+    Ok(page.out)
+}
+
+fn nested_page(input: &PageInput, limits: JsonLimits) -> Result<Vec<u8>, JsonError> {
+    page_hint(input, limits)?;
+    let mut page = JsonArray::with_limits(limits);
+    for (i, row) in input.rows.iter().enumerate() {
+        let fields = input.fixture.fields(i);
+        check_limits(row, &fields)?;
+        for field in &fields[3..] { checked_plain(field)?; }
+        let host = JsonWriter::with_limits(limits).string("id", &row.host)?.string("name", b"")?;
+        let data = JsonWriter::with_limits(limits).string("data", fields[5])?
+            .string("content_encryption_key", fields[6])?;
+        let record = JsonWriter::with_limits(limits).string("id", &row.id)?
+            .integer("idx", row.idx)?.object("host", host)?.integer("timestamp", row.timestamp)?
+            .string("version", fields[3])?.string("tag", fields[4])?.object("data", data)?;
+        page = page.object(record)?;
+    }
+    Ok(page.finish())
+}
+
+fn buffer_page(input: &PageInput, limits: JsonLimits) -> Result<Vec<u8>, JsonError> {
+    let hint = page_hint(input, limits)?;
+    JsonBuffer::write_array(limits, hint, input.rows.len(), |page, i| {
+        let row = &input.rows[i];
+        let fields = input.fixture.fields(i);
+        check_limits(row, &fields)?;
+        let version = checked_ref(fields[3], limits)?;
+        let tag = checked_ref(fields[4], limits)?;
+        let data = checked_ref(fields[5], limits)?;
+        let key = checked_ref(fields[6], limits)?;
+        page.object(None)?.string(Some("id"), &row.id)?
+            .integer(Some("idx"), row.idx)?.object(Some("host"))?
+            .string(Some("id"), &row.host)?.string(Some("name"), b"")?.end()?
+            .integer(Some("timestamp"), row.timestamp)?.string_ref(Some("version"), &version)?
+            .string_ref(Some("tag"), &tag)?.object(Some("data"))?
+            .string_ref(Some("data"), &data)?.string_ref(Some("content_encryption_key"), &key)?
+            .end()?.end()
+    })
+}
+
+fn verify_fresh_pages() {
+    let limits = JsonLimits::new(MAX_DOCUMENT_BYTES).unwrap();
+    for escaped in [false, true] {
+        for rows in [0, 1, 100] {
+            let input = PageInput::new(escaped, rows);
+            let expected = fresh_page(&input, limits, b"nested").unwrap();
+            let exact = JsonLimits::new(expected.len()).unwrap();
+            for arm in PAGE_ARMS {
+                assert_eq!(fresh_page(&input, limits, arm).unwrap(), expected);
+                assert_eq!(fresh_page(&input, exact, arm).unwrap(), expected);
+                if let Some(short) = JsonLimits::new(expected.len() - 1) {
+                    assert!(matches!(fresh_page(&input, short, arm), Err(JsonError::TooLarge)));
+                } else {
+                    assert_eq!(expected.as_slice(), b"[]");
+                }
+            }
+        }
+    }
+    let mut input = PageInput::new(false, 1);
+    for arm in PAGE_ARMS {
+        input.fixture.data[0] = vec![0xffu8];
+        assert!(matches!(fresh_page(&input, limits, arm), Err(JsonError::Invalid)));
+        input.fixture.data[0] = vec![0u8];
+        assert!(matches!(fresh_page(&input, limits, arm), Err(JsonError::Invalid)));
+        input.fixture.data[0] = vec![b'x'; MAX_DATA_BYTES + 1];
+        assert!(matches!(fresh_page(&input, limits, arm), Err(JsonError::TooLarge)));
+        input.fixture.data[0] = vec![b'x'; MAX_DATA_BYTES];
+        input.rows[0].idx = -1;
+        assert!(matches!(fresh_page(&input, limits, arm), Err(JsonError::Invalid)));
+        input.rows[0].idx = i64::MAX;
+        assert_eq!(fresh_page(&input, limits, arm).unwrap(), fresh_page(&input, limits, b"nested").unwrap());
+    }
+}
+
+#[test]
+fn fresh_page_output_bounds() { verify_fresh_pages(); }
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let kind = args.next_bytes().unwrap();
+    if kind == b"verify" {
+        assert!(args.next_bytes().is_none());
+        verify_fresh_pages();
+        println!("VERIFIED {} {}", EMPTY_BATCH, SINGLE_BATCH);
+        return Ok(());
+    }
+    let emit = kind == b"emit";
+    let profile = if emit { args.next_bytes().unwrap() } else { kind };
+    assert!(profile == b"page-plain" || profile == b"page-escaped");
+    let arm = args.next_bytes().unwrap();
+    let rows = parse_size(&args.next_bytes().unwrap());
+    if !emit { assert_eq!(args.next_bytes().unwrap(), b"512"); }
+    assert!(args.next_bytes().is_none());
+
+    let input = PageInput::new(profile == b"page-escaped", rows);
+    let limits = JsonLimits::new(MAX_DOCUMENT_BYTES).unwrap();
+    let expected = fresh_page(&input, limits, b"nested").unwrap();
+    // Dispatch by CLI name once, outside both timing loops.
+    let encode = encoder(&arm).unwrap();
+    if emit {
+        let bytes = encode(&input, limits).unwrap();
+        assert_eq!(bytes, expected);
+        println!("{}", std::str::from_utf8(&bytes).unwrap());
+        println!("{} {}", bytes.len(), bytes.capacity());
+        return Ok(());
+    }
+    // Both empty and one-row pages can finish inside one VM clock tick.
+    // Publish batch latency for these sizes and document latency for 100.
+    if rows < 2 {
+        let batch = if rows == 0 { EMPTY_BATCH } else { SINGLE_BATCH };
+        measure(512, || {
+            for _ in 0..batch {
+                let bytes = encode(&input, limits).unwrap();
+                assert_eq!(bytes, expected);
+            }
+            batch * expected.len()
+        });
+        return Ok(());
+    }
+    measure(512, || {
+        let bytes = encode(&input, limits).unwrap();
+        assert_eq!(bytes, expected);
+        bytes.len()
+    });
+    Ok(())
+}

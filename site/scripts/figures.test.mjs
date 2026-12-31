@@ -3,30 +3,32 @@ import test from 'node:test';
 import { figures } from './figures.mjs';
 
 const { render } = figures.get('routine');
-const data = `| Payload | Mode | Clients | Fang req/s | Gin req/s | Req/s Δ | Fang/Gin P99 ms | P99 Δ |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| A & B | New TCP | 1 | 1,000.00 | 500 | +100% | 0.10 / 0.20 | -50% |`;
+const data = `| Payload | Mode | Clients | Fang req/s | Gin req/s | Axum req/s | Keratine req/s | Fang P99 ms | Gin P99 ms | Axum P99 ms | Keratine P99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A & B | New TCP | 1 | 1,000.00 | 500 | 250 | 750 | 0.10 | 0.20 | 0.05 | 0.15 |`;
 
-test('take values only from the adjacent table and scale each metric from zero', () => {
-  const { svg } = render(`\n\n${data}\n\n${data.replace('500', '999')}`);
-  assert.match(svg, /A &amp; B/);
-  assert.match(svg, />1,000\.00</);
-  assert.doesNotMatch(svg, />999</);
-  const widths = Array.from(svg.matchAll(/width="([\d.]+)" height="11"/g), (m) => Number(m[1]));
-  assert.equal(widths.length, 4);
-  assert.ok(widths[0] > 0 && widths[3] > 0);
-  assert.equal(widths[0], 2 * widths[1]);
-  assert.equal(widths[3], 2 * widths[2]);
+test('take all four servers from the adjacent table and scale each metric from zero', () => {
+  for (const name of ['routine', 'extended']) {
+    const { svg } = figures.get(name).render(`\n\n${data}\n\n${data.replace('500', '999')}`);
+    assert.match(svg, /A &amp; B/);
+    assert.match(svg, />1,000\.00</);
+    assert.doesNotMatch(svg, />999</);
+    const series = Array.from(svg.matchAll(/class="s\d"\/><text [^>]+>([^<]+)<\/text>/g), (m) => m[1]);
+    assert.deepEqual(series.slice(0, 4), ['Fang', 'Gin', 'Axum', 'Keratine']);
+    const widths = Array.from(svg.matchAll(/width="([\d.]+)" height="11"/g), (m) => Number(m[1]));
+    assert.deepEqual(widths.map((w) => w / widths[0]), [1, 0.5, 0.25, 0.75, 0.5, 1, 0.25, 0.75]);
+  }
 });
 
 test('zero-only columns produce finite zero widths', () => {
-  const { svg } = render(data.replace('0.10 / 0.20', '0 / 0'));
-  assert.equal(svg.match(/width="0\.00"/g)?.length, 2);
+  const { svg } = render(data.replace('0.10 | 0.20 | 0.05 | 0.15', '0 | 0 | 0 | 0'));
+  assert.equal(svg.match(/width="0\.00"/g)?.length, 4);
 });
 
-test('reject altered units, missing series and malformed numeric cells', () => {
+test('reject altered units, reordered headers, missing series and malformed numeric cells', () => {
   assert.throws(() => render(data.replace('P99 ms', 'P99 s')), /Expected a benchmark table/);
-  assert.throws(() => render(data.replace(' / 0.20', '')), /Unexpected series/);
+  assert.throws(() => render(data.replace('Gin req/s | Axum req/s', 'Axum req/s | Gin req/s')), /Expected a benchmark table/);
+  assert.throws(() => render(data.replace(' | 0.20', '')), /Malformed chart row/);
   for (const bad of ['5,00', 'NaN', '1e5', '-1', '']) {
     assert.throws(() => render(data.replace('500', bad)), /Invalid chart value/);
   }

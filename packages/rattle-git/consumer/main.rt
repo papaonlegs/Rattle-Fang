@@ -1,0 +1,15 @@
+#![dialect(Rust)]
+
+//! Count root entries and recent revisions for an offline backup inventory.
+
+use rattle_git::Repository;
+
+fn main() {
+    let path = std::env::args().nth(1).expect("absolute bare repository directory");
+    let branch = std::env::args().nth(2).expect("branch");
+    let repo = Repository::open(&path).expect("cannot open repository");
+    let tip = repo.resolve(&branch).expect("cannot read branch");
+    let entries = repo.tree(&tip, "").expect("cannot read root");
+    let history = repo.log(&tip, 10).expect("cannot read log");
+    println!("{} entries={} recent={} more={}", tip, entries.len(), history.commits.len(), history.has_more);
+}

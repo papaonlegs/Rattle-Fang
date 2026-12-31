@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Only this loopback consumer brings in Fang, child processes and the FFI.
+rattle_binary(
+    name = "transfer",
+    root = "main.rt",
+    srcs = ["main.rt"],
+    deps = [
+        "@fang//:fang",
+        "@fang_process_stream//:fang_process_stream",
+        "@fang_resilience//:fang_resilience",
+        "@rattle//library/std",
+        "@rattle_process//:rattle_process",
+    ],
+    cc_deps = [],
+    axioms = ["rattle_process::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+)

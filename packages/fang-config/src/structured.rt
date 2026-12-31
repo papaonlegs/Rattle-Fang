@@ -1,0 +1,222 @@
+#![dialect(Rust)]
+
+//! Opt-in tables, dotted paths and homogeneous string lists.
+//! No file, environment, CLI, schema or secret discovery.
+use crate::{bounds, layer_bounds, Error as ParseError, Value};
+
+pub const MAX_DEPTH: usize = 4;
+pub const MAX_TABLES: usize = 64;
+pub const MAX_ITEMS: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    Parse(ParseError),
+    DepthLimit,
+    TableLimit,
+    ItemLimit,
+    DuplicateTable,
+    ShapeConflict,
+    TypeConflict,
+    LayerLimit,
+}
+
+impl From<ParseError> for Error {
+    fn from(error: ParseError) -> Self { Error::Parse(error) }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Setting<'a> {
+    Scalar(Value<'a>),
+    Strings(Vec<&'a str>),
+}
+
+impl<'a> Setting<'a> {
+    fn same_type(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Scalar(Value::Text(_)), Self::Scalar(Value::Text(_))) => true,
+            (Self::Scalar(Value::Integer(_)), Self::Scalar(Value::Integer(_))) => true,
+            (Self::Scalar(Value::Boolean(_)), Self::Scalar(Value::Boolean(_))) => true,
+            (Self::Strings(_), Self::Strings(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin { Implicit, Header, Dotted }
+
+struct Table {
+    path: String,
+    origin: Origin,
+}
+
+pub struct Config<'a> {
+    entries: Vec<(String, Setting<'a>)>,
+    tables: Vec<Table>,
+}
+
+impl<'a> Config<'a> {
+    fn empty() -> Self {
+        Self { entries: Vec::new(), tables: Vec::new() }
+    }
+
+    pub fn entries(&self) -> &[(String, Setting<'a>)] { &self.entries }
+
+    pub fn get(&self, path: &str) -> Option<&Setting<'a>> {
+        for (name, value) in &self.entries {
+            if name == path { return Some(value); }
+        }
+        None
+    }
+
+    /// Explicit projection for the existing flat schema/environment resolver.
+    /// The caller validates sections and lists separately. No name flattening.
+    pub fn root_scalars(&self) -> crate::Config<'_> {
+        let mut entries = Vec::new();
+        for (path, setting) in &self.entries {
+            if !path.as_bytes().contains(&b'.') {
+                if let Setting::Scalar(value) = setting {
+                    entries.push(crate::Entry { key: path.as_str(), value: *value });
+                }
+            }
+        }
+        crate::Config { entries }
+    }
+
+    fn table(&mut self, path: &str, origin: Origin) -> Result<(), Error> {
+        if self.get(path).is_some() { return Err(Error::ShapeConflict); }
+        for existing in &mut self.tables {
+            if existing.path != path { continue; }
+            if origin == Origin::Implicit { return Ok(()); }
+            if existing.origin == Origin::Header ||
+                (existing.origin == Origin::Dotted && origin == Origin::Header) {
+                return Err(Error::DuplicateTable);
+            }
+            existing.origin = origin;
+            return Ok(());
+        }
+        if self.tables.len() == MAX_TABLES { return Err(Error::TableLimit); }
+        self.tables.push(Table { path: String::from(path), origin });
+        Ok(())
+    }
+
+    fn insert(&mut self, path: String, value: Setting<'a>, replace: bool) -> Result<(), Error> {
+        if self.tables.iter().any(|table| table.path == path) { return Err(Error::ShapeConflict); }
+        for (name, prior) in &mut self.entries {
+            if *name == path {
+                if !replace { return Err(ParseError::DuplicateKey.into()); }
+                if !prior.same_type(&value) { return Err(Error::TypeConflict); }
+                *prior = value;
+                return Ok(());
+            }
+        }
+        if !bounds::entry_slot(self.entries.len()) { return Err(ParseError::EntryLimit.into()); }
+        self.entries.push((path, value));
+        Ok(())
+    }
+
+    // The header is absolute. An assignment path is relative to that header.
+    fn path(&mut self, base: &str, token: &str, header: bool) -> Result<String, Error> {
+        let mut path = String::from(base);
+        let mut depth = if base.is_empty() { 0 } else { base.split('.').count() };
+        for part in token.split('.') {
+            depth += 1;
+            if depth > MAX_DEPTH || (header && depth == MAX_DEPTH) { return Err(Error::DepthLimit); }
+            let bytes = part.as_bytes();
+            if bytes.is_empty() || !crate::lower(bytes[0]) || !bytes.iter().all(|b| crate::key_tail(*b)) {
+                return Err(ParseError::InvalidKey.into());
+            }
+            if !bounds::key_bytes(bytes.len()) { return Err(ParseError::KeyLimit.into()); }
+            if path.len() > base.len() {
+                self.table(&path, if header { Origin::Implicit } else { Origin::Dotted })?;
+            }
+            if !path.is_empty() { path.push('.'); }
+            path.push_str(part);
+        }
+        if header { self.table(&path, Origin::Header)?; }
+        Ok(path)
+    }
+}
+
+fn setting<'a>(line: &'a [u8], start: usize) -> Result<(Setting<'a>, usize), Error> {
+    if line.get(start) != Some(&b'[') {
+        let (value, end) = crate::scalar(line, start)?;
+        return Ok((Setting::Scalar(value), end));
+    }
+    let mut items = Vec::new();
+    let mut pos = crate::space(line, start + 1);
+    while line.get(pos) != Some(&b']') {
+        if pos == line.len() { return Err(ParseError::Syntax.into()); }
+        if line[pos] != b'"' { return Err(ParseError::UnsupportedValue.into()); }
+        if items.len() == MAX_ITEMS { return Err(Error::ItemLimit); }
+        let (value, end) = crate::scalar(line, pos)?;
+        let Value::Text(text) = value else { return Err(ParseError::UnsupportedValue.into()); };
+        items.push(text);
+        pos = crate::space(line, end);
+        if line.get(pos) == Some(&b']') { break; }
+        if line.get(pos) != Some(&b',') { return Err(ParseError::Syntax.into()); }
+        pos = crate::space(line, pos + 1);
+    }
+    Ok((Setting::Strings(items), pos + 1))
+}
+
+fn tail(line: &[u8], end: usize) -> Result<(), Error> {
+    let pos = crate::space(line, end);
+    if pos != line.len() && line[pos] != b'#' { return Err(ParseError::Syntax.into()); }
+    Ok(())
+}
+
+fn line<'a>(out: &mut Config<'a>, base: &mut String, bytes: &'a [u8]) -> Result<(), Error> {
+    crate::line_controls(bytes)?;
+    let start = crate::space(bytes, 0);
+    if start == bytes.len() || bytes[start] == b'#' { return Ok(()); }
+    let header = bytes[start] == b'[';
+    let key_start = if header { crate::space(bytes, start + 1) } else { start };
+    if header && bytes.get(key_start) == Some(&b'[') { return Err(ParseError::UnsupportedValue.into()); }
+    let mut end = key_start;
+    while end < bytes.len() && (crate::key_tail(bytes[end]) || bytes[end] == b'.') {
+        end += 1;
+    }
+    let token = std::str::from_utf8(&bytes[key_start..end]).map_err(|_| ParseError::Utf8)?;
+    let sep = crate::space(bytes, end);
+    if header {
+        if bytes.get(sep) != Some(&b']') { return Err(ParseError::Syntax.into()); }
+        tail(bytes, sep + 1)?;
+        *base = out.path("", token, true)?;
+    } else {
+        let path = out.path(base, token, false)?;
+        if bytes.get(sep) != Some(&b'=') { return Err(ParseError::Syntax.into()); }
+        let (value, next) = setting(bytes, crate::space(bytes, sep + 1))?;
+        tail(bytes, next)?;
+        out.insert(path, value, false)?;
+    }
+    Ok(())
+}
+
+pub fn parse<'a>(input: &'a [u8]) -> Result<Config<'a>, Error> {
+    if !bounds::input_bytes(input.len()) { return Err(ParseError::InputLimit.into()); }
+    let _ = std::str::from_utf8(input).map_err(|_| ParseError::Utf8)?;
+    let mut out = Config::empty();
+    let mut base = String::new();
+    let mut start = 0;
+    while start < input.len() {
+        let mut end = start;
+        while end < input.len() && input[end] != b'\n' { end += 1; }
+        let crlf = end < input.len() && end > start && input[end - 1] == b'\r';
+        let stop = if crlf { end - 1 } else { end };
+        line(&mut out, &mut base, &input[start..stop])?;
+        start = end + 1;
+    }
+    Ok(out)
+}
+
+/// A later list replaces the whole earlier list. Empty tables preserve leaves.
+pub fn merge<'a>(layers: &[&Config<'a>]) -> Result<Config<'a>, Error> {
+    if !layer_bounds::admitted(layers.len()) { return Err(Error::LayerLimit); }
+    let mut out = Config::empty();
+    for layer in layers {
+        for table in &layer.tables { out.table(&table.path, Origin::Implicit)?; }
+        for (path, value) in layer.entries() { out.insert(path.clone(), value.clone(), true)?; }
+    }
+    Ok(out)
+}

@@ -9,3 +9,70 @@ rattle_binary(
     o3 = True,
     fallback = False,
 )
+
+# Use the exact same encoders without changing the source or compilation
+# inputs of the timed target. Rename only its entry point in the private
+# generated root, then append the two-marker diagnostic entry point.
+genrule(
+    name = "allocation_source",
+    srcs = ["main.rt", "counted.rt"],
+    outs = ["allocation_probe.rt"],
+    cmd = """
+        sed 's/^fn main() -> io::Result<()> {/fn timing_main() -> io::Result<()> {/' $(location main.rt) > "$@"
+        cat $(location counted.rt) >> "$@"
+    """,
+)
+
+# The shared GDB script looks for the exact sync_allocations::snapshot symbol.
+# This module has its own output tree, separate from benchmarks/sync.
+rattle_binary(
+    name = "sync_allocations",
+    root = "allocation_probe.rt",
+    srcs = ["allocation_probe.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    fuel = 0,
+    const_eval = True,
+    fallback = False,
+)
+
+# Keep the ordinary profile's fixture, baseline encoder and timing protocol.
+genrule(
+    name = "quoted_source",
+    srcs = ["main.rt", "quoted.rt"],
+    outs = ["quoted_profile.rt"],
+    cmd = """
+        sed 's/^fn main() -> io::Result<()> {/fn timing_main() -> io::Result<()> {/' $(location main.rt) > "$@"
+        cat $(location quoted.rt) >> "$@"
+    """,
+)
+
+rattle_binary(
+    name = "json_quoted_profile",
+    root = "quoted_profile.rt",
+    srcs = ["quoted_profile.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    const_eval = True,
+    o3 = True,
+    fallback = False,
+)
+
+# Keep the ordinary payload generator, document bounds and measurement loop.
+genrule(
+    name = "parity_source",
+    srcs = ["main.rt", "parity.rt"],
+    outs = ["parity_profile.rt"],
+    cmd = """
+        sed 's/^fn main() -> io::Result<()> {/fn timing_main() -> io::Result<()> {/' $(location main.rt) > "$@"
+        cat $(location parity.rt) >> "$@"
+    """,
+)
+
+rattle_binary(
+    name = "json_parity_profile",
+    root = "parity_profile.rt",
+    srcs = ["parity_profile.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    const_eval = True,
+    o3 = True,
+    fallback = False,
+)

@@ -33,7 +33,7 @@ The baseline single-exchange API uses blocking `std::net` TCP sockets and accept
 
 Field names are HTTP token bytes with no whitespace before the colon and are compared case-insensitively. Field values allow SP, HTAB, and visible ASCII; other controls, DEL, non-ASCII bytes, and obsolete folding are rejected. HTTP/1.1 requires exactly one non-empty `Host`; HTTP/1.0 permits zero or one, but any present Host must be non-empty after trimming surrounding spaces and tabs. Host values must use an ASCII DNS-style name up to 253 bytes with labels of 1–63 letters, digits, or interior hyphens, optionally followed by a decimal port from 0 through 65535. Bracketed IP literals are unsupported. Host values are not resolved or canonicalized.
 
-Without `Content-Length` or `Transfer-Encoding`, the body is empty. Fang accepts one decimal length of 0 through the configured body limit inclusive. Leading zeros and surrounding spaces or tabs are allowed; duplicates, lists, signs, `Expect`, and `Upgrade` are rejected. Only routed HTTP/1.1 exchanges support [chunked request bodies](#chunked-request-bodies).
+Without `Content-Length` or `Transfer-Encoding`, the body is empty. Fang accepts one decimal length of 0 through the configured body limit inclusive. Leading zeros and surrounding spaces or tabs are allowed; duplicates, lists and signs are rejected. Ordinary listeners reject `Expect` and `Upgrade`. See [binary preflight](#nonblocking-binary-streams) for the opt-in exception. Only routed HTTP/1.1 exchanges support [chunked request bodies](#chunked-request-bodies).
 
 - Head lines require CRLF. A leading empty line causes a 400 and closes the connection, including before a subsequent request on a persistent connection. [RFC 9112 §2.2](https://www.rfc-editor.org/rfc/rfc9112#section-2.2) recommends ignoring at least one such line.
 - The request line is at most 2 KiB including CRLF. The entire head is at most 8 KiB, counted from the first request-line byte through the final CRLF of the terminating empty line. The limit includes delimiters and permits at most 32 fields, excluding the terminating empty line.
@@ -101,7 +101,24 @@ The handler borrows a read-only request. `method()` and `target()` expose the or
 
 `peer_addr()` returns the address and port of the connection's peer, as the listener reported them when it accepted the connection. Every request on a persistent connection returns the same value. Behind a reverse proxy it is the proxy's address, not the client's. `X-Forwarded-For`, `Forwarded` and other fields never change it. Requests from `testing::exchange` have no connection, so the result is `None`. `client_ip()` returns the address of the client, for which an application can [trust its proxies](#client-address-and-trusted-proxies).
 
-`header_values(name)` borrows each matching request-owned value in wire order, ignoring ASCII name case and trimming surrounding spaces and tabs. A missing or invalid name returns no values. An empty field returns one empty slice. Commas and interior whitespace remain intact.
+Request header lookups ignore ASCII name case and borrow bytes from the request. HTTP/1 parsing trims surrounding spaces and tabs. HTTP/2 lookups see the mapped initial fields, including normalized Host and Cookie, without pseudo-fields or trailers. A missing or invalid name has no matches. An empty value is still present. Lookups preserve commas and interior whitespace.
+
+- `header(name)` returns the first matching value as `Option<&[u8]>`. Use it when later occurrences can be ignored.
+- `has_header(name)` reports presence, including empty and repeated fields.
+- `unique_header(name)` returns `Ok(None)` for absence, `Ok(Some(value))` for exactly one occurrence and `Err("repeated header")` for two or more, even when the values agree.
+- These three methods scan existing fields without allocating. `header_values(name)` collects every matching slice into a vector in request order.
+
+For a required singleton, handle duplicates and absence separately before interpreting the bytes. The [input example](../tests/consumer/input_example.rt) maps these cases to field errors.
+
+```rust
+let tenant = match request.unique_header(b"X-Tenant") {
+    Ok(Some(value)) => value,
+    Ok(None) => return Err(InputError::new(InputErrorKind::Missing, b"X-Tenant".to_vec())),
+    Err(_) => return Err(InputError::new(InputErrorKind::Duplicate, b"X-Tenant".to_vec())),
+};
+```
+
+Uniqueness says nothing about a field's grammar. For Basic credentials, the optional [fang-auth extractor](../packages/fang-auth/README.md#extract-basic-credentials-before-a-transfer) checks a single Authorization field, decodes into bounded caller storage and lends the result to the application's verifier.
 
 `cookies()` borrows name and value pairs from every `Cookie` field in wire order. It splits each field on `;`, trims spaces and tabs around each pair, and splits at the first `=`. A name must be a nonempty HTTP token and is case-sensitive. A value is raw: it can be empty, contain further `=` bytes, or keep surrounding quotes, and it is never percent-decoded. Because `;` always separates pairs, a quoted value cannot contain it. Repeated names stay in order; a client can send the same name for several paths or domains, so an application that expects one cookie should reject a repeat. No `Cookie` field yields no pairs. An empty field, an empty segment such as a trailing `;`, a pair without `=`, an invalid name, or more than 64 pairs in total yields `"invalid cookie"` with no partial result. Cookies are untrusted client input.
 
@@ -122,25 +139,93 @@ Percent-encoded digits are accepted because decoding comes first: `%31` is `1`, 
 
 The transport enforces its configured [body limit](#body-limits) before dispatch for both fixed-length and chunked requests. Pair decoding cannot increase the byte count. The helper sends no response: handlers can choose a 400 or map failure to Fang’s fixed 500. Filesystem uploads remain Planned.
 
-`Response::new(status, body)` takes ownership of at most 64 MiB (67,108,864 bytes). When sending, the server enforces its own `response_body_limit` (65,536 bytes by default) and answers a longer body with the fixed 500, as [body limits](#body-limits) describe. `Status` selects one of 200 `Ok`, 201 `Created`, 202 `Accepted`, 204 `NoContent`, 205 `ResetContent`, 304 `NotModified`, 400 `BadRequest`, 401 `Unauthorized`, 403 `Forbidden`, 404 `NotFound`, 406 `NotAcceptable`, 409 `Conflict`, 410 `Gone`, 412 `PreconditionFailed`, 415 `UnsupportedMediaType`, 422 `UnprocessableContent`, 429 `TooManyRequests`, 500 `InternalServerError`, 502 `BadGateway`, or 503 `ServiceUnavailable`, or `Other` from `Status::from_code(code)`. Construction returns `None` above the body cap or for a nonempty 204, 205 or 304. Fang does not add status-specific metadata: a 401 must carry an application-chosen `WWW-Authenticate` challenge added with `add_header`, `Retry-After` for 429 or 503 is optional, and a 304 should repeat the validators, such as `ETag`, that the 200 would carry. Fang does not evaluate conditional request fields; the application decides when a 304 or 412 applies. Status 405 and redirects are available only through the router, `Response::redirect` and `Response::redirect_with`, which add `Allow` and `Location`. A handler can send 500 with its own body through `Status::InternalServerError`, or return `ApplicationError::Internal` for the fixed redacted 500. Adding variants to this unstable public enum can break exhaustive matches. `HEAD` handlers run normally; metadata is sent, but neither a payload nor `Content-Length` is sent for `HEAD`, 204 or 304. A 205 never carries a payload; its response to a non-`HEAD` request carries `Content-Length: 0`, and its response to `HEAD` omits the length like any other.
+`Response::new(status, body)` takes ownership of at most 64 MiB (67,108,864 bytes). When sending, the server enforces its own `response_body_limit` (65,536 bytes by default) and answers a longer body with the fixed 500, as [body limits](#body-limits) describe. `Status` selects one of 200 `Ok`, 201 `Created`, 202 `Accepted`, 204 `NoContent`, 205 `ResetContent`, 206 `PartialContent`, 304 `NotModified`, 400 `BadRequest`, 401 `Unauthorized`, 403 `Forbidden`, 404 `NotFound`, 406 `NotAcceptable`, 409 `Conflict`, 410 `Gone`, 412 `PreconditionFailed`, 415 `UnsupportedMediaType`, 422 `UnprocessableContent`, 429 `TooManyRequests`, 500 `InternalServerError`, 502 `BadGateway`, or 503 `ServiceUnavailable`, or `Other` from `Status::from_code(code)`. Construction returns `None` above the body cap or for a nonempty 204, 205 or 304. Fang does not add status-specific metadata: a 401 must carry an application-chosen `WWW-Authenticate` challenge added with `add_header`, `Retry-After` for 429 or 503 is optional, and a 304 should repeat the validators, such as `ETag`, that the 200 would carry. Fang does not automatically evaluate conditional request fields; the explicit `Request::matches_if_none_match` query below helps the application decide when a 304 applies. Status 405 and redirects are available only through the router, `Response::redirect` and `Response::redirect_with`, which add `Allow` and `Location`. A handler can send 500 with its own body through `Status::InternalServerError`, or return `ApplicationError::Internal` for the fixed redacted 500. Adding variants to this unstable public enum can break exhaustive matches. `HEAD` handlers run normally; metadata is sent, but neither a payload nor `Content-Length` is sent for `HEAD`, 204 or 304. A 205 never carries a payload; its response to a non-`HEAD` request carries `Content-Length: 0`, and its response to `HEAD` omits the length like any other.
 
 `Status::from_code(code)` checks a numeric status and returns `Some(Status::Other(_))` only for a registered 4xx or 5xx code that Fang does not reserve: 400–404, 406, 409, 410, 412, 415, 416, 421–425, 428, 429, 451, 500, 502–504 and 506–508. It returns `None` for informational, success and redirection codes, for unregistered codes and 418, for 511, which [RFC 6585 §6](https://www.rfc-editor.org/rfc/rfc6585#section-6) reserves for intercepting proxies rather than origin servers, and for the statuses that describe Fang's own framing and connection handling: 405, 407, 408, 411, 413, 414, 417, 426, 431, 501 and 505. The status line uses the registered reason phrase. It always returns `Other`, even for a code that also has a named variant; both send the same status line. Fang writes application responses in the request version. Method tokens are routing keys, not full HTTP method implementations; Fang does not tunnel for `CONNECT`. Handler execution is not subject to either I/O deadline.
 
+### Conditional response selection
+
+`Request::matches_if_none_match(entity_tag: &[u8]) -> Result<bool, RequestError>` ([#108](https://github.com/hvckfy/Rattle-Fang/issues/108)) is an explicit, read-only query for an **existing selected representation** on GET and HEAD. Call it after selecting the representation and evaluating any earlier applicable preconditions. Pass the application's current entity tag, including the quotes and optional case-sensitive `W/` marker. The selected tag must be valid in Fang's printable-ASCII response-field subset; an invalid or overlong application tag returns the fixed error `"invalid entity tag"` on GET/HEAD. Other methods return false without evaluating the condition or application tag. The query does not generate an entity tag, set a header, mutate the representation, or select a response status.
+
+The [bounded parser](../src/protocol/validators.rt) validates an incoming list across all matching fields in wire order, including their implicit separators. It borrows bytes, scans the request fields once without collecting a vector, and checks each quoted tag and the complete list before returning a match. Its independent ceilings are 32 field values, 8,192 aggregate field-value bytes and 2,048 bytes per field value or application tag; the existing transport limits still apply. In an incoming opaque tag, commas and backslashes are literal bytes, not list separators or escapes. The incoming grammar includes non-ASCII opaque bytes; the application's currently emit-able tag subset remains printable ASCII. Weak comparison ignores the weak marker but preserves exact opaque bytes. See [RFC 9110 §§8.8.3 and 13.1.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.3).
+
+For the [status consumer](../tests/consumer/status_example.rt), `GET /cached` and `HEAD /cached` select the existing representation tagged `"v1"`. Both 200 and 304 responses include `ETag: "v1"`. A 200 GET sends `Content-Length: 3` and the bytes `v1\n`. HEAD and 304 responses omit both the body and `Content-Length`.
+
+| If-None-Match value after request parsing | Query result | GET | HEAD |
+| --- | --- | --- | --- |
+| Absent, empty list, or no weak match (e.g. `"V1"`) | `Ok(false)` | 200 | 200 |
+| Sole wildcard `*` | `Ok(true)` | 304 | 304 |
+| Matching strong tag `"v1"` or weak match in a valid list such as `"other", W/"v1"` | `Ok(true)` | 304 | 304 |
+| Invalid or over-cap list, including `*, "v1"` or `"v1", not-a-tag` | `Ok(false)` | 200 | 200 |
+
+An invalid application tag instead returns `Err("invalid entity tag")` before evaluating the header. The example uses a fixed valid tag and maps query errors to `ApplicationError::Internal`.
+
+Handlers opt in explicitly. The application chooses the representation, supplies its tag and controls cache policy and authorization. The query leaves other preconditions, date validators and their precedence to the caller.
+
+### Select a single byte range
+
+Call `Request::byte_range(length: u64, strong_etag: &[u8]) -> ByteRange`
+after authorization, representation selection and earlier preconditions.
+Pass the full length and the quoted strong tag for the same immutable
+bytes. For example, the [in-memory handler](../packages/fang-files/http/bench/memory.rt)
+returns 304 immediately when `matches_if_none_match` succeeds. Otherwise
+it selects a window and sets the status and headers itself. The
+[loopback client](../packages/fang-files/http/bench/memory.py) exercises
+the handler without a filesystem or storage package.
+
+| Result | Response for a selected GET representation |
+| --- | --- |
+| `ByteRange::Full` | Send 200 and all bytes. Omit Content-Range. |
+| `ByteRange::Partial { start, bytes }` | Send `Status::PartialContent` (206) and exactly `bytes` bytes starting at `start`. Set `Content-Range: bytes start-last/length` with inclusive `last = start + (bytes - 1)`. |
+| `ByteRange::Unsatisfiable` | Send 416 with `Content-Range: bytes */length`. The example sends an empty body. |
+
+Only GET selects a range. A single `bytes=first-last`, `bytes=first-`
+or `bytes=-suffix` can select a nonempty interval. End positions and
+suffix lengths clip to the representation. A start at or beyond the
+length, a zero suffix or a valid range on an empty object is
+unsatisfiable. The selector checks every digit and caps overflowing
+decimal numbers at `u64::MAX` before comparing the endpoints. If both
+endpoints overflow, the capped start is already outside the object and
+the result is 416. Missing, malformed, reversed, repeated or multiple
+ranges and unknown units select the full representation.
+
+With If-Range, selection requires one exact match to a valid strong
+application tag of at most 256 bytes. A weak tag, date, mismatch,
+malformed tag or repeated condition selects the full representation
+even for an otherwise unsatisfiable range. The [selector](../src/protocol/ranges.rt)
+borrows both fields in one pass without collecting `header_values`.
+Each field value has an 8,192-byte ceiling. Larger values select the
+full representation if admitted by the transport. Requests that skip
+this method incur no range scan.
+
+The [file route](../packages/fang-files/http/src/lib.rt) uses the same
+decision with a retained snapshot. It checks the complete object's
+limit before selection so a failed If-Range can safely fall back to
+200. Do not transform or compress a different representation after
+selecting offsets. Consumers without Fang can still call the
+[standalone selector](../packages/fang-files/src/ranges.rt).
+
+HEAD ignores Range. For an empty buffered 200 or 206 draft, call `Response::head_length(bytes)` once to declare the length of the corresponding GET without reading its payload. The limit is 64 MiB. A rejected call leaves the draft unchanged. `set_body` clears the hint. GET and other methods always use the actual buffered length. Without an explicit hint, ordinary HTTP/1 HEAD omits Content-Length and HTTP/2 keeps its buffered-length behavior. Streaming responses use their separate length option.
+
 ### Multipart form data
 
-`Request::multipart(&limits) -> Result<Vec<MultipartPart>, MultipartError>` copies the parts of a complete `multipart/form-data` body into memory in wire order. It runs after transport framing, so fixed-length and chunked bodies behave alike. It opens no files. The [upload example](../tests/consumer/upload_example.rt) reads one text field and one file.
+`Request::multipart(&limits) -> Result<Vec<MultipartPart>, MultipartError>` copies the parts of a complete `multipart/form-data` body into memory in wire order. `Request::multipart_stream(&limits) -> Result<MultipartStream, MultipartError>` reads the request's content type and copies the boundary and limits. It leaves reading the body to the caller. Both parsers work on decoded body bytes, after HTTP framing. Neither opens files. The [upload example](../tests/consumer/upload_example.rt) handles the same text field and file with both APIs.
 
-Each `MultipartPart` owns its `name`, optional `filename`, optional `content_type` and `data`. A part with a filename is a file, even if the name is empty, as when a browser submits a file input without a selection. Names can repeat. All values are untrusted: a filename is display text that can contain `../`, separators or a drive letter and must never select a path, and Fang does not compare the declared media type with the content.
+Each buffered `MultipartPart` owns its `name`, optional `filename`, optional `content_type` and `data`. A part with a filename is a file even if the filename is empty. Control names can repeat. Treat all values as untrusted. A filename is display text that can contain `../`, separators or a drive letter and must never select a path. Fang does not compare the declared media type with the content.
 
-`MultipartLimits` sets inclusive limits for the number of fields and files, the content bytes of each field and file, and the total content bytes. Defaults are 32 fields of 16,384 bytes, 8 files of 65,536 bytes and 65,536 bytes in total. The server's request body limit applies first and also counts delimiters and part headers, so one default request cannot carry a 65,536-byte file. For larger files, raise [that limit](#body-limits) as well as `file_bytes` and `total_bytes`.
+`MultipartLimits` sets inclusive limits for the number of fields and files, the content bytes of each field and file, and the total content bytes. Defaults are 32 fields of 16,384 bytes, 8 files of 65,536 bytes and 65,536 bytes in total. The [buffered body limit](#body-limits) also counts delimiters and part headers, so one default buffered request cannot carry a 65,536-byte file. On a reader route, set `BodyLimits` for the whole body including that overhead and for elapsed time. Raise `file_bytes` and `total_bytes` separately for larger uploads.
 
 - **Boundary:** The request needs exactly one `Content-Type` field with one `boundary` parameter. Parameters can appear in any order; their names and the media type ignore ASCII case, and whitespace is allowed only around `;`. The value is a token or a quoted string of 1–70 characters from the RFC 2046 boundary set and cannot end with a space. Other well-formed parameters are ignored, with at most 8 in total and no repeated name.
 - **Framing:** The first delimiter starts the body, and only an optional CRLF can follow the closing delimiter. A preamble, an epilogue, whitespace padding, bare LF line endings, and any other bytes after a complete delimiter are errors. Content that only resembles a delimiter is preserved. A closing delimiter without parts yields no parts.
 - **Part headers:** A header block has at most 2,048 bytes and 8 fields, without line folding. It needs one `Content-Disposition: form-data` field with one nonempty `name`; `name` and `filename` are limited to 256 bytes each. Repeated parameters and extended ones such as `filename*` are errors. In quoted values `\"` and `\\` are escapes and any other backslash is literal; percent sequences such as `%22` are not decoded. `Content-Type` can appear once and is returned as sent. `Content-Transfer-Encoding` can appear once and must be `7bit`, `8bit` or `binary`. Other fields are ignored.
 
-`MediaType` reports an unusable request type or boundary, `Malformed` reports invalid or truncated framing and metadata, and `Limit` reports an exceeded caller limit or part header bound. Errors carry no input, and any error discards all parts. A part is checked when its delimiter line is complete, first its headers and then the limits, so a truncated or invalid delimiter is `Malformed` even after content above a limit. The first failing part decides the error. The helper sends no response; the handler chooses the status.
+`MediaType` reports an unusable request type or boundary, `Malformed` reports invalid or truncated framing and metadata, and `Limit` reports an exceeded caller limit or part header bound. These errors carry no input. The first failing part determines the error. Its delimiter must complete before a header or content error takes precedence. An invalid or truncated delimiter therefore gives `Malformed` even after excess content. The streaming parser stops forwarding excess bytes immediately and waits for that delimiter to determine the error. The buffered parser discards all parts on failure. The handler chooses the HTTP status.
 
-Streaming to storage, `multipart/mixed` and nested parts are not supported. Fang checks each part inside the buffered request body and copies its content once, after its limits pass. So the content lengths of all returned parts add up to at most the body size and at most `total_bytes`. This sum is not the memory use of the process: it leaves out the buffered body, names and other metadata, and what the allocator adds.
+Feed only new bytes to `parser.push(block, &mut sink)`. A block can end anywhere, even inside a delimiter or a part header. The synchronous sink receives a `MultipartEvent::Begin { name, filename, content_type, headers }`, zero or more nonempty `Data(bytes)` slices and an `End` for each successful part. The raw `headers` exclude the terminating CRLF pair. All slices are borrowed only during that callback. The [in-memory sink](../tests/consumer/upload_example.rt) copies just the selected file bytes and remembers whether the title had content. The input buffer can be reused after each call.
+
+`End` completes one part. Publish staged output only after reaching body EOF and calling `parser.finish()` successfully. A stricter profile can check `parser.has_final_crlf()` before consuming the parser. A failed push ends delivery with `MultipartStreamError::Input(MultipartError)` or `MultipartStreamError::Sink(E)`. Returning `Err(E)` from the sink stops the call immediately. On a read error, cancellation or parse failure, drop the parser and discard all staged output. The [file adapter](../packages/fang-files/http/README.md#upload-lifecycle) keeps an anonymous file private through those checks.
+
+The streaming parser retains counters, a delimiter of at most 74 bytes and up to 2,052 bytes of header storage including the terminator. It holds no file contents between calls. Temporary parsed metadata, the input block, sink storage and allocator overhead are separate costs. The buffered parser copies accepted contents once, up to `total_bytes` in addition to the request body and metadata. Neither API interprets nested multipart bodies or accepts `multipart/mixed` as the request type.
 
 ### In-memory attachments
 
@@ -214,7 +299,7 @@ Each accepted connection holds one of `workers + queue_capacity` slots until its
 
 The workers share one `epoll` instance. At most two of them wait for reports at a time, and the others rest. A worker that takes a report calls a resting one first if no other worker waits, so a report never waits for a handler while a worker rests. A worker that finds two others waiting first takes a report that is ready, and rests only if there is none. While more workers are busy than there are CPUs, a worker whose turn has lasted 100 microseconds, including its wait for a report, lets other threads run before it takes its next report, so the kernel rarely stops it in the middle of a request. A fixed pool with no surplus workers skips both the turn clock and the crowding check. Adaptive pools keep both checks because the worker count can change. A handler that computes for longer than a scheduler time slice can still be stopped. Calls to resting workers follow one another: in a burst, each further report waits until the called worker has woken. Each HTTP socket keeps one edge-triggered registration, which reports new bytes or a close to one worker. Arrivals that come before a worker takes the report can share it, so nothing depends on the number of reports. The worker that takes the connection from its slot owns the socket and answers every request that it has read, then closes the socket or returns it to its slot. A report that comes while a worker owns the connection serves nothing and leaves a mark in the slot. When the connection returns, the worker arms the registration again only if that mark is set, if its last receive filled the buffer, or if the report said that the peer has closed or the socket has failed. Arming reports everything that is still unread, so no request or close is lost. In all other cases a later arrival makes a new report, and the return needs no system call. Upgraded sessions and [owned continuations](ASYNC_HANDLERS.md) use one-shot registrations. A waiting connection has no buffered bytes, except for the unread suffix that a waiting continuation keeps. A report names the slot and its turn; a worker ignores a report whose turn has passed, so a late report cannot reach the next connection of a slot. The pinned [`epoll` contracts](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/std/src/os/linux.rt#L2020-L2237) do not relate a report to the token of a registration; Fang relies on Linux for that. Ready requests start in the order in which they become readable, not in the order in which connections were accepted. Requests on one connection never overlap, but different workers can serve them.
 
-Partially received requests, synchronous callbacks and blocked writes still occupy workers. The time from accept to the first byte, including any wait for a worker, counts against the first request's read budget. The flag-based acceptor checks the deadlines of waiting connections about every 10 ms. With wakeable shutdown the acceptor can arm a timer for a quiet connection’s next deadline. A connection that sends nothing within the idle timeout closes, even while every worker is busy. Each socket closes by dropping its [owned descriptor](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/third_party/rust/std/src/os/fd/owned.rt).
+Partially received requests, synchronous callbacks and blocked writes still occupy workers. The time from accept to the first byte, including any wait for a worker, counts against the first request's read budget. The flag-based acceptor checks the deadlines of waiting connections about every 10 ms. With wakeable shutdown the acceptor can arm a timer for a quiet connection’s next deadline. A connection that sends nothing within the idle timeout closes, even while every worker is busy. Each socket closes by dropping its [owned descriptor](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/third_party/rust/std/src/os/fd/owned.rt). A registered socket leaves `epoll` first. Otherwise the kernel, if it is looking at the socket for a worker that waits for reports, would close it only when that worker returns, and the client would wait for the end of the connection meanwhile.
 
 With `run_concurrent`, set the one-way stop flag to end admission. The idle acceptor polls about every 10 ms. Admission racing with either kind of stop can add one more socket. At the transition to draining, the acceptor lets no waiting request start, closes the listener and publishes a monotonic cutoff. Strictly before the cutoff, workers can start first requests and the follow-ups that have already arrived. Connections whose request has not started by then close without waiting for active handlers. A connection that is still silent after accept can therefore delay the return until the cutoff or its idle timeout; one that is silent after a response closes at once. Scheduling may delay disposal. Zero drain time permits no waiting request after the transition. A fatal accept excludes waiting requests before releasing the listener. Accept, `epoll` wait and worker startup failures skip drain, wake started workers, wait for them, and return the error. If the kernel refuses to watch an accepted connection, only that connection closes, without a response.
 
@@ -302,17 +387,236 @@ Fang emits fields in insertion order. Across all helpers, metadata is limited to
 - `Response::redirect(location)` returns an empty 302 with one `Location`, or `None`. `Response::redirect_with(status, location)` applies the same checks and lets the application choose `Redirect::MovedPermanently` (301), `Found` (302), `SeeOther` (303), `TemporaryRedirect` (307) or `PermanentRedirect` (308). A client that follows a 307 or 308 automatically must not change the method or drop the body. For 301 and 302 it may rewrite a `POST` to `GET` and drop the body, or keep them, and it follows a 303 with `GET` or `HEAD`. A redirect carries `Content-Length: 0` and no payload; `HEAD` omits the length. The path must be `/` or start with a single `/` and contain nonempty ASCII unreserved segments (letters, digits, `-._~`); a trailing slash is allowed, but `.` and `..` segments are not. The optional query uses the request-target query grammar and excludes percent-encoded C0 and DEL bytes. No absolute or network-path URLs, fragments, backslashes, or path escapes are accepted. The response does not control how a client follows a redirect or what a destination handler does.
 - `set_cookie(name, value)` emits a separate `Set-Cookie` line for each distinct case-sensitive token name. Values can be empty or contain unquoted RFC cookie-octets: printable ASCII other than space, `"`, comma, semicolon, or backslash. Each cookie has exactly `Path=/; Secure; HttpOnly; SameSite=Lax`. Fang emits the header; the cookie helper does not establish TLS or guarantee that a browser accepts the cookie.
 
-Fixed parser rejections, route misses and dispatch failures carry no application metadata.
+Fixed parser rejections carry no application metadata. A matched [completion route](ASYNC_HANDLERS.md#route-owned-application-fields) can attach protected fields even on a dispatch error.
 
 ### Streaming and server-sent events
 
-`Response::stream(producer)` creates a 200 draft; `Response::sse(producer)` also sets `Content-Type: text/event-stream`. Middleware can finish editing the draft before transmission. Replacing the draft or successfully calling `set_body` discards its producer without calling it. HTTP/1.1 streams always close the connection, including when another request is waiting. The finalized head has `Transfer-Encoding: chunked` and no `Content-Length`. On either version, HEAD retains application metadata but omits both framing fields and never calls the producer. Non-HEAD HTTP/1.0 receives a fixed terminal 500 instead.
+`Response::stream(producer)` creates a 200 draft. `Response::sse(producer)` also sets `Content-Type: text/event-stream`. Both constructors and `Response::stream_with` accept `FnOnce(&mut StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static`. Existing `Fn` producers still work. A handler can move a resource directly into the closure and consume it on its only invocation.
+
+The draft owns the producer until dispatch. Middleware can finish editing the draft before transmission. Replacing the draft, successfully calling `set_body`, suppressing the body for HEAD or failing to write the head drops the producer without invoking it. Keep cleanup in the captured owner's destructor so it also runs on these paths. The [process adapter](../packages/fang-process-stream/src/lib.rt) retains its permit through child cleanup. The [file adapter](../packages/fang-files/http/src/lib.rt) moves the selected reader into the GET producer and releases it immediately on HEAD once the length is known.
+
+HTTP/1.1 streams always close the connection, including when another request is waiting. By default the finalized head has `Transfer-Encoding: chunked` and no `Content-Length`. On either version, HEAD retains application metadata, omits chunk framing and never calls the producer. Non-HEAD HTTP/1.0 receives a fixed terminal 500 instead.
+
+`Response::stream_with(status, options, producer)` accepts a payload-bearing `Status`, including the registered codes accepted by `Status::from_code`. Construction rejects 204, 205 and 304 even for an empty stream. No range is selected automatically. For a known size, supply `Some(bytes)` between 0 and 1 TiB inclusive. Fang sends `Content-Length` instead of chunk framing, including on HEAD. Unknown-size HEAD has neither field. Middleware cannot set the framing fields.
+
+```rust
+use fang::{RequestError, Response, Status, StreamOptions, StreamWriter};
+use std::time::Duration;
+
+fn download() -> Result<Response, RequestError> {
+    let options = StreamOptions {
+        content_length: Some(5),
+        idle_timeout: Some(Duration::from_secs(3)),
+        total_timeout: Some(Duration::from_secs(60)),
+        ..StreamOptions::default()
+    };
+    let chunks = vec![b"ab".as_slice(), b"cde".as_slice()];
+    Response::stream_with(Status::Ok, options, move |writer: &mut StreamWriter| {
+        for bytes in chunks { writer.write(bytes)?; }
+        Ok(())
+    })
+}
+```
+
+Fixed-length writes count raw bytes or the encoded SSE event. A unit larger than the remaining length fails before its first byte. Returning early leaves the body incomplete. Once all declared bytes have arrived, a client has a complete HTTP message even if production subsequently fails. With zero length that point is the end of the head. All producer, deadline, cancellation and write failures end the exchange and suppress the next request, including after this point. No padding or second status is sent.
+
+The total clock starts before the head. Each positive transport write renews only the idle clock, including partial writes. An empty write and `flush` check both clocks without extending either. Each override must be positive and at most one day. Total defaults to `ServerConfig.write_timeout` and idle defaults to total. The earlier expiry applies. Set a supplied `Arc<AtomicBool>` to true to cancel cooperatively. A synchronous producer or transport call must return before cancellation can be observed.
 
 The caller-owned `serve_streaming_http1_repeated` driver, used by the optional HTTPS listener, follows this same stream and SSE policy. The two buffered-only drivers never invoke a stream or SSE producer: non-HEAD HTTP/1.0 reaches the native 500 response before transport selection, while HTTP/1.1 stream drafts and HEAD stream drafts on either version receive fixed HTTP/1.0 501 instead. Both buffered-only drivers suppress the payload and `Content-Length` on a recognized HEAD. Ordinary buffered GET and HEAD responses retain their request version in all three drivers.
 
-After writing the complete head and checking the deadline, the exchange worker invokes the producer once with a borrowed `StreamWriter`. `write(bytes)` sends one nonempty chunk; an empty write only checks state. `send_data(text)` sends one UTF-8 SSE event per chunk. It normalizes CR, LF and CRLF to line breaks, prefixes every line (including empty and trailing lines) with `data: ` and appends a blank line. The configured `response_body_limit` bounds **each** raw write or entire encoded event, excluding HTTP chunk framing. Fang checks the size before sending any bytes of that unit, scans borrowed input and uses fixed-size chunk framing scratch. The sum of units may exceed the cap; producer captures, producer allocations and kernel buffers are outside it.
+After writing the complete head and checking the deadline and cancellation, the exchange worker takes the producer and calls it once with a borrowed `StreamWriter`. It never retries the callback after a partial write, failure, cancellation or timeout. `write(bytes)` sends one nonempty unit. An empty write only checks state. `send_data(text)` sends one UTF-8 SSE event per unit. It normalizes CR, LF and CRLF to line breaks, prefixes every line (including empty and trailing lines) with `data: ` and appends a blank line. The configured `response_body_limit` bounds **each** raw write or entire encoded event, excluding HTTP chunk framing. Fang checks the size before sending any bytes of that unit, scans borrowed input and uses fixed-size chunk framing scratch. The sum of units may exceed the cap. Producer captures, producer allocations and kernel buffers are outside it.
 
-There is no asynchronous queue or compression. Writes block on the socket; `flush()` just checks state and deadline, not packet delivery. One monotonic write budget covers the head, synchronous production, every short write and the final chunk. A producer that does not return cannot be interrupted. After producer success Fang writes `0\r\n\r\n` only if no writer error was latched and budget remains. A size error, expired budget, producer error or failed write closes without attempting another status or a clean terminator. A transport failure can leave a partial chunk. Writes can detect a disconnected peer but not necessarily immediately; a client that closes only its write half can still read the stream. An active stream occupies an existing worker; stopping admission does not interrupt the producer or a blocked write, or establish a hard shutdown deadline.
+There is no asynchronous queue or compression. Writes block on the socket; `flush()` just checks state and deadline, not packet delivery. The monotonic total budget covers the head, synchronous production, every short write and the final chunk. A producer that does not return cannot be interrupted. After producer success in chunked mode Fang writes `0\r\n\r\n` only if no writer error was latched and budget remains. A size error, expired budget, producer error or failed write closes without attempting another status or a clean terminator. A transport failure can leave a partial chunk. Writes can detect a disconnected peer but not necessarily immediately; a client that closes only its write half can still read the stream. An active stream occupies an existing worker; stopping admission does not interrupt the producer or a blocked write, or establish a hard shutdown deadline.
+
+### Parked event streams
+
+For mostly idle HTTP/1.1 connections use `ReadyEvents::new` inside
+`RouterBuilder::add_pattern_with_binary`. Register GET and HEAD explicitly.
+[The TCP fixture](../src/sse/tests.rt) passes a single `EventSender` to a
+coordinator. [The TLS fixture](../packages/fang-https-openssl/tests/fixture.rt)
+runs on the optional HTTPS readiness driver. Do not retain borrowed request
+data or block during subscription. HEAD sends the media type without opening
+a subscription. A positive Content-Length within the route limit fails with
+400 before any 100 Continue. Larger declared bodies already fail with 413.
+For chunked input, the decoded size is unknown at admission. A valid
+expectation can receive 100. The first decoded payload span fails with 400
+unless the decoder has already rejected the framing or size. None of these
+failures registers a publisher. HTTP/1.0 receives 501 on binary
+routes without Expect. Synchronous `Response::sse` retains its existing policy.
+
+Each listener slot holds one FIFO. Choose 1–256 pending events, 8–16,384
+encoded bytes per event and a product at most 1 MiB. The budget counts
+any ID line, `data: ` prefixes, line normalization and final LFs. Provision
+space for metadata, the producer's one temporary frame and the transport
+buffers as well. One event can span several HTTP chunks. `send_data` and
+`send_event` never wait for queue capacity or network I/O.
+`Busy` and `Full` leave the event with the caller. Reschedule it through
+bounded application logic or discard it according to the event policy.
+`TooLarge` requires a smaller event. `Closed` is terminal. A notification
+can fail after the FIFO has accepted the event. Fang retries an interrupted
+wake once without enqueueing again. A persistent failure requests
+cancellation, which the owner also checks between polling turns. The
+event may already be on the wire. Neither success nor failure confirms
+peer delivery.
+
+The reader parks between events without reserving a worker. Set both an
+idle write deadline and a total lifetime, each positive and at most one day.
+Both start before the first response head write. Only positive transport
+writes renew the idle deadline. Publishing an event renews neither deadline.
+Choose an idle interval longer than the application heartbeat period.
+Fang never inserts heartbeats or replays events. Dropping the sender asks
+the owner to drain the FIFO and finish. Cancellation, a detected disconnect,
+expiry and shutdown stop further delivery and can leave a partial chunk.
+The owner never starts the terminal zero-size chunk after observing such a failure.
+A TCP FIN alone can leave a parked stream waiting for an event or deadline.
+Sender handles keep a weak reference to the queue and cannot publish to a
+later request.
+
+#### Resume after a disconnect
+
+`send_event(id, text)` writes one `id: ` line before the same data lines.
+A browser stores the ID when the final blank line arrives and returns it in
+`Last-Event-ID` when it reconnects. `send_data` writes no ID and leaves the
+stored one unchanged. Text that looks like an `id:` line stays data.
+
+`EventId::new` accepts 1–256 printable ASCII bytes without an edge space. It
+returns `None` for CR, LF and NUL, which would break the field, and for other
+bytes that Fang refuses or trims in the returned request field. It also
+returns `None` for an empty ID. An empty `id` field makes a browser forget its
+position and omit `Last-Event-ID`, so Fang offers no way to send one.
+
+Read the cursor in the route callback, before subscribing:
+
+```rust
+builder.add_pattern_with_binary(b"GET", b"/jobs/:job/log", body, move |request, _, signal| {
+    let cursor = request.unique_header(b"Last-Event-ID").map_err(|_| ApplicationError::BadRequest)?;
+    let next = logs.position_after(request, cursor)?;
+    let logs = logs.clone();
+    ReadyEvents::new(request, signal, limits, move |sender| logs.subscribe(next, sender))
+}, &[])?;
+```
+
+The coordinator behind `subscribe` publishes the stored events from that
+position:
+
+```rust
+let id = EventId::new(&entry.id).ok_or(ApplicationError::Internal)?;
+sender.send_event(id, &entry.text)
+```
+
+`logs` is application code. The application stores and expires the events,
+interprets the cursor and authorizes every reconnect. Treat the cursor as
+untrusted input. Fang keeps no event after its queue is gone, so publish again
+everything after the cursor, including events that an earlier queue accepted.
+A browser reconnects after the stream ends or breaks. A reply other than a 200
+with this media type, such as a 400 for an unknown cursor, ends its automatic
+reconnection. The [TLS fixture](../packages/fang-https-openssl/tests/fixture.rt)
+contains a complete log route.
+
+### Nonblocking binary streams
+
+Register a dedicated HTTP/1.1 method and pattern with `RouterBuilder::add_pattern_with_binary`. The usual winning route supplies captures. Its global and local pre middleware run before the factory receives the parsed head, an empty body, request values and a `BinarySignal`. A response from a pre callback ends the exchange without calling the factory. Entered contextual post hooks prevent admission. This profile applies the router's security fields, CORS and request ID on a successful reply. Pre-head callback errors follow the route error policy described below. The profile emits no synchronous dispatch-log event.
+
+```rust
+use fang::{ApplicationError, BinaryHeaders, BinaryProgress, BinaryReply, BinaryStream,
+    BodyLimits, ReadyHttpConfig, Response, RouterBuilder, ServerConfig, Status,
+    StreamOptions, run_ready_http1};
+use std::net::TcpListener;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+struct Count { bytes: usize }
+
+impl BinaryStream for Count {
+    fn consume(&mut self, data: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        self.bytes += data.len();
+        Ok(BinaryProgress::Bytes(data.len()))
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        Ok(BinaryReply::Buffered(Response::text(&self.bytes.to_string())?))
+    }
+
+    fn produce(&mut self, _: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        Ok(BinaryProgress::Bytes(0))
+    }
+}
+
+const NOTES: &[u8] = b"Release notes\n";
+
+struct Download { sent: usize }
+
+impl BinaryStream for Download {
+    fn consume(&mut self, _: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        Err(ApplicationError::BadRequest)
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        let options = StreamOptions { content_length: Some(NOTES.len()), ..StreamOptions::default() };
+        Ok(BinaryReply::Stream(Status::Ok, options))
+    }
+
+    fn headers(&mut self, fields: &mut BinaryHeaders) -> Result<(), ApplicationError> {
+        fields.content_type(b"text/plain; charset=utf-8").map_err(|_| ApplicationError::Internal)?;
+        fields.add_header(b"Cache-Control", b"private, no-store").map_err(|_| ApplicationError::Internal)?;
+        fields.add_header(b"Content-Disposition", b"attachment; filename=\"notes.txt\"")
+            .map_err(|_| ApplicationError::Internal)
+    }
+
+    fn produce(&mut self, output: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        let count = output.len().min(NOTES.len() - self.sent);
+        output[..count].copy_from_slice(&NOTES[self.sent..self.sent + count]);
+        self.sent += count;
+        Ok(BinaryProgress::Bytes(count))
+    }
+}
+
+fn serve(listener: &TcpListener, stop: &AtomicBool) -> std::io::Result<()> {
+    let mut routes = RouterBuilder::new(&[]);
+    routes.enable_nosniff();
+    let body = BodyLimits { bytes: 536870912, time: Duration::from_secs(60) };
+    routes.add_pattern_with_binary(b"POST", b"/count", body,
+        |_, _, _| Ok(Count { bytes: 0 }), &[]).unwrap();
+    let empty = BodyLimits { bytes: 1, time: Duration::from_secs(1) };
+    for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+        routes.add_pattern_with_binary(method, b"/notes", empty, |request, _, _| {
+            if request.has_header(b"Transfer-Encoding")
+                || request.header(b"Content-Length").map_or(false, |value| value != b"0") {
+                return Err(ApplicationError::BadRequest);
+            }
+            Ok(Download { sent: 0 })
+        }, &[]).unwrap();
+    }
+    let router = routes.build().unwrap();
+    let limits = ReadyHttpConfig { connections: 16, max_requests: 20,
+        handshake_timeout: Duration::from_secs(3), completion: None };
+    run_ready_http1(listener, &router, stop, &ServerConfig::default(), limits, |stream| Ok(stream))
+}
+```
+
+The `/notes` example serves the full embedded text with a fixed download name.
+It accepts an absent Content-Length or a single zero and rejects chunked input.
+The route limit must be positive, so the factory enforces the empty-body rule.
+GET returns zero bytes from the final producer call to signal EOF. HEAD keeps
+the same metadata and length without calling `produce`. The router supplies
+nosniff and the transport writes Content-Length. This example omits access
+checks, validators and range selection. For a private, versioned object see
+the [file transfer consumer](../packages/fang-files/ready/consumer/main.rt).
+
+For HTTPS, pass the same router to [`HttpsServer::run_ready`](../packages/fang-https-openssl/README.md#readiness-and-completion). All inline methods must return promptly, including disposal. Use a separate bounded coordinator for work that might block. The ordinary worker APIs never invoke binary handlers.
+
+- `consume` accepts a positive prefix of the borrowed decoded input, at most 16 KiB. A short acceptance preserves the suffix. While a span is pending, the owner reads no further socket bytes. Both fixed and chunked input use `BodyLimits` up to 1 TiB and one day. The server idle budget covers pauses between reads or positive consumption. Invalid framing and oversized bodies end in 400 or 413.
+- `admit` runs before `consume`, including on empty requests. The default accepts immediately. Return `BinaryAdmission::Pending` to wait for a signal without reading more bytes or advancing the saved prefix. A refusal uses `Refuse(Response)`, so a 401 can include a challenge and a 503 can include retry information. The connection closes after a refusal.
+- A single case-insensitive `Expect: 100-continue` on HTTP/1.1 with a positive length or chunked body receives one interim reply after successful admission, including when a prefix arrived with the head. Duplicate or unsupported expectations and unsuitable routes receive a final 417 and close. A known oversized length receives 413 before the factory runs. Chunked excess can be known only after the interim reply. Ordinary listeners retain their 400 behavior.
+- `admit_request` and `reply_request` borrow the request head on their respective polls. Their defaults call `admit` and `reply`. A [Git transfer](../packages/fang-git-http/src/ready.rt) can therefore parse credentials again after staging without retaining the decoded bytes. Offload authorization lookups to an application worker.
+- After the complete body, `reply` returns a buffered response eligible for reuse, or `BinaryReply::Stream(status, options)` for a terminal stream. By default pending decisions spend the original total and idle budgets. Return a positive `work_timeout` of at most one day to give admission and post-upload work separate absolute deadlines. Repeated wakes never renew them. The original socket deadlines still apply to actual payload I/O. A peer can half-close its writing side while awaiting a response. A pending owner detects a reset or full hangup, and a silent half-close can retain the slot until the deadline.
+- The [typed download example](../packages/fang-https-openssl/tests/fixture.rt) implements `headers` on the same stream. Set a media type with `BinaryHeaders::content_type` and use `add_header` for ETag, Content-Range, private caching, disposition and checksums. All fields share the ordinary 32-line, 8,192-byte limit with router policy. Duplicate names, controls, reserved fields and conflicting framing invalidate the draft before transmission. For a typed 206 the single byte window must agree with the exact length and total. Send 416 with `bytes */length` and use buffered replies for authentication challenges. With no supplied fields, streams retain their octet-stream default. HEAD suppresses production. The [status and length rules](#streaming-and-server-sent-events) apply.
+- When a binary callback returns an application error before the response head, Fang runs the selected route's error policy and CORS decoration once and closes after the final response. A rejected header draft gets a fixed 500. Cancellation or an expired deadline discards a late result, including one returned by the error policy. After streaming starts, a failure ends the connection.
+- `produce` writes into one borrowed buffer of at most `min(response_body_limit, 16384)` bytes. `Bytes(0)` declares EOF even after filling an exact known length. Fang requests another unit only after all previous bytes are written. A producer error, an out-of-range count or a deadline ends delivery. No clean terminal chunk follows a failed unknown-length producer.
+- `Pending` from any method parks the connection. Publish state before calling `signal.notify()`. A notification can arrive before parking, and multiple signals can coalesce. Recheck actual availability on every callback. `cancel` requests terminal disposal. `is_cancelled` and `is_closed` let an external producer release resources. After retirement, a retained handle keeps no event descriptor. User code owns all queue and work limits.
+- A dedicated nonblocking listener has 1–64 slots and serves 1–100 sequential requests per socket. Each binary transfer uses its slot's 16 KiB input, one bounded header and at most one output unit plus eight framing bytes, one eventfd and the callback's state. Input payload size does not determine Fang's buffer capacity. Kernel buffers, TLS state and application allocations are additional. Stop and deadlines are checked between turns with a maximum epoll wait of 10 ms. A TCP reset cancels a parked producer. A peer that stops sending can still read output, so a FIN alone does not cancel it.
+
+The [independent client](../packages/fang-https-openssl/tests/https_integration.py) drives the [same router](../packages/fang-https-openssl/tests/fixture.rt) over TCP and TLS, including controlled pauses, late wake attempts, cancellation, large binary payloads, pipelining, and ordinary requests alongside a stalled reader. The [comparison procedure](benchmarks.md#http1-readiness-comparison) measures a separate held-work scenario.
 
 ### Bounded JSON (implemented; hosted verification passed)
 
@@ -322,7 +626,23 @@ There is no asynchronous queue or compression. Writes block on the socket; `flus
 
 `JsonText::decode_string()` decodes only a string root into owned UTF-8 bytes. `quote_json_string(bytes)` returns an owned quoted document. It preserves non-ASCII UTF-8, escapes quote and backslash, and writes C0 controls as `\u00xx`. The output limit includes quotes and expansion. Decoded strings can contain NUL and other controls; they are not validated HTTP fields or HTML. The helpers do not promise recovery from allocation failure.
 
+For repeated values, prepare `JsonQuoted::new(bytes, limits)` once. The result owns exactly one escaped UTF-8 string with its quotes. `JsonBuffer::quoted(Some("name"), &prepared)` appends an object member. Pass `None` for an array item. Field names still use ordinary quoting. Each append checks key placement, separators and the destination budget including reserved closing delimiters. A quoted string cannot supply an object, an arbitrary JSON fragment or a caller-declared escape flag. Applications bound cache size and invalidate entries when data changes. For one-off strings, use `JsonBuffer::string` to avoid retaining an extra buffer.
+
 The standalone codecs also accept an explicit immutable `JsonLimits`: `JsonLimits::new(max_bytes)` returns `Some` for ceilings from 2 through 67,108,864 encoded bytes, inclusive, and `None` otherwise. `JsonLimits::standard()` selects the existing 65,536-byte default. `JsonText::parse_with_limits(bytes, limits)`, `JsonTree::parse_with_limits(bytes, limits)`, and `quote_json_string_with_limits(bytes, limits)` use that explicit encoded-document ceiling. All old entry points retain their 64 KiB limit; depth, indexed value count, root field lookup, grammar, UTF-8 and duplicate policy are unchanged. The tree uses the same one-pass document index. A validated child slice cannot exceed its original document, but accessing or decoding it is not an allocation reservation. The HTTP helpers `Request::json_with_limits(limits)`, `Request::json_object_with_limits(limits)` and `Request::json_tree_with_limits(limits)` perform the same media check and apply an explicit document ceiling to an already admitted buffered request. `Response::json_with_limits(status, body, limits)` validates owned JSON bytes without reformatting, and `Response::json_string_with_limits(status, value, limits)` checks the same ceiling after quoting. Both retain the same forbidden-content statuses and media type. Set the HTTP/1 listener's `request_body_limit` and `response_body_limit` to cover the intended codec ceiling; transport still enforces the request cap before dispatch and the response cap on callback output. A lower codec limit rejects a document even when the transport permits it. The optional concurrent `request_body_budget` limits held request body reservations, not JSON indexes, decoded values, paths, writers or responses. A larger codec ceiling does not configure the server automatically. The cleartext HTTP/2 pilot retains its existing 64 KiB body limits; its aggregate reservation and unavailable reader-route behavior are unchanged. No larger HTTP/2 or streaming JSON support is implied. Application quotas and available memory remain necessary.
+
+For an application that needs distinct rejection categories, use
+`request.indexed_json(limits)`. Match `JsonIndexError::Document(error)` to
+propagate the original `JsonError` for media type, size, UTF-8, syntax or
+depth. Map `JsonIndexError::IndexFull` to the application record limit.
+The parser stops appending nodes at 8,192 values and finishes validating
+the suffix in the same pass. Invalid tails keep their document error.
+Only a complete index reaches application code. Field lookup, duplicate
+detection and application alias precedence remain separate. Existing
+`json_tree_with_limits` keeps its generic document error and early exit.
+
+For output, use `JsonWriter` for flat records and `JsonBuffer` for nested
+pages and envelopes. Both validate strings. Retain the application's own
+schema, record count limits and field ordering during migration.
 
 `JsonError` carries no input. `MediaType` means the request field check failed; `Invalid` means malformed JSON or UTF-8; `TooLarge` and `TooDeep` report the byte and container limits; `NotString` and `NoContent` report the string-root restriction and a status that cannot carry content (204, 205 or 304). A handler can explicitly return `Status::BadRequest` for rejected input or map an error to a static `RequestError` for Fang's fixed 500. These helpers do not send responses themselves. The transport still rejects oversized declared bodies before dispatch with 413.
 
@@ -367,7 +687,7 @@ bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_
 - **Missing and null:** A required field rejects absence as missing and `null` as a wrong type. An optional field returns `None` for both, and `JsonWriter::null` writes `null`. A record that must tell them apart, such as a partial update, can use [`JsonTree`](#nested-json).
 - **Unknown fields:** They are ignored, even when repeated, and cannot be detected.
 - **Duplicates:** A repeated record field is an error, even if the values are equal. Names compare after escape decoding. The writer does not detect names that the application repeats.
-- **Bounds:** Input has the 65,536-byte, 32-level and 32-root-member limits, and unknown members count toward the last. Each field call scans the document again; an optional integer scans it twice. The writer limits the complete document to 65,536 bytes. Each value is quoted in its own buffer of at most that size before it is copied.
+- **Bounds:** Input can have 32 levels and 32 root members, and unknown members count toward the last. The byte limits of input and of the complete written document are 65,536 by default. `json_object_with_limits(limits)` and `JsonWriter::with_limits(limits)` select [another ceiling](#bounded-json-implemented-hosted-verification-passed) from 2 bytes through 64 MiB; the other limits stay. Each field call scans the document again. The writer quotes a string directly into the document and stops when the space that is left is used up.
 - **Encoding order:** Fields appear in call order without extra whitespace. A failed call consumes the writer, so a partial document cannot be sent. `Response::json` validates the finished document again.
 
 Calls run in the order the application makes them, so the first failure is the one reported. Errors contain only field names chosen by the application, never submitted bytes. `JsonRecordError::response()` maps them to a JSON body such as `{"error":"missing","field":"title"}`:
@@ -394,13 +714,15 @@ Fang has no declarative validation. The handler checks lengths and ranges and re
 | `nullable()` | `None` only for `null` |
 | `items()` | The elements of an array, in order |
 | `string()`, `integer()`, `boolean()` | The conversions of [typed records](#typed-json-record-contract) |
+| `borrow_string()` | The bytes of a string without a copy, or `None` for a string that is written with an escape |
 | `number()` | The nearest `f64` |
 | `text()` | The original spelling as a `JsonText` |
 
-- **One parse:** A field or element is found through the index. `field()` compares the names of one object and skips the contents of its members. `string()` and `number()` scan only their own value.
-- **Bounds:** Input has the 65,536-byte and 32-level limits of [bounded JSON](#bounded-json-implemented-hosted-verification-passed) and at most 8,192 values. Every object, array and scalar counts, unknown members included. An object can have any number of members within that. The index takes 40 bytes per value on a 64-bit system, so at most 320 KiB, plus the spare capacity of a growing vector.
+- **One parse:** A field or element is found through the index. `field()` compares the names of one object and skips the contents of its members. `string()`, `borrow_string()` and `number()` scan only their own value. The parser passes text that nobody asked for with a [proven byte scan](GUARANTEES.md#json-strings-that-nobody-reads) and decodes nothing.
+- **Strings without a copy:** `borrow_string()` returns the same bytes as `string()`, borrowed from the parsed document. Text outside ASCII needs no escape, so it is borrowed as well. One escape anywhere in the string, such as `\n` or a surrogate pair, returns `None`, and `string()` then decodes the value. The bytes cannot outlive the parsed body, so copy what a longer-lived record keeps.
+- **Bounds:** Input can have 65,536 bytes by default, 32 levels and 8,192 values. `json_tree_with_limits(limits)` changes only the byte limit, to [a ceiling](#bounded-json-implemented-hosted-verification-passed) from 2 bytes through 64 MiB, and the server must admit a body of that size. For example, the [large body example](../tests/consumer/large_body_example.rt) refuses a document above 64 KiB with the default call and reads and writes it with explicit limits. Every object, array and scalar counts, unknown members included. An object can have any number of members within that. The index takes 40 bytes per value on a 64-bit system, so at most 320 KiB, plus the spare capacity of a growing vector.
 - **Numbers:** `number()` rounds to the nearest `f64`, and a tie goes to the value with an even last bit. A number beyond the finite range is `OutOfRange`. A number too close to zero becomes zero. `integer()` still rejects `1.0` and `1e3`. An `f64` cannot hold most decimal fractions exactly; for money, send an integer of the smallest unit or convert the digits from `text()`.
-- **Errors:** `InputError` has a `kind()` and a `path()` such as `lines[2].price`. The path is empty for the whole document. It contains only names that the application asked for and element positions, never submitted values. A name that contains `.` or `[` is not escaped. `invalid()` creates the error for a broken application rule. `response()` uses the body format and statuses of `JsonRecordError`, with the path in `field`. Every failure of `json_tree()` itself is `Document`.
+- **Errors:** `InputError` has a `kind()` and a `path()` such as `lines[2].price`. The path is empty only for the whole document. An empty name at the start of a path is written as `[""]`, so `{"":{"x":1}}` has the paths `[""]` and `[""].x`; a later empty name leaves nothing between its dots, as in `a..b`. The path contains only names that the application asked for and element positions, never submitted values. The index stores each position, so building a path takes no longer for a late element than for the first one. A name that contains `.` or `[` is not escaped. `invalid()` creates the error for a broken application rule. `response()` uses the body format and statuses of `JsonRecordError`, with the path in `field`. Every failure of `json_tree()` itself is `Document`.
 - **Writing:** `JsonWriter::object` and `JsonWriter::array` put a finished `JsonWriter` or `JsonArray` into an object, and `JsonArray` has the same calls without names. A nested value is always complete, so the document is always valid JSON. The default limits are 65,536 bytes and 32 levels for the complete document. `JsonWriter::with_limits(limits)` and `JsonArray::with_limits(limits)` opt into a different complete-document byte ceiling. Every appended child, key, escaped value, colon, comma and closing delimiter must fit the receiving container's limit, even if the child has a larger independent limit. Each level copies its contents once more. A writer escapes keys and strings into its output and can hold a completed child alongside it. Capacity growth, those simultaneous allocations and independent writers are not a single memory quota. The indexed tree's 8,192-value limit is distinct from the writer's encoded-byte and depth bounds. Use the matching explicit response helper and HTTP/1 server caps for larger finished documents; the old response constructors retain the default 64 KiB admission.
 - **Written numbers:** `number()` writes the shortest decimal that reads back as the same `f64`. It has no exponent, so `1e21` is written with 22 digits, and a whole number has no fraction. Infinities and NaN are `JsonError::Invalid`.
 
@@ -409,6 +731,16 @@ Fang has no declarative validation. The handler checks lengths and ranges and re
 Start with `JsonBuffer::with_capacity(limits, bytes)`. Open the root with `object(None)` or `array(None)`. Pass `Some(name)` for object members and `None` for array items. Write scalars with `string`, `integer`, `number`, `boolean` or `null`. Call `end()` once per container. Only `finish()` on a single closed root returns bytes. Every failed step consumes the writer, so a partially escaped string or incomplete object cannot be published.
 
 The writer reserves space for every pending delimiter and checks UTF-8, the complete encoded byte limit and the 32-level depth limit. The initial reservation is a hint. Vector capacity may exceed encoded length. To reuse storage you still own, pass `JsonBuffer::reuse(limits, bytes, retain)`. This clears the length and drops storage whose capacity exceeds either the retention cap or the document limit. Clearing a vector does not erase its memory.
+
+When the row count is known, `JsonBuffer::write_array(limits, capacity, rows, append)` returns a complete root array. For zero rows it returns the two bytes `[]` without reserving the capacity hint or invoking the callback. Otherwise the callback receives the writer and each zero-based row index in order. It must append content and return the open root array with the same limit. An unfinished child, closing the root, changing the limit or returning an unchanged writer fails with `JsonError::Invalid`. The row count controls callback invocations. The application is responsible for writing one item per invocation. Use the incremental API when the final count is unknown.
+
+Choose the string operation based on when validation happens.
+
+- Use `string` when writing raw bytes directly. Fang checks plain ASCII in groups of eight bytes and validates UTF-8 before escaping other input.
+- When validating a row before writing it, call `JsonStringRef::new(bytes, limits)` and pass the result to `string_ref`. The constructor bounds the scan by the raw length plus two quotes and rejects invalid UTF-8. It borrows the original bytes. Each append checks the actual destination limit, including escape expansion, names, separators and pending delimiters. A successful constructor alone cannot guarantee that a document fits.
+- For the same value across many documents, `JsonQuoted` owns the encoded string, including all escapes. This trades an allocation and retained storage for avoiding repeated escape work.
+
+The [borrowed page example](../benchmarks/json-page/parity.rt) keeps the record policy in the caller. An application that excludes NUL can skip its NUL scan when `is_plain_ascii()` is true. This predicate accepts DEL and excludes control bytes below 32, double quotes, backslashes and non-ASCII bytes. It does not enforce a printable-only policy. The application still chooses field order, validates identifiers and numeric ranges, and maps errors to its wire protocol.
 
 For independently constructed children, `JsonWriter::with_capacity(bytes)` and `JsonArray::with_capacity(bytes)` keep the default 64 KiB document limit. See the [paired writers](../benchmarks/sync/main.rt) and [completion body rules](ASYNC_HANDLERS.md#owned-result-completion).
 
@@ -429,7 +761,7 @@ Path, query, form, header and JSON values can share one error type, `InputError`
 - **Repeated names:** `field` and `optional` return `Duplicate`; `all` returns every value in wire order. `header_values` returns every matching field, so an application that needs exactly one reports `Missing` for none and `Duplicate` for several, as `tenant` in the example does.
 - **Cost:** `query_values()` and `form_values()` decode all pairs, so call each once per request and pass the result on when several functions need it.
 - **Application rules:** `invalid()` rejects a value that was read. For a rule about several fields, choose the field to name, or use `InputError::new`.
-- **Several errors:** `InputErrors::keep(result)` returns the value as `Some`, or records the error. `response()` builds `{"errors":[{"error":"missing","field":"limit"}]}` with the objects of a single error, in call order. The status is 422 if every error is `Invalid` and 400 otherwise. It keeps the first 32 errors.
+- **Several errors:** `InputErrors::keep(result)` returns the value as `Some`, or records the error. `response()` builds `{"errors":[{"error":"missing","field":"limit"}]}` with the objects of a single error, in call order. The status is 422 if every error is `Invalid` and 400 otherwise. It keeps the first 32 errors. Paths can be long enough that even these exceed the 65,536 bytes of a response. The list then ends before the first error that does not fit, and `"truncated":true` follows it. The status still covers every kept error.
 - **Names:** The error names the field and not its source, so give the values of one endpoint different names.
 
 Fang has no trait for this. Without procedural macros, an implementation would still name and convert each field, and the trait would only shorten the call that starts the conversion.

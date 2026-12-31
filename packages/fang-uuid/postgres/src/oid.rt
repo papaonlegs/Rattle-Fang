@@ -1,0 +1,8 @@
+#![dialect(Rattle)]
+
+#[total]
+pub(super) fn accepts(value: u32) -> bool
+    ensures { cond result (value ≡ 2950) (value ≢ 2950) }
+{
+    value == 2950
+}

@@ -3,6 +3,9 @@
 //! Single-client diagnostic for the disposable PostgreSQL TLS fixture.
 use fang_postgres::{DmlPolicy, Error, Field, FieldRef, Parameter, TransactionStatus};
 use fang_postgres_secure::{Config, pool};
+use fang_postgres::{QueryResult, Settlement, StatementError, Transaction, TransactionMode, TransactionOutcome};
+use fang_postgres_secure::SecureTransport;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 const PAGE: &str = "SELECT n::int4 FROM generate_series(1,100) AS n";
@@ -11,6 +14,13 @@ const INSERT: &str = "INSERT INTO sync_probe VALUES ($1)";
 const WRITE: &str = "INSERT INTO public.fang_scoped_probe VALUES ($1)";
 const COUNT: &str = "SELECT count(*) FROM public.fang_scoped_probe";
 const BEGIN_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE";
+
+fn write(tx: &mut Transaction<'_, '_, SecureTransport>, first: QueryResult, n: i32)
+    -> Result<Settlement<(), ()>, StatementError> {
+    assert_eq!(first.rows, vec![vec![Field::I64(n as i64)]]);
+    assert_eq!(tx.execute(WRITE, &[Parameter::I32(n)], DmlPolicy::InsertOne)?, 1);
+    Ok(Settlement::Commit(()))
+}
 
 fn main() -> Result<(), Error> {
     let timeout = Duration::from_secs(5);
@@ -30,9 +40,11 @@ fn main() -> Result<(), Error> {
     let password = std::fs::read(path.as_str()).map_err(|_| Error::Io)?;
     let address = "127.0.0.1:15434".parse().map_err(|_| Error::InvalidInput)?;
     let config = Config::new(address, "localhost", &ca, "fang", "fang", &password)?.with_read_ahead(buffered);
-    let writes = mode == "strict-write" || mode == "scoped-write";
+    let writes = mode.ends_with("-write");
+    let scoped = writes && mode != "strict-write";
     let db = pool(config, 1, timeout)?.with_controlled_reads(&[PAGE, COUNT], 1)?;
-    let db = if mode == "scoped-write" { db.with_scoped_inserts(&[WRITE])? } else { db };
+    let db = if scoped { db.with_scoped_inserts(&[WRITE])? } else { db };
+    let db = if mode == "prepared-write" { db.with_prepared_inserts(1)? } else { db };
     if writes {
         let mut setup = db.checkout(timeout)?;
         setup.query("CREATE TABLE public.fang_scoped_probe(n int PRIMARY KEY)", &[])?;
@@ -55,13 +67,30 @@ fn main() -> Result<(), Error> {
                 assert_eq!(n, 100);
                 assert!(page.rows.is_empty());
             }
-            "strict-write" | "scoped-write" => {
+            "strict-write" | "scoped-write" | "prepared-write" => {
                 let active = TransactionStatus::InTransaction;
                 lease.query_command_with_timeout(BEGIN_WRITE, &[], b"BEGIN", active, timeout)?;
                 let inserted = lease.query_dml_with_timeout(WRITE, &[Parameter::I32(i)],
                     DmlPolicy::InsertOne, active, timeout)?;
                 assert_eq!(inserted.affected_rows, 1);
                 assert_eq!(lease.query(COUNT, &[])?.rows, vec![vec![Field::I64(i as i64 + 1)]]);
+            }
+            "managed-write" | "pipelined-write" => {
+                let stop = AtomicBool::new(false);
+                let report = if mode == "pipelined-write" {
+                    lease.settle_transaction_with_read(COUNT, &[], timeout, &stop, |tx, first| write(tx, first, i))
+                } else {
+                    lease.settle_transaction(TransactionMode::ScopedReadCommittedWrite, timeout, &stop, |tx| {
+                        let first = tx.select(COUNT, &[])?;
+                        write(tx, first, i)
+                    })
+                };
+                assert_eq!(report.outcome, TransactionOutcome::Committed(()));
+                report.cleanup?;
+                after = report.stats.ok_or(Error::Closed)?;
+                lease = db.checkout(timeout)?;
+                assert_eq!(lease.stats(), Some(after));
+                continue;
             }
             "single" | "batch" => {
                 lease.begin()?;
@@ -97,13 +126,24 @@ fn main() -> Result<(), Error> {
     let hits = after.cache_hits - before.cache_hits;
     let resets = after.resets - before.resets;
     let reads = after.tls_reads - before.tls_reads;
-    let retained = mode == "controlled" || mode == "scoped-write";
+    let retained = mode == "controlled" || scoped;
     assert_eq!(exchanges, match mode.as_str() {
-        "controlled" => 30, "strict" | "scoped-write" => 40, "strict-write" => 50, "batch" => 60, _ => 1050,
+        "controlled" => 30,
+        "strict" | "scoped-write" | "prepared-write" => 40,
+        "strict-write" => 50,
+        "batch" => 60,
+        "managed-write" => 40,
+        "pipelined-write" => 30,
+        _ => 1050,
     });
     assert_eq!(hits, if retained { 9 } else { 0 });
     assert_eq!(resets, if retained { 0 } else { 10 });
     assert!(reads > 0 && exchange_ns > 0);
+    if scoped {
+        let inserts = lease.insert_stats().ok_or(Error::Closed)?;
+        assert_eq!((inserts.parses, inserts.hits), if mode == "prepared-write" { (1, 9) } else { (10, 0) });
+        eprintln!("registered inserts: {} parses, {} hits, {} request bytes", inserts.parses, inserts.hits, inserts.request_bytes);
+    }
     println!("{} {} {} {} {} {} {} {}", mode, buffered, exchanges, hits, resets, reads, elapsed, exchange_ns);
     Ok(())
 }

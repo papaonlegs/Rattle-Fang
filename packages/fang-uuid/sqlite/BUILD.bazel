@@ -1,0 +1,37 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+rattle_library(
+    name = "fang_uuid_sqlite",
+    deps = ["@fang_sqlite//:fang_sqlite", "@fang_uuid//:fang_uuid", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_binary(
+    name = "roundtrip",
+    root = "tests/roundtrip.rt",
+    srcs = ["tests/roundtrip.rt"],
+    deps = [
+        ":fang_uuid_sqlite",
+        "@fang_sqlite//:fang_sqlite",
+        "@fang_uuid//:fang_uuid",
+        "@rattle//library/std",
+    ],
+    cc_deps = [],
+    proved = True,
+    proves_on_build = True,
+    fallback = False,
+    unproved = [],
+    axioms = [
+        "fang_sqlite::ffi::fang_sqlite_open",
+        "fang_sqlite::ffi::fang_sqlite_close",
+        "fang_sqlite::ffi::fang_sqlite_bind",
+        "fang_sqlite::ffi::fang_sqlite_cell",
+        "fang_sqlite::ffi::fang_sqlite_columns",
+        "fang_sqlite::ffi::fang_sqlite_copy",
+        "fang_sqlite::ffi::fang_sqlite_finish",
+        "fang_sqlite::ffi::fang_sqlite_prepare",
+        "fang_sqlite::ffi::fang_sqlite_step",
+        "fang_sqlite::ffi::fang_sqlite_tx",
+    ],
+    foreign_stack = 524288,
+)

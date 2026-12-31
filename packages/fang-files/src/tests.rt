@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::cell::Cell;
+
+#[test]
+fn both_http_adapters_share_one_bounded_file_header_profile() {
+    let mut field = b"multipart/form-data; boundary=".to_vec();
+    assert!(SingleFile::new(&field).is_err());
+    field.extend_from_slice(&[b'a'; 70]);
+    let profile = SingleFile::new(&field).unwrap();
+    field.push(b'a');
+    assert!(SingleFile::new(&field).is_err());
+    for &invalid in &[b"multipart/form-data; boundary=\"a\"".as_slice(),
+        b"multipart/form-data; boundary=a b", b"multipart/form-data; boundary=a; charset=utf-8"] {
+        assert!(SingleFile::new(invalid).is_err());
+    }
+    let mut header = b"Content-Disposition: form-data; name=\"file\"; filename=\"".to_vec();
+    header.extend_from_slice(&[b'f'; 256]);
+    header.push(b'"');
+    assert!(profile.check(&header).is_ok());
+    let mut oversized = header.clone();
+    oversized.pop();
+    oversized.extend_from_slice(b"f\"");
+    assert!(profile.check(&oversized).is_err());
+    header.extend_from_slice(b"\r\nContent-Type: application/octet-stream");
+    assert!(profile.check(&header).is_ok());
+    header.extend_from_slice(b"\r\nX-Additional: denied");
+    assert!(profile.check(&header).is_err());
+}
+
+struct Target<'a> {
+    published: &'a Cell<usize>,
+    discarded: &'a Cell<usize>,
+    bytes: usize,
+    fail_write: bool,
+    fail_publish: bool,
+}
+
+impl Pending for Target<'_> {
+    fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
+        if self.fail_write && self.bytes > 0 { return Err(Error::Storage); }
+        let count = data.len().min(2);
+        self.bytes += count;
+        Ok(count)
+    }
+    fn seal(&mut self) -> Result<(), Error> { Ok(()) }
+    fn publish(&mut self) -> Result<(), Error> {
+        if self.fail_publish { return Err(Error::Storage); }
+        self.published.set(self.bytes);
+        Ok(())
+    }
+    fn discard(&mut self) { self.discarded.set(self.discarded.get() + 1); }
+}
+
+#[test]
+fn charge_covers_decision_and_all_failure_paths() {
+    let count = Cell::new(0);
+    let current = Cell::new(12);
+    let new = |fail_write, fail_publish| Target {
+        published: &current, discarded: &count, bytes: 0, fail_write, fail_publish,
+    };
+    let pool = Uploads::new(1, 4).unwrap();
+    let begin = || pool.begin(Some(4), (), || Ok(new(false, false)));
+    let ready = begin().unwrap().append(b"test").unwrap().finish().unwrap();
+    assert_eq!(current.get(), 12);
+    assert!(matches!(begin(), Err(Error::Busy)));
+    ready.discard();
+    drop(begin().unwrap());
+    assert!(matches!(begin().unwrap().append(b"12345"), Err(Error::Limit)));
+    assert!(matches!(begin().unwrap().append(b"a").unwrap().finish(), Err(Error::Incomplete)));
+    let disk = pool.begin(None, (), || Ok(new(true, false))).unwrap();
+    assert!(matches!(disk.append(b"test"), Err(Error::Storage)));
+    let refused = pool.begin(None, (), || Ok(new(false, true))).unwrap();
+    assert_eq!(refused.append(b"x").unwrap().finish().unwrap().commit(), Err(Error::Storage));
+    assert_eq!(count.get(), 6);
+    assert_eq!(current.get(), 12);
+    let ok = begin().unwrap().append(b"a").unwrap().append(b"bcd").unwrap().finish().unwrap();
+    assert_eq!(ok.commit().unwrap().bytes, 4);
+    assert_eq!(current.get(), 4);
+    assert_eq!(count.get(), 6);
+    assert_eq!(pool.active(), 0);
+}
+
+struct Data(Option<u64>);
+impl Snapshot for Data {
+    fn length(&self) -> Option<u64> { self.0 }
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        if offset >= 3 { return Ok(0); }
+        out[0] = b"abc"[offset as usize];
+        Ok(1)
+    }
+}
+
+#[test]
+fn range_head_truncation_and_unknown_limit() {
+    let range = Some(Window { start: 1, bytes: 1 });
+    let mut out = [0; 8];
+    let mut partial = Download::new(Data(Some(3)), Request::Get, range, 1).unwrap();
+    assert_eq!(partial.read(&mut out), Ok(1));
+    assert_eq!(out[0], b'b');
+    assert_eq!(partial.read(&mut out), Ok(0));
+    let mut head = Download::new(Data(Some(3)), Request::Head, None, 3).unwrap();
+    assert_eq!(head.content_length(), Some(3));
+    assert_eq!(head.read(&mut out), Ok(0));
+    assert!(matches!(Download::new(Data(None), Request::Get, range, 3), Err(Error::Range)));
+    let mut short = Download::new(Data(Some(4)), Request::Get, None, 4).unwrap();
+    let mut unknown = Download::new(Data(None), Request::Get, None, 2).unwrap();
+    let mut exact = Download::new(Data(None), Request::Get, None, 3).unwrap();
+    for _ in 0..3 {
+        assert_eq!(short.read(&mut out), Ok(1));
+        assert_eq!(exact.read(&mut out), Ok(1));
+    }
+    assert_eq!(exact.read(&mut out), Ok(0));
+    assert_eq!(short.read(&mut out), Err(Error::Incomplete));
+    assert_eq!(short.read(&mut out), Err(Error::Closed));
+    assert_eq!(unknown.read(&mut out), Ok(1));
+    assert_eq!(unknown.read(&mut out), Ok(1));
+    assert_eq!(unknown.read(&mut out), Err(Error::Limit));
+}
+
+struct Sink;
+impl Pending for Sink {
+    fn write(&mut self, data: &[u8]) -> Result<usize, Error> { Ok(data.len().min(1)) }
+    fn seal(&mut self) -> Result<(), Error> { Ok(()) }
+    fn publish(&mut self) -> Result<(), Error> { Ok(()) }
+    fn discard(&mut self) {}
+}
+
+#[test]
+fn shared_capacity_includes_finished_uncommitted_objects() {
+    let uploads = Uploads::new(2, 1).unwrap();
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| uploads.begin(None, (), || Ok(Sink)).unwrap());
+        let b = scope.spawn(|| uploads.begin(None, (), || Ok(Sink)).unwrap());
+        let first = a.join().unwrap().finish().unwrap();
+        let other = b.join().unwrap();
+        let third = scope.spawn(|| uploads.begin(None, (), || Ok(Sink)));
+        assert!(matches!(third.join().unwrap(), Err(Error::Busy)));
+        drop(other);
+        assert_eq!(uploads.active(), 1);
+        first.commit().unwrap();
+    });
+    let failed = uploads.begin(None, (), || Err::<Sink, Error>(Error::Storage));
+    assert!(matches!(failed, Err(Error::Storage)));
+    assert_eq!(uploads.active(), 0);
+}
+
+// A recording double verifies the handoff independently of any provider.
+struct Recording(Vec<u8>);
+impl Digest for Recording {
+    fn update(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.0.extend_from_slice(data);
+        Ok(())
+    }
+    fn finish(self) -> Result<Option<[u8; 32]>, Error> {
+        if self.0.as_slice() != b"abcd" { return Err(Error::Digest); }
+        Ok(Some([7; 32]))
+    }
+}
+
+#[test]
+fn short_writes_feed_each_byte_once_and_finalizer_can_refuse() {
+    let pool = Uploads::new(1, 4).unwrap();
+    let begin = || pool.begin(None, Recording(Vec::new()), || Ok(Sink)).unwrap();
+    assert!(matches!(begin().append(b"bad").unwrap().finish(), Err(Error::Digest)));
+    let ready = begin().append(b"abc").unwrap().append(b"d").unwrap().finish().unwrap();
+    assert_eq!(ready.info(), Info { bytes: 4, digest: Some([7; 32]) });
+    ready.discard();
+    assert_eq!(pool.active(), 0);
+}

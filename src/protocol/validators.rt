@@ -1,0 +1,327 @@
+#![dialect(Rust)]
+
+// Private, bounded entity-tag decisions for a selected representation.
+// Invoked only by the explicit Request opt-in. The If-Range comparison is test-only.
+
+use super::head_lines::{HEADER_LIMIT, HEAD_LIMIT, LINE_LIMIT};
+use super::trim_ows;
+
+#[derive(Clone, Copy)]
+pub(super) struct EntityTag<'a> {
+    weak: bool,
+    opaque: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MatchDecision {
+    Absent,
+    Invalid,
+    NoMatch,
+    Matched,
+}
+
+// Consume one quoted tag and leave the following bytes. A comma inside the
+// quotes belongs to the opaque value, not to the containing list.
+fn take_tag(value: &[u8]) -> Option<(EntityTag<'_>, &[u8], bool)> {
+    let weak = value.starts_with(b"W/");
+    let quoted = if weak { &value[2..] } else { value };
+    if quoted.first() != Some(&b'"') { return None; }
+    let contents = &quoted[1..];
+    let mut ascii = true;
+    // Find the closing quote, validate the bytes and record the outgoing
+    // ASCII constraint in one pass. Commas and backslashes are literal.
+    for (end, &byte) in contents.iter().enumerate() {
+        if byte == b'"' {
+            let tag = EntityTag { weak, opaque: &contents[..end] };
+            return Some((tag, &contents[end + 1..], ascii));
+        }
+        if byte >= 128 {
+            ascii = false;
+        } else if byte != b'!' && !(byte >= b'#' && byte <= b'~') {
+            return None;
+        }
+    }
+    None
+}
+
+/// Validate one complete application-supplied tag without allocating.
+/// Surrounding whitespace is not part of an entity tag.
+pub(super) fn parse_entity_tag(value: &[u8]) -> Option<EntityTag<'_>> {
+    if value.len() > LINE_LIMIT { return None; }
+    let (tag, tail, ascii) = take_tag(value)?;
+    // The selected application's response-header API can emit only
+    // printable ASCII, so an application tag must fit that subset.
+    if tail.is_empty() && ascii {
+        Some(tag)
+    } else { None }
+}
+
+#[cfg(test)]
+fn bounded_fields(fields: &[&[u8]]) -> bool {
+    if fields.len() > HEADER_LIMIT { return false; }
+    let mut remaining = HEAD_LIMIT;
+    for &field in fields {
+        if field.len() > LINE_LIMIT || field.len() > remaining { return false; }
+        remaining -= field.len();
+    }
+    true
+}
+
+/// Accumulate one selected representation's If-None-Match condition.
+/// Observe all matching fields in wire order without collecting a list.
+pub(super) struct IfNoneMatch<'a> {
+    current: EntityTag<'a>,
+    fields: usize,
+    remaining: usize,
+    wildcard: bool,
+    matched: bool,
+    invalid: bool,
+}
+
+impl<'a> IfNoneMatch<'a> {
+    pub(super) fn new(current: EntityTag<'a>) -> Self {
+        Self { current, fields: 0, remaining: HEAD_LIMIT,
+            wildcard: false, matched: false, invalid: false }
+    }
+
+    pub(super) fn observe(&mut self, field: &[u8]) {
+        if self.invalid { return; }
+        if self.fields == HEADER_LIMIT || field.len() > LINE_LIMIT || field.len() > self.remaining {
+            self.invalid = true;
+            return;
+        }
+        self.fields += 1;
+        self.remaining -= field.len();
+        let mut rest = trim_ows(field);
+        if rest == b"*" {
+            if self.fields != 1 {
+                self.invalid = true;
+            } else {
+                self.wildcard = true;
+            }
+            return;
+        }
+        if self.wildcard {
+            self.invalid = true;
+            return;
+        }
+
+        // Do not stop at a match. A later invalid member disqualifies the
+        // complete condition. Empty list elements carry no validator.
+        while !rest.is_empty() {
+            if rest.starts_with(b",") {
+                rest = trim_ows(&rest[1..]);
+                continue;
+            }
+            let Some((tag, tail, _)) = take_tag(rest) else {
+                self.invalid = true;
+                return;
+            };
+            if !self.matched && tag.opaque == self.current.opaque { self.matched = true; }
+            rest = trim_ows(tail);
+            if rest.is_empty() { break; }
+            if !rest.starts_with(b",") {
+                self.invalid = true;
+                return;
+            }
+            rest = trim_ows(&rest[1..]);
+        }
+    }
+
+    pub(super) fn decision(&self) -> MatchDecision {
+        if self.invalid { MatchDecision::Invalid }
+        else if self.fields == 0 { MatchDecision::Absent }
+        else if self.wildcard || self.matched { MatchDecision::Matched }
+        else { MatchDecision::NoMatch }
+    }
+}
+
+#[cfg(test)]
+fn if_none_match(fields: &[&[u8]], current: &EntityTag<'_>) -> MatchDecision {
+    let mut condition = IfNoneMatch::new(*current);
+    for &field in fields { condition.observe(field); }
+    condition.decision()
+}
+
+/// Compare one If-Range entity tag. This subset has no date validator.
+/// A present condition matches only when both tags are strong and identical.
+#[cfg(test)]
+fn if_range(fields: &[&[u8]], current: &EntityTag<'_>) -> MatchDecision {
+    if fields.is_empty() { return MatchDecision::Absent; }
+    if fields.len() != 1 || !bounded_fields(fields) { return MatchDecision::Invalid; }
+    let Some((tag, tail, _)) = take_tag(trim_ows(fields[0])) else { return MatchDecision::Invalid; };
+    if !tail.is_empty() { return MatchDecision::Invalid; }
+    if !tag.weak && !current.weak && tag.opaque == current.opaque {
+        MatchDecision::Matched
+    } else {
+        MatchDecision::NoMatch
+    }
+}
+
+#[test]
+fn entity_tag_ascii_subset() {
+    let strong = parse_entity_tag(b"\"a,b\\c\"").unwrap();
+    assert!(!strong.weak);
+    assert_eq!(strong.opaque, b"a,b\\c");
+    let empty = parse_entity_tag(b"W/\"\"").unwrap();
+    assert!(empty.weak);
+    assert!(empty.opaque.is_empty());
+    for bytes in [
+        &b""[..], &b"tag"[..], &b"\"a"[..], &b"\"a\" "[..],
+        &b" \"a\""[..], &b"w/\"a\""[..], &b"\"a b\""[..],
+        &b"\"\x80\""[..], &b"\"a\",\"b\""[..],
+    ] {
+        assert!(parse_entity_tag(bytes).is_none());
+    }
+}
+
+#[cfg(test)]
+fn selected_fixture_response(request: &crate::Request, _: &mut crate::RequestValues)
+    -> Result<crate::Response, crate::ApplicationError> {
+    let value = b"\"a,b\"";
+    let mut response = if request.matches_if_none_match(value).unwrap() {
+        crate::Response::new(crate::Status::NotModified, Vec::new()).unwrap()
+    } else {
+        crate::Response::new(crate::Status::Ok, b"ok".to_vec()).unwrap()
+    };
+    response.add_header(b"ETag", value).unwrap();
+    Ok(response)
+}
+
+#[cfg(test)]
+mod repeated_wire {
+    use crate::{BufferedHttpTransport, Router, ServerConfig, serve_buffered_http1_repeated};
+    use std::io;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    struct Fragmented<'a> {
+        input: &'a [u8],
+        offset: usize,
+        output: Vec<u8>,
+    }
+
+    impl BufferedHttpTransport for Fragmented<'_> {
+        fn read_with_timeout(&mut self, data: &mut [u8], timeout: Duration) -> io::Result<usize> {
+            assert!(!timeout.is_zero());
+            let count = data.len().min(7).min(self.input.len() - self.offset);
+            data[..count].copy_from_slice(&self.input[self.offset..self.offset + count]);
+            self.offset += count;
+            Ok(count)
+        }
+
+        fn write_with_timeout(&mut self, data: &[u8], timeout: Duration) -> io::Result<usize> {
+            assert!(!timeout.is_zero());
+            let count = data.len().min(3);
+            self.output.extend_from_slice(&data[..count]);
+            Ok(count)
+        }
+    }
+
+    pub(super) fn check(router: &Router) {
+        let input = b"GET /conditional HTTP/1.1\r\nHost:x\r\nIf-None-Match: \"a,b\"\r\n\r\nGET /conditional HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n";
+        let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+        let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
+        serve_buffered_http1_repeated(&mut transport, router, peer,
+            &ServerConfig::default(), 2, || true).unwrap();
+        assert_eq!(transport.output.as_slice(),
+            b"HTTP/1.1 304 Not Modified\r\nETag: \"a,b\"\r\n\r\nHTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"a,b\"\r\nContent-Length: 2\r\n\r\nok");
+    }
+}
+
+#[test]
+fn if_none_match_validates_complete_list() {
+    let current = parse_entity_tag(b"W/\"a,b\"").unwrap();
+    assert_eq!(if_none_match(&[], &current), MatchDecision::Absent);
+    assert_eq!(if_none_match(&[b" * "], &current), MatchDecision::Matched);
+    assert_eq!(if_none_match(&[b"\"a,b\""], &current), MatchDecision::Matched);
+    assert_eq!(if_none_match(&[b"W/\"a,b\""], &current), MatchDecision::Matched);
+    assert_eq!(if_none_match(&[b"\"A,b\""], &current), MatchDecision::NoMatch);
+    assert_eq!(if_none_match(&[b"\"\x80\", \"a,b\""], &current), MatchDecision::Matched);
+    assert_eq!(if_none_match(&[b"\"\x80\""], &current), MatchDecision::NoMatch);
+    assert_eq!(if_none_match(&[b", ,"], &current), MatchDecision::NoMatch);
+    assert_eq!(if_none_match(&[&b"\"other\", "[..], &b", W/\"a,b\", "[..]], &current), MatchDecision::Matched);
+    assert_eq!(if_none_match(&[b"\"a,b\", not-a-tag"], &current), MatchDecision::Invalid);
+    assert_eq!(if_none_match(&[b"\"a,b\" \"other\""], &current), MatchDecision::Invalid);
+    assert_eq!(if_none_match(&[&b"*"[..], &b"\"a,b\""[..]], &current), MatchDecision::Invalid);
+    assert_eq!(if_none_match(&[b"*, \"a,b\""], &current), MatchDecision::Invalid);
+
+    // The application calls the public query explicitly. The existing
+    // response constructors and shared dispatch remain unchanged.
+    let mut app = crate::App::new();
+    app.get(b"/conditional", selected_fixture_response).unwrap();
+    app.head(b"/conditional", selected_fixture_response).unwrap();
+    app.post(b"/conditional", selected_fixture_response).unwrap();
+    app.get(b"/plain", |_: &crate::Request, _: &mut crate::RequestValues| {
+        crate::Response::text("plain")
+    }).unwrap();
+    app.get(b"/invalid-validator", |request: &crate::Request, _: &mut crate::RequestValues| {
+        assert_eq!(request.matches_if_none_match(b"not quoted"), Err("invalid entity tag"));
+        crate::Response::text("ordinary")
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    for request in [
+        &b"GET /conditional HTTP/1.1\r\nHost:x\r\nIf-None-Match: W/\"a,b\"\r\n\r\n"[..],
+        &b"HEAD /conditional HTTP/1.1\r\nHost:x\r\nIf-None-Match: \"a,b\"\r\n\r\n"[..],
+        &b"GET /conditional HTTP/1.1\r\nHost:x\r\nIf-None-Match: *\r\n\r\n"[..],
+        &b"GET /conditional HTTP/1.1\r\nHost:x\r\nIf-None-Match: \"other\"\r\nif-none-match: W/\"a,b\"\r\n\r\n"[..],
+    ] {
+        assert_eq!(crate::testing::exchange(&router, request).unwrap().as_slice(),
+            b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\nETag: \"a,b\"\r\n\r\n");
+    }
+    assert_eq!(crate::testing::exchange(&router,
+        b"GET /conditional HTTP/1.1\r\nHost:x\r\nIf-None-Match: \"different\"\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"a,b\"\r\nContent-Length: 2\r\n\r\nok");
+    assert_eq!(crate::testing::exchange(&router,
+        b"HEAD /conditional HTTP/1.1\r\nHost:x\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"a,b\"\r\n\r\n");
+    assert_eq!(crate::testing::exchange(&router,
+        b"GET /conditional HTTP/1.1\r\nHost:x\r\nIf-None-Match: \"a,b\", not-a-tag\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"a,b\"\r\nContent-Length: 2\r\n\r\nok");
+    assert_eq!(crate::testing::exchange(&router,
+        b"POST /conditional HTTP/1.1\r\nHost:x\r\nIf-None-Match: *\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"a,b\"\r\nContent-Length: 2\r\n\r\nok");
+    assert_eq!(crate::testing::exchange(&router,
+        b"GET /plain HTTP/1.1\r\nHost:x\r\nIf-None-Match: *\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 5\r\n\r\nplain");
+    assert_eq!(crate::testing::exchange(&router,
+        b"GET /invalid-validator HTTP/1.1\r\nHost:x\r\nIf-None-Match: *\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 8\r\n\r\nordinary");
+    repeated_wire::check(&router);
+}
+
+#[test]
+fn if_range_requires_strong_single_tag() {
+    let current = parse_entity_tag(b"\"a\"").unwrap();
+    let weak = parse_entity_tag(b"W/\"a\"").unwrap();
+    assert_eq!(if_range(&[], &current), MatchDecision::Absent);
+    assert_eq!(if_range(&[b" \"a\" "], &current), MatchDecision::Matched);
+    assert_eq!(if_range(&[b"\"b\""], &current), MatchDecision::NoMatch);
+    assert_eq!(if_range(&[b"\"\x80\""], &current), MatchDecision::NoMatch);
+    assert_eq!(if_range(&[b"W/\"a\""], &current), MatchDecision::NoMatch);
+    assert_eq!(if_range(&[b"\"a\""], &weak), MatchDecision::NoMatch);
+    assert_eq!(if_range(&[b"\"a\"", b"\"a\""], &current), MatchDecision::Invalid);
+    assert_eq!(if_range(&[b"\"a\", \"b\""], &current), MatchDecision::Invalid);
+    assert_eq!(if_range(&[b"Wed, 21 Oct 2015 07:28:00 GMT"], &current), MatchDecision::Invalid);
+    assert_eq!(if_range(&[b"*"], &current), MatchDecision::Invalid);
+}
+
+#[test]
+fn validator_fields_remain_bounded() {
+    let mut value = vec![b'a'; LINE_LIMIT];
+    value[0] = b'"';
+    value[LINE_LIMIT - 1] = b'"';
+    let current = parse_entity_tag(&value).unwrap();
+    let at_cap = vec![value.as_slice(); HEAD_LIMIT / LINE_LIMIT];
+    assert_eq!(if_none_match(&at_cap, &current), MatchDecision::Matched);
+    let above_cap = vec![value.as_slice(); HEAD_LIMIT / LINE_LIMIT + 1];
+    assert_eq!(if_none_match(&above_cap, &current), MatchDecision::Invalid);
+    let at_count = vec![&b""[..]; HEADER_LIMIT];
+    assert_eq!(if_none_match(&at_count, &current), MatchDecision::NoMatch);
+    let above_count = vec![&b""[..]; HEADER_LIMIT + 1];
+    assert_eq!(if_none_match(&above_count, &current), MatchDecision::Invalid);
+    let too_long = vec![b'a'; LINE_LIMIT + 1];
+    assert!(parse_entity_tag(&too_long).is_none());
+    assert_eq!(if_none_match(&[too_long.as_slice()], &current), MatchDecision::Invalid);
+    assert_eq!(if_range(&[too_long.as_slice()], &current), MatchDecision::Invalid);
+}

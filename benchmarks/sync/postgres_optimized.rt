@@ -1,0 +1,30 @@
+use crate::postgres_path::{INSERT, READS, ROWS, TIMEOUT};
+use fang_postgres::{Connection, FieldRef, Parameter, Pool};
+
+pub fn configure(pool: Pool, kind: &[u8], fast: bool) -> Pool {
+    // Hold reset policy constant for the within-candidate Parse comparison.
+    if kind == b"prepared" {
+        pool.with_controlled_reads(READS, if fast { 4 } else { 0 }).unwrap()
+    } else if fast {
+        pool.with_controlled_reads(READS, 0).unwrap()
+    } else { pool }
+}
+
+pub fn decode(conn: &mut Connection, params: &[Parameter<'_>]) -> usize {
+    let mut size = 0;
+    conn.query_each(ROWS, params, TIMEOUT, |_, fields| {
+        for field in fields {
+            let FieldRef::Text(bytes) = field else { panic!("expected text"); };
+            size += bytes.len();
+        }
+        Ok(())
+    }).unwrap();
+    size
+}
+
+pub fn insert(conn: &mut Connection, rows: &[&[Parameter<'_>]]) -> usize {
+    let counts = conn.execute_many(INSERT, rows, TIMEOUT).unwrap();
+    assert!(counts.iter().all(|v| *v == 1));
+    assert_eq!(counts.len(), rows.len());
+    counts.len()
+}

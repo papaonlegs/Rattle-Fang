@@ -1,0 +1,27 @@
+-- Which bytes of a JSON string stand for themselves, and how a walk over whole characters passes them.
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, true, ◌&&◌, not
+from std.List use List, [], ◌∷◌
+
+-- Neither a control byte nor a quote nor a backslash.
+abbrev pub is_plain : ℕ → Bool
+is_plain byte = leb 32 byte && not (eqb byte 34) && not (eqb byte 92)
+
+-- How many bytes stand for themselves before the first one that does not.
+abbrev pub plain_run : List ℕ → ℕ
+plain_run [] = 0
+plain_run (byte ∷ rest) = cond (is_plain byte) (1 + plain_run rest) 0
+
+abbrev pub all_plain : List ℕ → Bool
+all_plain [] = true
+all_plain (byte ∷ rest) = is_plain byte && all_plain rest
+
+-- A byte that continues a character in UTF-8.
+abbrev pub continues : ℕ → Bool
+continues byte = leb 128 byte && leb byte 191
+
+-- How many continuation bytes come first.
+abbrev pub continuation : List ℕ → ℕ
+continuation [] = 0
+continuation (byte ∷ rest) = cond (continues byte) (1 + continuation rest) 0

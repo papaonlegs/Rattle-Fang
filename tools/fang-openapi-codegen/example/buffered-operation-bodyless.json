@@ -1,0 +1,49 @@
+{
+  "openapi": "3.2.0",
+  "info": {"title": "Buffered empty and JSON responses", "version": "1"},
+  "paths": {
+    "/submit/{id}": {
+      "post": {
+        "operationId": "emptyWrite",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true,
+           "schema": {"type": "integer", "format": "int32", "minimum": 1, "maximum": 100}}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Payload"}
+          }}
+        },
+        "responses": {"200": {"description": "Stored"}}
+      }
+    },
+    "/json": {
+      "get": {
+        "operationId": "jsonRead",
+        "responses": {"200": {
+          "description": "Typed response",
+          "content": {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Payload"}
+          }}
+        }}
+      }
+    },
+    "/empty": {
+      "get": {
+        "operationId": "emptyRead",
+        "responses": {"200": {"description": "Completed"}}
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Payload": {
+        "type": "object",
+        "properties": {"value": {"type": "string"}},
+        "required": ["value"],
+        "additionalProperties": false
+      }
+    }
+  }
+}

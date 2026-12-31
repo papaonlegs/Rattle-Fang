@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "base_manifest_sha256": "229bdf532e7445d393cd37800d096acf1f591c0bdab81bc2153faaa9ce84e815",
+  "candidate_manifest_sha256": "2ce2715bafdec25481de65542ae6816328c3b4c3acf6462aa5d6089443d8eb30",
+  "classification": "additive",
+  "issue": 672,
+  "reason": "JsonStringRef validates borrowed UTF-8 once and exposes its plain ASCII classification. JsonBuffer::string_ref writes that borrow within the destination budget. JsonBuffer::write_array builds pages from indexed rows and handles empty arrays directly. Existing writer calls keep their signatures."
+}

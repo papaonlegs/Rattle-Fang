@@ -1,0 +1,53 @@
+#![dialect(Rust)]
+
+//! Count-only admission for work whose owner can outlive its request.
+use crate::math;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Clone to share one limit across routes. Each new pool is independent.
+#[derive(Clone)]
+pub struct PermitPool {
+    active: Arc<AtomicUsize>,
+    capacity: u32,
+}
+
+/// Move this single charge with the resources it protects. No explicit
+/// release method, clone, timeout, or cancellation callback can refund it.
+pub struct OwnedPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl PermitPool {
+    /// Accept 1 through u32::MAX concurrent owners. No slot array is allocated.
+    pub fn new(capacity: usize) -> Option<Self> {
+        if capacity == 0 || capacity > u32::MAX as usize { return None; }
+        Some(Self { active: Arc::new(AtomicUsize::new(0)), capacity: capacity as u32 })
+    }
+
+    pub fn capacity(&self) -> usize { self.capacity as usize }
+
+    /// An observation only. Do not decide admission from this value.
+    pub fn active(&self) -> usize { self.active.load(Ordering::Acquire) }
+
+    /// Refuse a full pool immediately. Contenders retry only a lost atomic
+    /// update. This operation never waits for a slot to be returned.
+    pub fn try_acquire(&self) -> Option<OwnedPermit> {
+        let mut current = self.active();
+        loop {
+            // Only a successful bounded reservation can increment this count.
+            let next = math::reserve(current as u32, self.capacity)?;
+            match self.active.compare_exchange(current, next as usize, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(OwnedPermit { active: self.active.clone() }),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for OwnedPermit {
+    fn drop(&mut self) {
+        // A successful increment creates exactly one private, non-Clone owner.
+        self.active.fetch_sub(1, Ordering::Release);
+    }
+}

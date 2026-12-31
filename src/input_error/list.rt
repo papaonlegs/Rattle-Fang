@@ -1,0 +1,48 @@
+//! The `errors` list of one response, cut to the standard document limit.
+
+use crate::{JsonError, JsonWriter, BODY_LIMIT};
+
+const OPEN: &[u8] = b"{\"errors\":[";
+const CLOSE: &[u8] = b"]}";
+const CUT: &[u8] = b"],\"truncated\":true}";
+
+/// Keeps the first errors that fit. The marker takes room only from a list that is cut.
+pub(super) struct ErrorList {
+    body: Vec<u8>,
+    // The longest prefix of whole errors that leaves room for the marker.
+    kept: usize,
+    complete: bool,
+}
+
+impl ErrorList {
+    pub(super) fn new() -> Self { Self { body: OPEN.to_vec(), kept: OPEN.len(), complete: true } }
+
+    /// An error that does not fit cuts the list there, so a later shorter one is not reported out of order.
+    pub(super) fn add(mut self, error: Result<JsonWriter, JsonError>) -> Result<Self, JsonError> {
+        let item = match error {
+            Ok(item) => item.finish(),
+            // The path alone is longer than a response can be.
+            Err(JsonError::TooLarge) => {
+                self.complete = false;
+                return Ok(self);
+            }
+            Err(error) => return Err(error),
+        };
+        if !self.complete { return Ok(self); }
+        if self.body.len() > OPEN.len() { self.body.push(b','); }
+        self.body.extend_from_slice(&item);
+        self.complete = self.body.len() + CLOSE.len() <= BODY_LIMIT;
+        if self.body.len() + CUT.len() <= BODY_LIMIT { self.kept = self.body.len(); }
+        Ok(self)
+    }
+
+    pub(super) fn finish(mut self) -> Vec<u8> {
+        if self.complete {
+            self.body.extend_from_slice(CLOSE);
+        } else {
+            self.body.truncate(self.kept);
+            self.body.extend_from_slice(CUT);
+        }
+        self.body
+    }
+}

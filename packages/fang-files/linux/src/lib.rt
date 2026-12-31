@@ -1,0 +1,98 @@
+#![dialect(Rust)]
+
+//! A private Linux publication directory. Only the operator supplies a path.
+mod ffi;
+
+use fang_files::{Digest, Error, Pending, Snapshot, Upload, Uploads, MAX_CHUNK};
+
+struct Descriptor(i32);
+
+impl Descriptor {
+    fn new(fd: i32) -> Result<Self, Error> {
+        if fd < 0 { Err(Error::Storage) } else { Ok(Self(fd)) }
+    }
+}
+
+impl Drop for Descriptor {
+    fn drop(&mut self) { ffi::fang_files_close(self.0); }
+}
+
+pub struct Root { directory: Descriptor }
+
+impl Root {
+    /// The caller controls the absolute bootstrap path, its ancestors and mount.
+    pub fn open(path: &str) -> Result<Self, Error> {
+        if path.len() > 4095 || path.len() < 2 || !path.starts_with('/') ||
+            path.as_bytes().contains(&0) || path[1..].split('/').any(|p| matches!(p, "" | "." | "..")) {
+            return Err(Error::Invalid);
+        }
+        Ok(Self { directory: Descriptor::new(ffi::fang_files_root(path.as_bytes()))? })
+    }
+
+    /// The application allocates the ID. Never parse an upload filename as an ID.
+    pub fn begin<D: Digest>(&self, uploads: &Uploads, id: u64, expected: Option<u64>, digest: D)
+        -> Result<Upload<Draft<'_>, D>, Error> {
+        if id == 0 { return Err(Error::Invalid); }
+        uploads.begin(expected, digest, || {
+            let file = Descriptor::new(ffi::fang_files_create(self.directory.0))?;
+            Ok(Draft { root: self, file, id, sealed: false })
+        })
+    }
+
+    pub fn snapshot(&self, id: u64) -> Result<Version, Error> {
+        if id == 0 { return Err(Error::Invalid); }
+        let mut size = 0;
+        let file = Descriptor::new(ffi::fang_files_snapshot(self.directory.0, id, &mut size))?;
+        Ok(Version { file, size })
+    }
+}
+
+/// Constructible only inside Root::begin. Guard ownership ends the unnamed
+/// inode's lifetime on all failure paths, including a failed publication.
+pub struct Draft<'a> {
+    root: &'a Root,
+    file: Descriptor,
+    id: u64,
+    sealed: bool,
+}
+
+impl Pending for Draft<'_> {
+    fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
+        if self.sealed { return Err(Error::Closed); }
+        let n = ffi::fang_files_write(self.file.0, data);
+        if n <= 0 { return Err(Error::Storage); }
+        Ok(n as usize)
+    }
+
+    fn seal(&mut self) -> Result<(), Error> {
+        if self.sealed { return Err(Error::Closed); }
+        if ffi::fang_files_seal(self.file.0) != 0 { return Err(Error::Storage); }
+        self.sealed = true;
+        Ok(())
+    }
+
+    fn publish(&mut self) -> Result<(), Error> {
+        if !self.sealed { return Err(Error::Incomplete); }
+        if ffi::fang_files_publish(self.root.directory.0, self.file.0, self.id) != 0 {
+            return Err(Error::Storage);
+        }
+        Ok(())
+    }
+
+    fn discard(&mut self) {
+        // The guard drops the descriptor immediately after this callback.
+    }
+}
+
+pub struct Version { file: Descriptor, size: u64 }
+
+impl Snapshot for Version {
+    fn length(&self) -> Option<u64> { Some(self.size) }
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        if offset >= self.size || out.is_empty() { return Ok(0); }
+        let length = out.len().min(MAX_CHUNK).min((self.size - offset) as usize);
+        let n = ffi::fang_files_read(self.file.0, offset, &mut out[..length]);
+        if n < 0 || n as usize > length { return Err(Error::Storage); }
+        Ok(n as usize)
+    }
+}

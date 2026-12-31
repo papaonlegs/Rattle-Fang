@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+
+use fang_sqlite::{Connection, Row, RowError, Value};
+use fang_uuid::{Error as UuidError, Uuid};
+use fang_uuid_sqlite::{Error, Storage};
+
+fn roundtrip(db: &mut Connection, uuid: Uuid) {
+    // The legacy column has TEXT affinity but the original parameter is binary.
+    let mut tx = db.transaction().unwrap();
+    tx.execute("INSERT INTO ids(canonical,binary_id,legacy) VALUES(?,?,?)",
+        &[Storage::Text.bind(uuid).unwrap(), Storage::Blob.bind(uuid).unwrap(),
+          Storage::Blob.bind(uuid).unwrap()]).unwrap();
+    tx.commit().unwrap();
+
+    let rows = db.query("SELECT canonical,binary_id,legacy,typeof(canonical),typeof(binary_id),
+        typeof(legacy),length(canonical),length(legacy) FROM ids WHERE legacy=?",
+        &[Storage::Blob.bind(uuid).unwrap()]).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = Row::new(&rows[0], 8).unwrap();
+    assert_eq!(row.text(3), Ok("text"));
+    assert_eq!(row.text(4), Ok("blob"));
+    assert_eq!(row.text(5), Ok("blob"));
+    assert_eq!(row.integer(6), Ok(36));
+    assert_eq!(row.integer(7), Ok(16));
+    assert_eq!(Storage::Text.read(&row, 0), Ok(uuid));
+    assert_eq!(Storage::Blob.read(&row, 1), Ok(uuid));
+    assert_eq!(Storage::Blob.read_nullable(&row, 2), Ok(Some(uuid)));
+    assert_eq!(row.blob(2).unwrap(), uuid.as_bytes().as_slice());
+    assert_eq!(Storage::Text.read(&row, 2), Err(Error::Row(RowError::TypeMismatch { column: 2 })));
+    assert_eq!(Storage::Blob.read(&row, 0), Err(Error::Row(RowError::TypeMismatch { column: 0 })));
+    assert!(db.query("SELECT 1 FROM ids WHERE legacy=?", &[Storage::Text.bind(uuid).unwrap()])
+        .unwrap().is_empty());
+}
+
+fn invalid_cells() {
+    let cells = [
+        Value::Null, Value::Integer(1), Value::Real(0.0),
+        Value::Blob(vec![0; 15]), Value::Blob(vec![255; 17]), Value::Blob(Vec::new()),
+        Value::Text(String::from("00112233-4455-6677-8899-AABBCCDDEEFF")),
+        Value::Text(String::from("00112233445566778899aabbccddeeff")),
+        Value::Text(String::from("00112233-4455-6677-8899-aabbccddeefg")),
+        Value::Text(String::new()),
+    ];
+    let row = Row::new(&cells, cells.len()).unwrap();
+    for mode in [Storage::Blob, Storage::Text] {
+        assert_eq!(mode.read_nullable(&row, 0), Ok(None));
+        assert_eq!(mode.read(&row, 0), Err(Error::Row(RowError::UnexpectedNull { column: 0 })));
+        for column in [1, 2] {
+            assert_eq!(mode.read_nullable(&row, column), Err(Error::Row(RowError::TypeMismatch { column })));
+        }
+        assert_eq!(mode.read(&row, 10), Err(Error::Row(RowError::MissingColumn { column: 10 })));
+    }
+    for column in [3, 4, 5] {
+        assert_eq!(Storage::Blob.read_nullable(&row, column), Err(Error::Uuid(UuidError::Length)));
+    }
+    assert_eq!(Storage::Text.read(&row, 6), Err(Error::Uuid(UuidError::NonCanonical)));
+    assert_eq!(Storage::Text.read(&row, 7), Err(Error::Uuid(UuidError::Length)));
+    assert_eq!(Storage::Text.read(&row, 8), Err(Error::Uuid(UuidError::Syntax)));
+    assert_eq!(Storage::Text.read_nullable(&row, 9), Err(Error::Uuid(UuidError::Length)));
+}
+
+fn main() {
+    invalid_cells();
+    let mut db = Connection::memory(100).unwrap();
+    db.execute("CREATE TABLE ids(canonical TEXT, binary_id BLOB, legacy TEXT UNIQUE)", &[]).unwrap();
+    let bytes = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+    let uuid = Uuid::from_bytes(bytes);
+    assert_eq!(Storage::Text.bind(uuid).unwrap(),
+        Value::Text(String::from("00112233-4455-6677-8899-aabbccddeeff")));
+    assert_eq!(Storage::Blob.bind(uuid).unwrap(), Value::Blob(bytes.as_slice().to_vec()));
+    for value in [uuid, Uuid::from_bytes([0; 16]), Uuid::from_bytes([255; 16])] {
+        roundtrip(&mut db, value);
+    }
+    let mut tx = db.transaction().unwrap();
+    tx.execute("UPDATE ids SET legacy=? WHERE legacy=?",
+        &[Storage::Text.bind(uuid).unwrap(), Storage::Blob.bind(uuid).unwrap()]).unwrap();
+    tx.rollback().unwrap();
+    let rows = db.query("SELECT count(*) FROM ids WHERE typeof(legacy)='blob'", &[]).unwrap();
+    assert_eq!(rows, vec![vec![Value::Integer(3)]]);
+}

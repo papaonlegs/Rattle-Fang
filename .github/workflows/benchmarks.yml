@@ -34,6 +34,7 @@ on:
           - memory
           - adaptive
           - rate
+          - apart
         default: routine
       revisions:
         description: Full Fang commit hashes for latency or Fang-only matrices; first is reference (empty = one Fang in Fang-only)
@@ -163,7 +164,7 @@ jobs:
     if: ${{ always() && !cancelled() && needs.changes.outputs.benchmark != 'false' }}
     name: ${{ inputs.matrix == 'listener' && 'Stock listener observation' || inputs.matrix == 'diagnostic' && 'Manual batch diagnostics' || 'Benchmark workload' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.matrix == 'latency' || inputs.matrix == 'fang-latency' || inputs.matrix == 'fang-extended' || inputs.matrix == 'waiting' || inputs.matrix == 'waiting-async' || inputs.matrix == 'keratine' || inputs.matrix == 'memory' || inputs.matrix == 'adaptive' || inputs.matrix == 'rate' || needs.changes.outputs.memory == 'true' || needs.changes.outputs.adaptive == 'true' || needs.changes.outputs.waiting == 'true' || needs.changes.outputs.waiting_async == 'true' || needs.changes.outputs.keratine == 'true' || needs.changes.outputs.regression == 'true') && 180 || 90 }}
+    timeout-minutes: ${{ (inputs.matrix == 'latency' || inputs.matrix == 'fang-latency' || inputs.matrix == 'fang-extended' || inputs.matrix == 'waiting' || inputs.matrix == 'waiting-async' || inputs.matrix == 'keratine' || inputs.matrix == 'memory' || inputs.matrix == 'adaptive' || inputs.matrix == 'rate' || inputs.matrix == 'apart' || needs.changes.outputs.memory == 'true' || needs.changes.outputs.adaptive == 'true' || needs.changes.outputs.waiting == 'true' || needs.changes.outputs.waiting_async == 'true' || needs.changes.outputs.keratine == 'true' || needs.changes.outputs.regression == 'true') && 180 || 90 }}
     env:
       GOTOOLCHAIN: local
       GOOS: linux
@@ -225,6 +226,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        if: env.FANG_ONLY != 'true'
         with:
           go-version-file: benchmarks/gin/go.mod
           cache: false
@@ -234,24 +236,23 @@ jobs:
         run: python3 -I -m unittest discover -s benchmarks -p 'test_[cr][ou]*.py'
       - name: Test the connection phase diagnostic
         run: python3 -I benchmarks/open_phase/test_compare.py
+      - name: Test the comparison on different cores
+        run: python3 -I benchmarks/test_apart.py
       - name: Test the RSS diagnostic with its pinned helpers
         run: bash scripts/test-rss-diagnostic.sh
-      - name: Test and build the Go request generator
+      - name: Test the native HTTP/1 generator and JSON profile
         run: |
-          log="$RUNNER_TEMP/benchmark-output/go-build.log"
-          trap 'cat "$log"' EXIT
-          {
-            go version
-            test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
-            go test benchmarks/client/main.go benchmarks/client/main_test.go
-            go build -trimpath -o "$RUNNER_TEMP/benchmark-bin/client" benchmarks/client/main.go
-          } > "$log" 2>&1
+          bash benchmarks/client/build.sh "$RUNNER_TEMP/benchmark-bin/client" 2>&1 | tee "$RUNNER_TEMP/benchmark-output/client-build.log"
+          python3 -I -m unittest discover -s benchmarks/json-codec -p 'test_*.py'
+          python3 -I benchmarks/json-codec/check_client.py "$RUNNER_TEMP/benchmark-bin/client"
       - name: Build the Gin executable
         if: env.FANG_ONLY != 'true'
         run: |
           log="$RUNNER_TEMP/benchmark-output/gin-build.log"
           trap 'cat "$log"' EXIT
           {
+            go version
+            test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
             (
               cd benchmarks/gin
               go build -mod=readonly -trimpath -o "$RUNNER_TEMP/benchmark-bin/gin" .
@@ -303,6 +304,18 @@ jobs:
               --sandbox_default_allow_network=false //:fang_server
             install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/benchmark-bin/fang"
           } > "$log" 2>&1
+      - name: Build the control server and copy the Fang executable
+        if: inputs.matrix == 'apart'
+        working-directory: benchmarks
+        run: |
+          log="$RUNNER_TEMP/benchmark-output/control-build.log"
+          trap 'cat "$log"' EXIT
+          {
+            bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+              --sandbox_default_allow_network=false //:slow_server
+            install -m 755 bazel-bin/slow_server "$RUNNER_TEMP/benchmark-bin/slow"
+            cp "$RUNNER_TEMP/benchmark-bin/fang" "$RUNNER_TEMP/benchmark-bin/fang-copy"
+          } > "$log" 2>&1
       - name: Build the same proof-enabled O3 target from every compared commit
         if: inputs.matrix == 'latency' || needs.changes.outputs.regression == 'true' || (env.FANG_ONLY == 'true' && env.BENCHMARK_REVISIONS != '')
         run: |
@@ -337,12 +350,16 @@ jobs:
           arguments=(--matrix "$BENCHMARK_MATRIX")
           for revision in "${revisions[@]}"; do arguments+=(--revision "$revision"); done
           command=(python3 -I benchmarks/run.py)
+          if [[ "$BENCHMARK_MATRIX" == apart ]]; then
+            command=(python3 -I benchmarks/apart.py run)
+            arguments=()
+          fi
           # Keep the driver's soft limit across sudo. Do not lower larger limits.
           soft_limit=$(ulimit -Sn)
           if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then
             ulimit -Sn 8192
           fi
-          if [[ "$FANG_ONLY" == true || "$BENCHMARK_MATRIX" == extended || "$BENCHMARK_MATRIX" == latency || "$BENCHMARK_MATRIX" == waiting || "$BENCHMARK_MATRIX" == waiting-async || "$BENCHMARK_MATRIX" == keratine || "$BENCHMARK_MATRIX" == memory || "$BENCHMARK_MATRIX" == adaptive || "$BENCHMARK_MATRIX" == rate ]]; then
+          if [[ "$FANG_ONLY" == true || "$BENCHMARK_MATRIX" == extended || "$BENCHMARK_MATRIX" == latency || "$BENCHMARK_MATRIX" == waiting || "$BENCHMARK_MATRIX" == waiting-async || "$BENCHMARK_MATRIX" == keratine || "$BENCHMARK_MATRIX" == memory || "$BENCHMARK_MATRIX" == adaptive || "$BENCHMARK_MATRIX" == rate || "$BENCHMARK_MATRIX" == apart ]]; then
             # The runner tracks loopback connections for two minutes after they close. This matrix opens
             # enough to fill that table, and the kernel then drops new connections to every server.
             sudo ip netns add latency
@@ -368,6 +385,17 @@ jobs:
         with:
           name: ${{ inputs.matrix == 'listener' && 'fang-listener-observations' || inputs.matrix == 'diagnostic' && 'fang-batch-diagnostics' || 'fang-benchmarks' }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/benchmark-output/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Retain the values that a pool of several runs needs
+        if: ${{ always() && inputs.matrix == 'apart' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fang-apart-results-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/benchmark-output/apart-results.json
+            ${{ runner.temp }}/benchmark-output/summary.md
           retention-days: 30
           if-no-files-found: ignore
 

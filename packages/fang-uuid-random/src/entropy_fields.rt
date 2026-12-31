@@ -14,3 +14,13 @@ pub(crate) fn unpack(input: [u8; 10]) -> (u16, u64)
         * 256 + f as u64) * 256 + g as u64) * 256 + h as u64) * 256 + i as u64) * 256 + j as u64;
     (rand_a, rand_b)
 }
+
+/// Replace only the high four and high two bits of the designated octets.
+#[total]
+pub(crate) fn v4_octets(version: u8, variant: u8) -> (u8, u8)
+    ensures version_field { result.0 ≡ 64 + version % 16 }
+    ensures variant_field { result.1 ≡ 128 + variant % 64 }
+    ensures bounds { 64 ≤ result.0 × result.0 < 80 × 128 ≤ result.1 × result.1 < 192 }
+{
+    (64 + version % 16, 128 + variant % 64)
+}

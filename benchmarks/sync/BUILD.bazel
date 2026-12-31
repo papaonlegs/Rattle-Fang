@@ -1,5 +1,7 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 
+_JSON = ["json_path.rt", "json_legacy.rt", "json_optimized.rt"]
+_POSTGRES = ["postgres_path.rt", "postgres_legacy.rt", "postgres_optimized.rt"]
 _COMMON = ["driver.rt", "legacy.rt", "optimized.rt"]
 _DEPS = ["@fang//:fang", "@fang_postgres//:fang_postgres", "@rattle//library/std"]
 
@@ -20,5 +22,39 @@ rattle_binary(
     srcs = ["counted.rt"] + _COMMON,
     deps = _DEPS,
     const_eval = True,
+    fallback = False,
+)
+
+# The phase-aware diagnostic is separate from the existing timing and
+# no-inlining allocation harnesses.
+rattle_binary(
+    name = "sync_rss_combined",
+    root = "rss_combined.rt",
+    srcs = ["rss_combined.rt", "rss_driver.rt", "rss_legacy_http.rt",
+            "rss_optimized_http.rt", "measurement.rt"] + _JSON + _POSTGRES,
+    deps = _DEPS,
+    const_eval = True,
+    o3 = True,
+    fallback = False,
+)
+
+# The isolated controls deliberately have disjoint Fang package dependencies.
+rattle_binary(
+    name = "sync_rss_json",
+    root = "rss_json.rt",
+    srcs = ["rss_json.rt", "measurement.rt"] + _JSON,
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    const_eval = True,
+    o3 = True,
+    fallback = False,
+)
+
+rattle_binary(
+    name = "sync_rss_postgres",
+    root = "rss_postgres.rt",
+    srcs = ["rss_postgres.rt", "measurement.rt"] + _POSTGRES,
+    deps = ["@fang_postgres//:fang_postgres", "@rattle//library/std"],
+    const_eval = True,
+    o3 = True,
     fallback = False,
 )

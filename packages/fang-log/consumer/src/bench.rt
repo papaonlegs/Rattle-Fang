@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+use fang_log::{Event, Format, Label, Level, Logger, Source};
+use std::hint::black_box;
+use std::io::{self, Write};
+use std::time::Instant;
+
+const WARMUP: usize = 16384;
+const ATTEMPTS: usize = 1048576;
+const LATENCY_SAMPLES: usize = 16384;
+
+struct CountWriter {
+    writes: usize,
+    bytes: usize,
+}
+
+impl Write for CountWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        // Make rendered bytes observable, not just the predicted length.
+        let length = black_box(bytes).len();
+        self.bytes += length;
+        self.writes += 1;
+        Ok(length)
+    }
+
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+fn fixture() -> Event {
+    let mut event = Event::new(Level::Error, 7, Label::new("outer").unwrap());
+    event.request_id = Some(2);
+    event.trace_id = Some([255; 16]);
+    event.attempt = Some(3);
+    event.elapsed_ms = Some(4);
+    event.retryable = Some(true);
+    event.source = Source::new(Label::new("module").unwrap(), 123);
+    assert!(event.push_cause(Label::new("inner").unwrap(), Source::new(Label::new("mod2").unwrap(), 5)));
+    assert!(event.push_cause(Label::new("leaf").unwrap(), None));
+    event
+}
+
+fn logger(minimum: Option<Level>, format: Format) -> Logger<CountWriter> {
+    Logger::new(CountWriter { writes: 0, bytes: 0 }, minimum, format)
+}
+
+fn main() -> io::Result<()> {
+    let mode = std::env::var("FANG_LOG_BENCH_MODE").unwrap();
+    let phase = std::env::var("FANG_LOG_BENCH_PHASE").unwrap();
+    let (minimum, format) = match mode.as_str() {
+        "disabled-text" => (None, Format::Text),
+        "enabled-text" => (Some(Level::Info), Format::Text),
+        "disabled-json" => (None, Format::Json),
+        "enabled-json" => (Some(Level::Info), Format::Json),
+        _ => panic!("unknown benchmark mode"),
+    };
+    let event = fixture();
+    let mut warm = logger(minimum, format);
+    let mut warm_admitted = 0usize;
+    for _ in 0..WARMUP {
+        if black_box(warm.log(black_box(&event))?) { warm_admitted += 1; }
+    }
+    assert_eq!(warm_admitted, if minimum.is_some() { WARMUP } else { 0 });
+    warm.flush()?;
+    let mut active = logger(minimum, format);
+    let mut admitted = 0usize;
+    let attempts = match phase.as_str() {
+        "throughput" => ATTEMPTS,
+        "latency" => LATENCY_SAMPLES,
+        _ => panic!("unknown benchmark phase"),
+    };
+    let mut samples = if phase == "latency" { Vec::with_capacity(attempts) } else { Vec::new() };
+    let start = Instant::now();
+    if phase == "throughput" {
+        for _ in 0..attempts {
+            if black_box(active.log(black_box(&event))?) { admitted += 1; }
+        }
+    } else {
+        for _ in 0..attempts {
+            let begin = Instant::now();
+            let accepted = black_box(active.log(black_box(&event))?);
+            let elapsed = begin.elapsed().as_nanos();
+            if accepted { admitted += 1; }
+            samples.push(elapsed);
+        }
+    }
+    let wall_ns = start.elapsed().as_nanos();
+    active.flush()?;
+    let counted = active.into_inner();
+    assert_eq!(counted.writes, admitted);
+    // Sample the native image's high-water RSS after exec; wait4 can include pre-exec memory.
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let mut peak_rss = 0usize;
+    for line in status.lines() {
+        if line.starts_with("VmHWM:") {
+            peak_rss = line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap();
+        }
+    }
+    assert!(peak_rss > 0);
+    println!("{} {} {} {} {} {} {}", WARMUP, attempts, admitted, counted.writes, counted.bytes, wall_ns, peak_rss);
+    for elapsed in samples { println!("{}", elapsed); }
+    Ok(())
+}

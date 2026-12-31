@@ -1,0 +1,111 @@
+#![dialect(Rust)]
+
+//! A complete in-process application with public scenario labels. No real
+//! credentials, network listener, database or production verifier.
+
+use fang::{App, ApplicationError, ContextLayer, Request, RequestValues, Response, RouteGroup, Router};
+use fang_auth::{BasicProfile, Credentials, GIT_BASIC_BYTES, Scheme, Unavailable, authenticate, identity,
+    require, with_basic};
+use std::io;
+
+#[derive(Clone, Copy)]
+enum Role { Reader, Editor }
+
+struct User { id: u64, role: Role }
+
+// This dispatches PUBLIC TEST SCENARIOS only. Replace the whole function
+// with an application verifier backed by a reviewed credential provider.
+fn check(input: Credentials<'_>) -> Result<Option<User>, Unavailable> {
+    match input {
+        Credentials::Bearer(token) if token == b"reader-demo" => Ok(Some(User { id: 7, role: Role::Reader })),
+        Credentials::Bearer(token) if token == b"editor-demo" => Ok(Some(User { id: 9, role: Role::Editor })),
+        Credentials::Bearer(token) if token == b"outage-demo" => Err(Unavailable),
+        Credentials::Basic { username, password } if username == b"u" && password == b"p" => {
+            Ok(Some(User { id: 7, role: Role::Reader }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn bearer(request: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    authenticate(request, values, Scheme::Bearer, check)
+}
+
+fn basic(request: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    authenticate(request, values, Scheme::Basic, check)
+}
+
+// A standalone callback owns the response and shares the same verifier.
+fn standalone(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let mut scratch = [0; GIT_BASIC_BYTES];
+    let result = with_basic(request, BasicProfile::Git, &mut scratch, |username, password| {
+        check(Credentials::Basic { username, password })
+    });
+    match result {
+        Ok(Ok(Some(user))) => Response::text(&format!("user {}", user.id)),
+        Ok(Err(_)) => Err(ApplicationError::ServiceUnavailable),
+        _ => {
+            let mut denied = Response::new(fang::Status::Unauthorized, Vec::new()).ok_or(ApplicationError::Internal)?;
+            denied.add_header(b"WWW-Authenticate", b"Basic realm=\"Git\"").map_err(|_| ApplicationError::Internal)?;
+            Ok(denied)
+        }
+    }
+}
+
+fn profile(_: &Request, values: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let user = identity::<User>(values)?;
+    Response::text(&format!("user {}", user.id))
+}
+
+fn can_edit(user: &User) -> bool { matches!(user.role, Role::Editor) }
+
+fn edit(_: &Request, values: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let user = require::<User>(values, can_edit)?;
+    Response::text(&format!("editor {}", user.id))
+}
+
+fn routes() -> io::Result<Router> {
+    let mut app = App::new();
+    let api = RouteGroup::new(b"/api", &[]).unwrap()
+        .with_layers(&[ContextLayer { pre: Some(bearer), post: None }]);
+    let legacy = RouteGroup::new(b"/legacy", &[]).unwrap()
+        .with_layers(&[ContextLayer { pre: Some(basic), post: None }]);
+    app.route_in(&api, b"GET", b"/profile", profile)?;
+    app.route_in(&api, b"POST", b"/edit", edit)?;
+    app.route_in(&legacy, b"GET", b"/profile", profile)?;
+    app.get(b"/standalone", standalone)?;
+    app.into_router()
+}
+
+fn main() -> io::Result<()> {
+    let router = routes()?;
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"GET /api/profile HTTP/1.0\r\n\r\n",
+            b"HTTP/1.0 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer realm=\"application\"\r\nContent-Length: 0\r\n\r\n"),
+        (b"GET /api/profile HTTP/1.0\r\nAuthorization: Bearer rejected-demo\r\n\r\n",
+            b"HTTP/1.0 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer realm=\"application\"\r\nContent-Length: 0\r\n\r\n"),
+        (b"GET /api/profile HTTP/1.0\r\nAuthorization: Bearer reader-demo\r\n\r\n",
+            b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 6\r\n\r\nuser 7"),
+        (b"POST /api/edit HTTP/1.0\r\nContent-Length: 0\r\nAuthorization: Bearer reader-demo\r\n\r\n",
+            b"HTTP/1.0 403 Forbidden\r\nConnection: close\r\nContent-Length: 10\r\n\r\nForbidden\n"),
+        (b"POST /api/edit HTTP/1.0\r\nContent-Length: 0\r\nAuthorization: Bearer editor-demo\r\n\r\n",
+            b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 8\r\n\r\neditor 9"),
+        (b"GET /legacy/profile HTTP/1.0\r\nAuthorization: Bearer editor-demo\r\n\r\n",
+            b"HTTP/1.0 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Basic realm=\"application\"\r\nContent-Length: 0\r\n\r\n"),
+        (b"GET /legacy/profile HTTP/1.0\r\nAuthorization: Basic dTpw\r\n\r\n",
+            b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 6\r\n\r\nuser 7"),
+        (b"GET /legacy/profile HTTP/1.0\r\nAuthorization: Basic  dTpw\r\n\r\n",
+            b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 6\r\n\r\nuser 7"),
+        (b"GET /standalone HTTP/1.0\r\nAuthorization: Basic dTpw\r\n\r\n",
+            b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 6\r\n\r\nuser 7"),
+        (b"GET /standalone HTTP/1.0\r\nAuthorization: Basic  dTpw\r\n\r\n",
+            b"HTTP/1.0 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Basic realm=\"Git\"\r\nContent-Length: 0\r\n\r\n"),
+        (b"GET /api/profile HTTP/1.0\r\nAuthorization: Bearer outage-demo\r\n\r\n",
+            b"HTTP/1.0 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 20\r\n\r\nService Unavailable\n"),
+    ];
+    for &(request, expected) in cases {
+        let wire = fang::testing::exchange(&router, request).unwrap();
+        assert!(wire.as_slice() == expected);
+    }
+    Ok(())
+}

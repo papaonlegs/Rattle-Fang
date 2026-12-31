@@ -2184,6 +2184,317 @@ for edit in (
 ):
     reject_shared(changed_shared(edit))
 
+# Description-only 200 responses are admitted only by the explicit
+# shared buffered operation family, alongside ordinary JSON responses.
+bodyless_fixture = (HERE / "buffered-operation-bodyless.json").read_bytes()
+bodyless_document = json.loads(bodyless_fixture)
+bodyless_reordered = reverse_members(bodyless_document)
+
+bodyless_server_source = accept(bodyless_fixture, SHARED_SERVER_MODE)
+bodyless_client_source = accept(bodyless_fixture, SHARED_CLIENT_MODE)
+for mode, expected in ((SHARED_SERVER_MODE, bodyless_server_source), (SHARED_CLIENT_MODE, bodyless_client_source)):
+    if accept(bodyless_fixture, mode) != expected or accept(encode(bodyless_reordered), mode) != expected:
+        raise AssertionError("description-only operation source changed under replay/reordering")
+    for public in (
+        b"pub struct GetResponse_emptyRead {}",
+        b"pub struct PostResponse_emptyWrite {}",
+        b"pub struct GetResponse_jsonRead {\n    pub body: Model_Payload,\n}",
+        b"pub struct PostRequest_emptyWrite {\n    pub p_id: i32,\n    pub body: Model_Payload,\n}",
+    ):
+        if public not in expected:
+            raise AssertionError("description-only response or typed request declaration missing")
+    for name in (b"GetResponse_emptyRead", b"PostResponse_emptyWrite"):
+        impl_body = expected.split(b"impl " + name + b" {", 1)[1].split(b"\npub struct ", 1)[0]
+        if b"pub const STATUS: u16 = 200;" not in impl_body or b"pub const MEDIA_TYPE:" in impl_body:
+            raise AssertionError("description-only response must have status but no media type")
+    json_impl = expected.split(b"impl GetResponse_jsonRead {", 1)[1].split(b"\npub struct ", 1)[0]
+    if b"pub const MEDIA_TYPE: &'static str = \"application/json\";" not in json_impl:
+        raise AssertionError("JSON sibling lost media metadata")
+    padded = bodyless_fixture + b" " * (65536 - len(bodyless_fixture))
+    if accept(padded, mode) != expected:
+        raise AssertionError("description-only exact schema input cap changed")
+    reject(padded + b" ", mode)
+if b"ResponseConstruction" not in bodyless_server_source:
+    raise AssertionError("description-only server response construction error missing")
+if b"ResponseConstruction" in shared_server_source or b"check_empty_response" in shared_client_source:
+    raise AssertionError("JSON-only shared source gained description-only response helpers")
+
+# The mixed fixture also has a templated operation. Use independently
+# isolated fixed description-only GET and POST documents to ensure an
+# older profile is not merely rejecting the template shape.
+bodyless_get_only = copy.deepcopy(bodyless_document)
+bodyless_get_only["paths"] = {"/empty": bodyless_document["paths"]["/empty"]}
+bodyless_post_only = copy.deepcopy(bodyless_document)
+post = copy.deepcopy(bodyless_document["paths"]["/submit/{id}"]["post"])
+post.pop("parameters")
+bodyless_post_only["paths"] = {"/submit": {"post": post}}
+for dataset in (bodyless_fixture, encode(bodyless_get_only), encode(bodyless_post_only)):
+    reject(dataset)
+    for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE, BUFFERED_CLIENT_MODE, QUERY_MODE, QUERY_CLIENT_MODE, TEMPLATE_MODE, TEMPLATE_CLIENT_MODE):
+        reject(dataset, old_mode)
+
+for edit in (
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].__setitem__("content", None),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].__setitem__("content", {}),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].__setitem__("headers", {}),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].__setitem__("description", ""),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].__setitem__("description", None),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].__setitem__("description", "x" * 257),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].pop("description"),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"]["200"].update({"links": {}}),
+    lambda doc: doc["paths"]["/empty"]["get"]["responses"].update({"204": {"description": "Unexpected status"}}),
+    lambda doc: doc["paths"]["/empty"]["get"].__setitem__("responses", {"204": {"description": "Unexpected status"}}),
+    lambda doc: doc["paths"]["/submit/{id}"]["post"]["responses"]["200"].update({"content": {}}),
+    lambda doc: doc["paths"]["/submit/{id}"]["post"].pop("requestBody"),
+    lambda doc: doc["components"]["schemas"]["Payload"].update({"additionalProperties": True}),
+):
+    invalid = copy.deepcopy(bodyless_document)
+    edit(invalid)
+    for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+        reject(encode(invalid), mode)
+
+bodyless_compact = encode(bodyless_document)
+duplicate = bodyless_compact.replace(b'"description":"Completed"', b'"description":"Completed","description":"Duplicate"', 1)
+if duplicate == bodyless_compact:
+    raise AssertionError("duplicate description fixture did not apply")
+for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+    reject(duplicate, mode)
+
+# Bare bounded POST arrays are supported only in the two explicit shared
+# profiles. Reuse an ordinary object-body sibling to guard its contract.
+post_arrays_fixture = (HERE / "buffered-operation-post-arrays.json").read_bytes()
+post_arrays_document = json.loads(post_arrays_fixture)
+post_arrays_server_source = accept(post_arrays_fixture, SHARED_SERVER_MODE)
+post_arrays_client_source = accept(post_arrays_fixture, SHARED_CLIENT_MODE)
+for mode, expected in ((SHARED_SERVER_MODE, post_arrays_server_source), (SHARED_CLIENT_MODE, post_arrays_client_source)):
+    if accept(post_arrays_fixture, mode) != expected or accept(encode(reverse_members(post_arrays_document)), mode) != expected:
+        raise AssertionError("bounded POST array source changed under replay/member reordering")
+    for snippet in (
+        b"pub struct PostRequest_batchWrite {\n    pub body: Vec<Model_Record>,\n}",
+        b"pub struct PostRequest_zeroWrite {\n    pub p_id: i32,\n    pub body: Vec<Model_Record>,\n}",
+        b"pub struct PostRequest_singleWrite {\n    pub body: Model_Record,\n}",
+        b"pub struct PostResponse_batchWrite {}",
+        b"pub struct PostResponse_zeroWrite {\n    pub body: Model_Record,\n}",
+    ):
+        if snippet not in expected:
+            raise AssertionError("bounded POST array public contract changed")
+    if len(post_arrays_fixture) > 65536:
+        raise AssertionError("unexpected oversized independent fixture")
+    padded = post_arrays_fixture + b" " * (65536 - len(post_arrays_fixture))
+    if accept(padded, mode) != expected:
+        raise AssertionError("exact schema input cap changed for POST arrays")
+    reject(padded + b" ", mode)
+
+def post_array_schema(doc):
+    return doc["paths"]["/batch"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+
+def changed_post_array(edit):
+    doc = copy.deepcopy(post_arrays_document)
+    edit(doc)
+    return encode(doc)
+
+# Isolated literal operation with an ordinary JSON 200, so older profiles
+# cannot reject merely because the full fixture also has templates or empty 200.
+post_array_only = copy.deepcopy(post_arrays_document)
+post_array_only["paths"] = {"/batch": post_array_only["paths"]["/batch"]}
+post_array_only["paths"]["/batch"]["post"]["responses"] = copy.deepcopy(post_arrays_document["paths"]["/single"]["post"]["responses"])
+post_array_only_fixture = encode(post_array_only)
+reject(post_array_only_fixture)
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE, BUFFERED_CLIENT_MODE, QUERY_MODE, QUERY_CLIENT_MODE, TEMPLATE_MODE, TEMPLATE_CLIENT_MODE):
+    reject(post_array_only_fixture, old_mode)
+
+for edit in (
+    lambda doc: post_array_schema(doc).pop("maxItems"),
+    lambda doc: post_array_schema(doc).__setitem__("maxItems", -1),
+    lambda doc: post_array_schema(doc).__setitem__("maxItems", 257),
+    lambda doc: post_array_schema(doc).__setitem__("maxItems", 2.5),
+    lambda doc: post_array_schema(doc).__setitem__("maxItems", "2"),
+    lambda doc: post_array_schema(doc).__setitem__("maxItems", True),
+    lambda doc: post_array_schema(doc).update({"minItems": 1}),
+    lambda doc: post_array_schema(doc).update({"uniqueItems": True}),
+    lambda doc: post_array_schema(doc).__setitem__("items", {"type": "string"}),
+    lambda doc: post_array_schema(doc).__setitem__("items", {"type": "array", "items": ref("Record"), "maxItems": 1}),
+    lambda doc: post_array_schema(doc).__setitem__("items", ref("Missing")),
+    lambda doc: post_array_schema(doc).__setitem__("items", {"$ref": "#/components/schemas/Record", "type": "object"}),
+    lambda doc: doc["components"]["schemas"].__setitem__("Record", {"type": "array", "items": {"type": "string"}, "maxItems": 1}),
+    lambda doc: doc["paths"]["/batch"]["post"]["requestBody"].update({"required": False}),
+    lambda doc: doc["paths"]["/batch"]["post"]["requestBody"]["content"].update({"text/plain": {"schema": {"type": "string"}}}),
+    lambda doc: doc["paths"]["/single"]["post"]["responses"]["200"]["content"]["application/json"].__setitem__("schema", {"type": "array", "items": ref("Record")}),
+):
+    reject_shared(changed_post_array(edit))
+
+compact_post_array = encode(post_arrays_document)
+for invalid in (
+    compact_post_array.replace(b'"maxItems":2', b'"maxItems":2e0', 1),
+    compact_post_array.replace(b'"maxItems":2', b'"maxItems":2,"\\u006daxItems":2', 1),
+):
+    if invalid == compact_post_array:
+        raise AssertionError("array limit mutation did not apply")
+    reject_shared(invalid)
+
+for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+    accept(changed_post_array(lambda doc: post_array_schema(doc).__setitem__("maxItems", 256)), mode)
+
+# A bare array contributes its own indexed value in addition to the complete
+# object weight of every admitted child. Weight 65, count 126 ->8191;
+# 127 ->8256, over the document limit.
+def post_array_value_bound(cap):
+    doc = copy.deepcopy(post_array_only)
+    doc["components"]["schemas"]["Record"] = model({
+        "flags": {"type": "array", "items": {"type": "boolean"}, "maxItems": 63},
+    }, ["flags"])
+    post_array_schema(doc)["maxItems"] = cap
+    return encode(doc)
+for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+    accept(post_array_value_bound(126), mode)
+    reject(post_array_value_bound(127), mode)
+
+# A one-element top-level array reaches the exact 8192 value cap when
+# its Record weighs 8191, using two closed child models at full bounds.
+def post_array_exact_value_bound(tail):
+    doc = copy.deepcopy(post_array_only)
+    schemas = doc["components"]["schemas"]
+    def arrays_with_last(last):
+        return {"a" + str(i): {"type": "array", "items": {"type": "boolean"}, "maxItems": 256 if i != 15 else last} for i in range(16)}
+    schemas["A"] = model(arrays_with_last(256))
+    schemas["B"] = model(arrays_with_last(tail))
+    schemas["Record"] = model({"a": ref("A"), "b": ref("B")})
+    post_array_schema(doc)["maxItems"] = 1
+    return encode(doc)
+for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+    accept(post_array_exact_value_bound(220), mode)
+    reject(post_array_exact_value_bound(221), mode)
+
+# Closed, bounded bare JSON arrays as the entire 200 response. Both
+# directions independently preserve the typed response and body metadata.
+response_arrays_fixture = (HERE / "buffered-operation-response-arrays.json").read_bytes()
+response_arrays_document = json.loads(response_arrays_fixture)
+response_arrays_server_source = accept(response_arrays_fixture, SHARED_SERVER_MODE)
+response_arrays_client_source = accept(response_arrays_fixture, SHARED_CLIENT_MODE)
+for mode, expected in ((SHARED_SERVER_MODE, response_arrays_server_source), (SHARED_CLIENT_MODE, response_arrays_client_source)):
+    if accept(response_arrays_fixture, mode) != expected or accept(encode(reverse_members(response_arrays_document)), mode) != expected:
+        raise AssertionError("bounded response array source changed under replay/member reordering")
+    for snippet in (
+        b"pub struct GetRequest_listRecords {\n    pub q_limit: i32,\n}",
+        b"pub struct GetResponse_listRecords {\n    pub body: Vec<Model_Record>,\n}",
+        b"pub struct GetResponse_emptyRecords {\n    pub body: Vec<Model_ZeroRecord>,\n}",
+        b"pub struct PostRequest_echoRecords {\n    pub p_id: i32,\n    pub body: Vec<Model_Record>,\n}",
+        b"pub struct PostResponse_echoRecords {\n    pub body: Vec<Model_Record>,\n}",
+        b"pub struct GetResponse_singleRecord {\n    pub body: Model_Record,\n}",
+        b"pub struct GetResponse_doneRecord {}",
+    ):
+        if snippet not in expected:
+            raise AssertionError("bounded response array public contract changed")
+    for name in (b"GetResponse_listRecords", b"GetResponse_emptyRecords", b"PostResponse_echoRecords"):
+        impl_body = expected.split(b"impl " + name + b" {", 1)[1].split(b"\npub struct ", 1)[0]
+        if b"pub const STATUS: u16 = 200;" not in impl_body or b"pub const MEDIA_TYPE: &'static str = \"application/json\";" not in impl_body:
+            raise AssertionError("bounded array response must retain 200 and JSON metadata")
+    padded = response_arrays_fixture + b" " * (65536 - len(response_arrays_fixture))
+    if accept(padded, mode) != expected:
+        raise AssertionError("exact schema input cap changed for response arrays")
+    reject(padded + b" ", mode)
+
+for name, cap, target in ((b"GetResponse_listRecords", 2, b"Record"), (b"PostResponse_echoRecords", 2, b"Record"), (b"GetResponse_emptyRecords", 0, b"ZeroRecord")):
+    impl_body = response_arrays_server_source.split(b"impl " + name + b" {", 1)[1].split(b"\npub struct ", 1)[0]
+    call = b"        let body = Model_" + target + b"::encode_array(&self.body, " + str(cap).encode() + b").map_err(|error| OpenApiBufferedAdapterError::Codec(error))?;"
+    if call not in impl_body or b"Response::json(Status::Ok, body).map_err(|error| OpenApiBufferedAdapterError::ResponseDocument(error))" not in impl_body:
+        raise AssertionError("server response array lost typed bounded writer")
+    impl_body = response_arrays_client_source.split(b"impl " + name + b" {", 1)[1].split(b"\npub struct ", 1)[0]
+    decoder = (
+        b"        check_buffered_response(response, bytes)?;\n"
+        b"        let tree = JsonTree::parse(bytes).map_err(|error| OpenApiBufferedClientAdapterError::Codec(OpenApiCodecError::Document(error)))?;\n"
+        b"        let root = tree.root();\n"
+        b"        let body = Model_" + target + b"::decode_array(&root, " + str(cap).encode() + b").map_err(|error| OpenApiBufferedClientAdapterError::Codec(error))?;"
+    )
+    if decoder not in impl_body:
+        raise AssertionError("client response array lost pre-decode buffered guards or typed capped decoder")
+
+# Isolate response shape from the shared-only query/template/POST-array
+# and description-only contract, so legacy refusal tests the array itself.
+response_array_only = copy.deepcopy(response_arrays_document)
+response_array_only["paths"] = {"/records": response_array_only["paths"]["/records"]}
+response_array_only["paths"]["/records"]["get"].pop("parameters")
+response_array_only_fixture = encode(response_array_only)
+reject(response_array_only_fixture)
+for old_mode in (GET_MODE, POST_MODE, MIXED_MODE, CODEC_MODE, COMBINED_MODE, BUFFERED_MODE, BUFFERED_CLIENT_MODE, QUERY_MODE, QUERY_CLIENT_MODE, TEMPLATE_MODE, TEMPLATE_CLIENT_MODE):
+    reject(response_array_only_fixture, old_mode)
+
+def response_array_schema(doc):
+    return doc["paths"]["/records"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+
+def changed_response_array(edit):
+    doc = copy.deepcopy(response_arrays_document)
+    edit(doc)
+    return encode(doc)
+
+for edit in (
+    lambda doc: response_array_schema(doc).pop("maxItems"),
+    lambda doc: response_array_schema(doc).__setitem__("maxItems", -1),
+    lambda doc: response_array_schema(doc).__setitem__("maxItems", 257),
+    lambda doc: response_array_schema(doc).__setitem__("maxItems", 1.5),
+    lambda doc: response_array_schema(doc).__setitem__("maxItems", "2"),
+    lambda doc: response_array_schema(doc).__setitem__("maxItems", False),
+    lambda doc: response_array_schema(doc).update({"minItems": 1}),
+    lambda doc: response_array_schema(doc).update({"uniqueItems": True}),
+    lambda doc: response_array_schema(doc).__setitem__("items", {"type": "boolean"}),
+    lambda doc: response_array_schema(doc).__setitem__("items", {"type": "array", "items": ref("Record"), "maxItems": 1}),
+    lambda doc: response_array_schema(doc).__setitem__("items", ref("Missing")),
+    lambda doc: doc["paths"]["/zero"]["get"]["responses"]["200"]["content"]["application/json"]["schema"].__setitem__("items", ref("Missing")),
+    lambda doc: response_array_schema(doc).__setitem__("items", model({})),
+    lambda doc: response_array_schema(doc).__setitem__("items", {"$ref": "#/components/schemas/Record", "type": "object"}),
+    lambda doc: doc["components"]["schemas"].__setitem__("Record", {"type": "array", "items": {"type": "boolean"}, "maxItems": 1}),
+    lambda doc: doc["paths"]["/records"]["get"]["responses"]["200"]["content"].update({"text/plain": {"schema": {"type": "string"}}}),
+    lambda doc: doc["paths"]["/records"]["get"]["responses"]["200"].update({"headers": {}}),
+    lambda doc: doc["paths"]["/records"]["get"]["responses"]["200"].pop("description"),
+    lambda doc: doc["paths"]["/records"]["get"]["responses"].update({"201": {"description": "Different status"}}),
+    lambda doc: doc["paths"]["/echo/{id}"]["post"]["responses"]["200"]["content"]["application/json"]["schema"].pop("maxItems"),
+):
+    reject_shared(changed_response_array(edit))
+
+compact_response_array = encode(response_array_only)
+for invalid in (
+    compact_response_array.replace(b'"maxItems":2', b'"maxItems":2e0', 1),
+    compact_response_array.replace(b'"maxItems":2', b'"maxItems":2,"\\u006daxItems":2', 1),
+):
+    if invalid == compact_response_array:
+        raise AssertionError("response array limit mutation did not apply")
+    reject_shared(invalid)
+
+for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+    accept(changed_response_array(lambda doc: response_array_schema(doc).__setitem__("maxItems", 256)), mode)
+    accept(response_array_only_fixture, mode)
+    # Previously isolated array requests also permit the newly bounded
+    # array response; old fixed-POST profile refusal remains covered above.
+    accept(changed_post_array(lambda doc: doc["paths"]["/single"]["post"]["responses"]["200"]["content"]["application/json"].__setitem__("schema", {"type": "array", "items": ref("Record"), "maxItems": 1})), mode)
+
+# Root-array count boundary independent of the existing array-request witness.
+# A closed child weighs 65 indexed values and 126 children+root =8191.
+def response_array_value_bound(cap):
+    doc = copy.deepcopy(response_array_only)
+    doc["components"]["schemas"]["Record"] = model({
+        "flags": {"type": "array", "items": {"type": "boolean"}, "maxItems": 63},
+    }, ["flags"])
+    response_array_schema(doc)["maxItems"] = cap
+    return encode(doc)
+
+# Record weighs 8191, using full nested weights (4113 +4077 +1).
+# The root array with one Record is exactly 8192; next step is 8193.
+def response_array_exact_value_bound(tail):
+    doc = copy.deepcopy(response_array_only)
+    schemas = doc["components"]["schemas"]
+    def arrays_with_last(last):
+        return {"a" + str(i): {"type": "array", "items": {"type": "boolean"}, "maxItems": 256 if i != 15 else last} for i in range(16)}
+    schemas["A"] = model(arrays_with_last(256))
+    schemas["B"] = model(arrays_with_last(tail))
+    schemas["Record"] = model({"a": ref("A"), "b": ref("B")})
+    response_array_schema(doc)["maxItems"] = 1
+    return encode(doc)
+for mode in (SHARED_SERVER_MODE, SHARED_CLIENT_MODE):
+    accept(response_array_value_bound(126), mode)
+    reject(response_array_value_bound(127), mode)
+    accept(response_array_exact_value_bound(220), mode)
+    reject(response_array_exact_value_bound(221), mode)
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -2273,5 +2584,29 @@ for mode, expected, filename in (
     actual = accept(shared_fixture, mode)
     if actual != expected:
         raise AssertionError("shared operation source changed after qualification")
+    (generated / filename).write_bytes(actual)
+for mode, expected, filename in (
+    (SHARED_SERVER_MODE, bodyless_server_source, "buffered_operation_bodyless_server.rt"),
+    (SHARED_CLIENT_MODE, bodyless_client_source, "buffered_operation_bodyless_client.rt"),
+):
+    actual = accept(bodyless_fixture, mode)
+    if actual != expected:
+        raise AssertionError("description-only operation source changed after qualification")
+    (generated / filename).write_bytes(actual)
+for mode, expected, filename in (
+    (SHARED_SERVER_MODE, post_arrays_server_source, "buffered_operation_post_array_server.rt"),
+    (SHARED_CLIENT_MODE, post_arrays_client_source, "buffered_operation_post_array_client.rt"),
+):
+    actual = accept(post_arrays_fixture, mode)
+    if actual != expected:
+        raise AssertionError("bounded POST array source changed after qualification")
+    (generated / filename).write_bytes(actual)
+for mode, expected, filename in (
+    (SHARED_SERVER_MODE, response_arrays_server_source, "buffered_operation_response_array_server.rt"),
+    (SHARED_CLIENT_MODE, response_arrays_client_source, "buffered_operation_response_array_client.rt"),
+):
+    actual = accept(response_arrays_fixture, mode)
+    if actual != expected:
+        raise AssertionError("bounded response array source changed after qualification")
     (generated / filename).write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")

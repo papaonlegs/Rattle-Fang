@@ -34,7 +34,7 @@ AXIOMS=tuple("fang_tls_openssl::ffi::"+name for name in (
     "fang_crypto_hmac_sha256","fang_crypto_random_fill","fang_crypto_constant_time_eq","fang_crypto_cleanse",
     "fang_tls_open","fang_tls_read","fang_tls_write","fang_tls_close","fang_crypto_sha256","fang_crypto_pbkdf2_sha256"))
 PINS={
-    "fang-session-store/ci/check_graph.py":"ad87878877273ddba40f083f7cabcd691de1405c9a87976521ac15092b009b1c",
+    "fang-session-store/ci/check_graph.py":"6ae6efb5ff84cc8c00498f4901b1663ff1f39c394f47c35cb88fe4f083da09ed",
     "fang-session-store/ci/check_logs.py":"9ef209855b4e6d308a55e6ded89bc6d10fa5d5b0915ab1b3b454bb958ef5913b",
     "fang-session-store/ci/materialize.py":"f10ff45acec4518174ccfad6e8e51fd36b98e8e4808941c20c3c42f924d36207",
     "fang-session/ci/check_graph.py":"5c554180d4810b3bd971cc6b5093ebb1bbc3dd0cc90651fa6244283d7a375fe2",
@@ -91,7 +91,7 @@ store.CONSUMER_DEPS=("core",ROOT,"fang_api_auth","fang_session_store","fang_tls_
 # A1 secure driver plus the now-external #541 typed store itself.
 store.DEPENDENCIES={
     **store.DEPENDENCIES,
-    "fang_postgres_secure":(("core","fang_postgres","fang_tls_openssl","std"),("lib","scram"),(),(),False),
+    "fang_postgres_secure":(("core","fang_postgres","fang_tls_openssl","std"),("lib","readiness","scram"),(),(),False),
     "fang_session_store":(("core","fang_session","fang_api_auth","fang_postgres","fang_tls_openssl","std"),
                           ("lib","policy","postgres","tests"),(),("Lib",),False),
 }
@@ -270,6 +270,14 @@ def controls(value,report):
     for suffix in (".rti",".rtb",".contracts",".theorem"):
         for leaf in ("src/lib.rt","src/catalog.rt","src/policy.rt","src/tests.rt"):
             input_remove("source-"+suffix+"-"+leaf,lib+suffix,leaf)
+    postgres=d+"/external/fang_postgres+/fang_postgres"
+    for suffix in (".rti",".rtb",".contracts",".theorem"):
+        input_remove("postgres-transaction-source-"+suffix,postgres+suffix,
+                     "external/fang_postgres+/src/transaction.rt")
+    secure=d+"/external/fang_postgres_secure+/fang_postgres_secure"
+    for suffix in (".rti",".rtb",".contracts",".theorem"):
+        input_remove("secure-readiness-source-"+suffix,secure+suffix,
+                     "external/fang_postgres_secure+/src/readiness.rt")
     input_remove("native-list-source",lib+".tests.test-list","src/tests.rt")
     input_remove("linked-contract-records",lib+".tests.linked-theorem",lib+".tests.contracts.records")
     for target in ALL:
@@ -314,6 +322,6 @@ def controls(value,report):
             mutate("configuration-"+path.rsplit("/",1)[-1],maker(path),"configurationId",duplicate["id"],"wrong exact A2 same native configuration")
     finally:
         value["configuration"].pop()
-    require(len(results)==len(set(results))==60,"wrong finite A2 graph control inventory")
+    require(len(results)==len(set(results))==68,"wrong finite A2 graph control inventory")
     require(checked(value)==report,"A2 graph changed after controls")
     return results

@@ -1,0 +1,139 @@
+//! Preserve representation identity from the storage worker to the final head.
+use super::{Slot, FAILED};
+use fang::{ApplicationError, BinaryHeaders, ByteRange, Request, RequestError, Response, Status};
+use fang_files::Window;
+
+const CACHE: &[u8] = b"private, no-store, no-transform";
+
+// Fang and this adapter send or reserve these beyond the framing and helper
+// fields that Response::add_header refuses. The Content- prefix also keeps a
+// digest from redescribing the body, for example as its encoding.
+const CONTROLLED: &[&[u8]] = &[b"ETag", b"Accept-Ranges", b"Cache-Control", b"Vary", b"Allow", b"Retry-After",
+    b"X-Content-Type-Options", b"Referrer-Policy", b"X-Request-ID", b"Cookie", b"Cookie2", b"Set-Cookie2",
+    b"WWW-Authenticate", b"Authorization", b"Authentication-Info", b"Proxy-Authenticate",
+    b"Proxy-Authorization", b"Proxy-Authentication-Info"];
+const CONTROLLED_PREFIXES: &[&[u8]] = &[b"Content-", b"Access-Control-", b"Sec-WebSocket-"];
+
+/// Response choices for the routes of one `Files` handle. The default sends
+/// 201 after a commit and the checksum in `X-Checksum-SHA256`.
+#[derive(Clone)]
+pub struct ResponsePolicy {
+    pub(super) empty_commit: bool,
+    checksum: Vec<u8>,
+}
+
+impl Default for ResponsePolicy {
+    fn default() -> Self { Self { empty_commit: false, checksum: b"X-Checksum-SHA256".to_vec() } }
+}
+
+impl ResponsePolicy {
+    /// Send an empty 204 instead of 201 after a successful commit. A failed
+    /// publication keeps its error status.
+    pub fn empty_commit(mut self) -> Self {
+        self.empty_commit = true;
+        self
+    }
+
+    /// Name the field that carries the whole-object SHA-256. Accept a token of
+    /// 1 to 64 bytes that neither Fang nor this adapter controls.
+    pub fn checksum_field(mut self, name: &[u8]) -> Result<Self, ApplicationError> {
+        let mut check = Response::new(Status::Ok, Vec::new()).ok_or(FAILED)?;
+        if name.len() > 64 || check.add_header(name, b"").is_err()
+            || CONTROLLED.iter().any(|field| name.eq_ignore_ascii_case(*field))
+            || CONTROLLED_PREFIXES.iter().any(|prefix| {
+                name.len() >= prefix.len() && name[..prefix.len()].eq_ignore_ascii_case(*prefix)
+            }) {
+            return Err(FAILED);
+        }
+        self.checksum = name.to_vec();
+        Ok(self)
+    }
+}
+
+/// Metadata supplied by the application for one immutable snapshot. The
+/// checksum, if any, describes the complete object, including on a 206.
+pub struct Representation {
+    tag: Vec<u8>,
+    mime: Vec<u8>,
+    attachment: Option<Vec<u8>>,
+    checksum: Option<Vec<u8>>,
+}
+
+impl Representation {
+    /// A quoted strong ASCII tag, explicit media type, optional safe ASCII
+    /// basename and optional 64-digit lowercase SHA-256 from the application.
+    pub fn new(tag: &[u8], mime: &[u8], filename: Option<&[u8]>, sha256: Option<&[u8]>)
+        -> Result<Self, ApplicationError> {
+        if tag.len() < 2 || tag.len() > 256 || tag[0] != b'"' || tag[tag.len() - 1] != b'"'
+            || !tag[1..tag.len() - 1].iter().all(|b| *b == b'!' || (*b >= b'#' && *b <= b'~'))
+            || mime.is_empty() || mime.len() > 256 {
+            return Err(FAILED);
+        }
+        let mut check = Response::new(Status::Ok, Vec::new()).ok_or(FAILED)?;
+        check.content_type(mime).map_err(|_| FAILED)?;
+        let attachment = if let Some(name) = filename {
+            if name.is_empty() || name.len() > 128 || matches!(name, b"." | b"..")
+                || !name.iter().all(|b| b"-_.".contains(b) || b.is_ascii_alphanumeric()) {
+                return Err(FAILED);
+            }
+            let mut field = b"attachment; filename=\"".to_vec();
+            field.extend_from_slice(name);
+            field.push(b'"');
+            Some(field)
+        } else { None };
+        if let Some(hex) = sha256 {
+            if hex.len() != 64 || !hex.iter().all(|b| b.is_ascii_digit() || (*b >= b'a' && *b <= b'f')) {
+                return Err(FAILED);
+            }
+        }
+        Ok(Self { tag: tag.to_vec(), mime: mime.to_vec(), attachment, checksum: sha256.map(|v| v.to_vec()) })
+    }
+
+    fn fields<F>(&self, policy: &ResponsePolicy, mut add: F) -> Result<(), RequestError>
+    where F: FnMut(&[u8], &[u8]) -> Result<(), RequestError> {
+        add(b"ETag", &self.tag)?;
+        add(b"Accept-Ranges", b"bytes")?;
+        add(b"Cache-Control", CACHE)?;
+        if let Some(name) = &self.attachment { add(b"Content-Disposition", name)?; }
+        if let Some(hex) = &self.checksum { add(&policy.checksum, hex)?; }
+        Ok(())
+    }
+
+    pub(super) fn stream_fields(&self, policy: &ResponsePolicy, headers: &mut BinaryHeaders, range: Option<&[u8]>)
+        -> Result<(), RequestError> {
+        headers.content_type(&self.mime)?;
+        self.fields(policy, |name, value| headers.add_header(name, value))?;
+        if let Some(value) = range { headers.add_header(b"Content-Range", value)?; }
+        Ok(())
+    }
+
+    pub(super) fn select(self, policy: &ResponsePolicy, request: &Request, length: u64)
+        -> Result<(Plan, Slot), ApplicationError> {
+        if request.matches_if_none_match(&self.tag).map_err(|_| FAILED)? {
+            let mut reply = Response::new(Status::NotModified, Vec::new()).ok_or(FAILED)?;
+            self.fields(policy, |name, value| reply.add_header(name, value)).map_err(|_| FAILED)?;
+            return Ok((Plan::Buffered(reply), Slot::Skip));
+        }
+        let (bytes, interval, window) = match request.byte_range(length, &self.tag) {
+            ByteRange::Unsatisfiable => {
+                let mut reply = Response::new(Status::from_code(416).ok_or(FAILED)?, Vec::new()).ok_or(FAILED)?;
+                self.fields(policy, |name, value| reply.add_header(name, value)).map_err(|_| FAILED)?;
+                reply.add_header(b"Content-Range", format!("bytes */{}", length).as_bytes()).map_err(|_| FAILED)?;
+                return Ok((Plan::Buffered(reply), Slot::Skip));
+            }
+            ByteRange::Partial { start, bytes } => {
+                let value = format!("bytes {}-{}/{}", start, start + (bytes - 1), length);
+                (bytes, Some(value), Some(Window { start, bytes }))
+            }
+            ByteRange::Full => (length, None, None),
+        };
+        let next = if request.method() == b"HEAD" { Slot::Skip } else { Slot::Select(window) };
+        Ok((Plan::Stream(self, interval, bytes as usize), next))
+    }
+}
+
+pub(super) enum Plan {
+    Upload,
+    Stream(Representation, Option<String>, usize),
+    Buffered(Response),
+}

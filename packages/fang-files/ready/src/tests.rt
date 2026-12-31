@@ -1,0 +1,71 @@
+use super::{Limits, Representation, ResponsePolicy, Workers};
+use fang::ApplicationError;
+use fang_resilience::PermitPool;
+use std::time::Duration;
+
+#[test]
+fn aggregate_count_and_deadline_caps_are_checked_before_startup() {
+    let second = Duration::from_secs(1);
+    let limits = Limits { workers: 1, work_timeout: second, lifetime: second, write_idle: second, object_bytes: 1 };
+    for bad in [
+        Limits { workers: 0, ..limits },
+        Limits { workers: 65, ..limits },
+        Limits { lifetime: Duration::from_secs(86401), ..limits },
+        Limits { write_idle: Duration::from_secs(2), ..limits },
+        Limits { work_timeout: Duration::from_secs(2), ..limits },
+        Limits { work_timeout: Duration::from_secs(0), ..limits },
+        Limits { object_bytes: 0, ..limits },
+        Limits { object_bytes: super::MAX_BYTES + 1, ..limits },
+    ] {
+        assert!(!bad.valid());
+    }
+    assert!(Limits { object_bytes: super::MAX_BYTES, ..limits }.valid());
+    let pool = PermitPool::new(2).unwrap();
+    assert!(Workers::new(limits, pool.clone(), |_: u64, _| Err(ApplicationError::Internal)).is_err());
+    let workers = Workers::new(Limits { workers: 2, ..limits }, pool.clone(),
+        |_: u64, _| Err(ApplicationError::Internal)).unwrap();
+    let files = workers.files();
+    let first = files.permits.try_acquire().unwrap();
+    let second = workers.files().permits.try_acquire().unwrap();
+    assert!(pool.try_acquire().is_none());
+    drop(first);
+    drop(second);
+    workers.shutdown();
+    assert_eq!(pool.active(), 0);
+}
+
+#[test]
+fn attachment_names_validators_and_checksums_are_bounded() {
+    let mime = b"application/octet-stream";
+    let tag = b"\"immutable\"";
+    let file = [b'a'; 128];
+    let digest = [b'f'; 64];
+    assert!(Representation::new(tag, mime, Some(&file), Some(&digest)).is_ok());
+    let bad: &[&[u8]] = &[b"", b"../report", b".", b"..", b"a\\b", b"a\"b", b"\r\n", &[b'a'; 129]];
+    for &name in bad { assert!(Representation::new(tag, mime, Some(name), None).is_err()); }
+    for &value in &[b"weak".as_slice(), b"W/\"tag\"", b"\"bad tag\"", b"\"a\", \"b\""] {
+        assert!(Representation::new(value, mime, None, None).is_err());
+    }
+    assert!(Representation::new(tag, b"text/plain\r\nX: a", None, None).is_err());
+    assert!(Representation::new(tag, mime, None, Some(&digest[1..])).is_err());
+    assert!(Representation::new(tag, mime, None, Some(&[b'g'; 64])).is_err());
+}
+
+#[test]
+fn checksum_fields_are_bounded_tokens_outside_fang_and_adapter_control() {
+    let name = [b'x'; 64];
+    for &good in &[b"X-Object-SHA256".as_slice(), b"x-checksum-sha256", b"X", &name, b"!#$%&'*+-.^_`|~"] {
+        assert!(ResponsePolicy::default().checksum_field(good).is_ok());
+    }
+    let malformed: &[&[u8]] = &[b"", &[b'x'; 65], b"X SHA", b"X:", b"X\r\nY", b"X\0", b"\xff", b" X", b"X/Y"];
+    let framing: &[&[u8]] = &[b"Connection", b"content-length", b"Transfer-Encoding", b"Trailer", b"Upgrade", b"TE",
+        b"Keep-Alive", b"Proxy-Connection", b"Location", b"Set-Cookie"];
+    let router: &[&[u8]] = &[b"Vary", b"allow", b"Retry-After", b"X-Content-Type-Options", b"referrer-policy",
+        b"X-Request-ID", b"Access-Control-Allow-Origin", b"access-control-", b"Sec-WebSocket-Accept", b"Cookie",
+        b"WWW-Authenticate", b"Authorization", b"Proxy-Authorization"];
+    let adapter: &[&[u8]] = &[b"etag", b"Accept-Ranges", b"CACHE-CONTROL", b"Content-Range", b"content-type",
+        b"Content-Disposition", b"Content-Encoding"];
+    for group in [malformed, framing, router, adapter] {
+        for &bad in group { assert!(ResponsePolicy::default().checksum_field(bad).is_err()); }
+    }
+}

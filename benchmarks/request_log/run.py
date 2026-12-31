@@ -95,7 +95,7 @@ def main():
     arms = (REFERENCE, args.arm)
     args.output.mkdir(parents=True, exist_ok=True)
     cpus = sorted(os.sched_getaffinity(0))
-    env = dict(os.environ, GOMAXPROCS=str(len(cpus)))
+    env = os.environ.copy()
     binaries = dict(fang=args.server.resolve(), client=args.client.resolve())
     metadata = HARNESS["metadata"](cpus, binaries, args.output)
     metadata["binaries"] = HARNESS["binary_identity"](binaries)

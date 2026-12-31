@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_otel_metrics",
+    proved = True,
+    proves_on_build = True,
+    axioms = [],
+    unproved = [],
+    deps = ["@fang_protobuf//:fang_protobuf", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "metrics_test",
+    crate = ":fang_otel_metrics",
+    proved = True,
+    proves_on_build = True,
+    fallback = False,
+    axioms = [],
+    unproved = [],
+)

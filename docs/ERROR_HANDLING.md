@@ -66,6 +66,8 @@ Internal Server Error
 
 Default `ApplicationError` responses use the fixed reason phrase plus a newline, without echoing diagnostics, request targets, query parameters or application data. They do not add `Content-Type`. The displayed status uses the request HTTP version; `HEAD` omits both body and `Content-Length`. The fixed 429 and 503 do not add `Retry-After`. A legacy `RequestError` label maps to a redacted 500. A panic aborts the process and does not produce an HTTP 500 response. A typed `NotFound` is a callback error, not a router path miss.
 
+An application can separately map an internal error to a reviewed code and send it to a private writer with the optional [application logger](../packages/fang-log/README.md). Keep the original error text and request data out of both the diagnostic and the HTTP response.
+
 Applications can [configure error policies](DESIGN.md#scoped-middleware-and-configurable-errors-implemented-hosted-verification-passed) to edit the stock draft; application-authored content and headers are the application's responsibility. Parser errors and I/O failures follow the transport's own rules.
 
 Response constructors and metadata helpers reject invalid or oversized input; handle their return values explicitly. A matched response that exceeds the server's configured response-body cap becomes a fixed redacted 500. Invalid or oversized custom error-policy drafts also become fixed 500 responses.

@@ -1,0 +1,222 @@
+//! Test-owned identifiers and policy. Only the worker gets the private root.
+use fang::{ApplicationError, BinarySignal};
+use fang_files::{Digest, Error, Pending, Snapshot, Uploads};
+use fang_files_linux::Root;
+use fang_files_ready::{Decision, Outcome, Representation, Work};
+use crate::sha256::Sha256;
+use std::mem;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const LARGE: usize = 5 * 1024 * 1024 * 1024;
+pub const MIME: &[u8] = b"application/octet-stream";
+pub const NAME: &[u8] = b"release.bin";
+const ABC: &[u8] = b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+const MANY: usize = 32771;
+const BLOB: u64 = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    File(u64), Memory, SlowRead, Raw, Form, Many, Discard, Quota, Refuse,
+    Withdraw, SlowWrite, SlowSeal, WriteError, SealError, Lost,
+    /// The digest that the client declares before it sends the body.
+    Blob([u8; 32]),
+}
+
+pub struct State {
+    pub signal: Mutex<Option<BinarySignal>>,
+    pub reads: AtomicUsize,
+    pub hashed: AtomicUsize,
+    pub opened: AtomicUsize,
+    pub published: AtomicUsize,
+    pub discarded: AtomicUsize,
+    pub checks: AtomicUsize,
+    pub waiting: AtomicBool,
+    pub release: AtomicBool,
+    pub grant: AtomicBool,
+    pub replacement: AtomicBool,
+    pub uploads: Uploads,
+    memory: Mutex<Option<Vec<u8>>>,
+    // Set once after the blob is published. Every later response reuses it.
+    checksum: Mutex<Option<String>>,
+}
+
+impl State {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            signal: Mutex::new(None), reads: AtomicUsize::new(0), hashed: AtomicUsize::new(0),
+            opened: AtomicUsize::new(0),
+            published: AtomicUsize::new(0), discarded: AtomicUsize::new(0), checks: AtomicUsize::new(0),
+            waiting: AtomicBool::new(false), release: AtomicBool::new(false),
+            grant: AtomicBool::new(true), replacement: AtomicBool::new(false),
+            uploads: Uploads::new(1, MANY as u64).unwrap(), memory: Mutex::new(None),
+            checksum: Mutex::new(None),
+        })
+    }
+
+    // Simulate uninterruptible backend work, even after the client leaves.
+    fn barrier(&self) {
+        self.waiting.store(true, Ordering::Release);
+        let start = Instant::now();
+        while !self.release.swap(false, Ordering::AcqRel) {
+            assert!(start.elapsed() < Duration::from_secs(15));
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.waiting.store(false, Ordering::Release);
+    }
+}
+
+struct Observed<'a, S> { state: &'a State, source: S, stall_at: Option<u64> }
+
+impl<S: Snapshot> Snapshot for Observed<'_, S> {
+    fn length(&self) -> Option<u64> { self.source.length() }
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        self.state.reads.fetch_add(1, Ordering::Relaxed);
+        if self.stall_at.map_or(false, |point| offset >= point) {
+            self.stall_at = None;
+            self.state.barrier();
+        }
+        self.source.read_at(offset, out)
+    }
+}
+
+struct Memory(Vec<u8>);
+
+impl Snapshot for Memory {
+    fn length(&self) -> Option<u64> { Some(self.0.len() as u64) }
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        let start = offset as usize;
+        let n = out.len().min(self.0.len() - start);
+        out[..n].copy_from_slice(&self.0[start..start + n]);
+        Ok(n)
+    }
+}
+
+struct Draft<'a> {
+    data: Vec<u8>,
+    key: Key,
+    state: &'a State,
+}
+
+impl Pending for Draft<'_> {
+    fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
+        if self.key == Key::SlowWrite && self.data.is_empty() { self.state.barrier(); }
+        if self.key == Key::WriteError && !self.data.is_empty() { return Err(Error::Storage); }
+        let n = if self.key == Key::WriteError { 1 } else { data.len().min(1023) };
+        self.data.extend_from_slice(&data[..n]);
+        Ok(n)
+    }
+
+    fn seal(&mut self) -> Result<(), Error> {
+        if self.key == Key::SlowSeal { self.state.barrier(); }
+        if self.key == Key::SealError { return Err(Error::Storage); }
+        Ok(())
+    }
+
+    fn publish(&mut self) -> Result<(), Error> {
+        *self.state.memory.lock().unwrap() = Some(mem::take(&mut self.data));
+        self.state.published.fetch_add(1, Ordering::Release);
+        if self.key == Key::Lost { self.state.barrier(); }
+        Ok(())
+    }
+
+    fn discard(&mut self) { self.state.discarded.fetch_add(1, Ordering::Release); }
+}
+
+// A deterministic streaming test witness, not a cryptographic digest.
+// Each chunk contributes to one running result regardless of split positions.
+struct Witness { offset: usize, bytes: [u8; 32] }
+
+impl Witness {
+    fn new() -> Self { Self { offset: 0, bytes: [0; 32] } }
+}
+
+impl Digest for Witness {
+    fn update(&mut self, data: &[u8]) -> Result<(), Error> {
+        for &byte in data {
+            let at = self.offset % 32;
+            self.bytes[at] = self.bytes[at].wrapping_add(byte);
+            self.offset += 1;
+        }
+        Ok(())
+    }
+    fn finish(self) -> Result<Option<[u8; 32]>, Error> { Ok(Some(self.bytes)) }
+}
+
+fn upload(state: &State, root: &Root, key: Key, work: Work<'_>) -> Result<Outcome, ApplicationError> {
+    if matches!(key, Key::Quota | Key::Refuse) { state.barrier(); }
+    if key == Key::Refuse || !state.grant.load(Ordering::Acquire) { return Err(ApplicationError::Forbidden); }
+    if work.is_cancelled() { return Err(ApplicationError::ServiceUnavailable); }
+    let mut expected = Witness::new();
+    if key == Key::Many {
+        for n in 0..MANY { expected.update(&[(n % 251) as u8]).unwrap(); }
+    } else {
+        expected.update(b"abc").unwrap();
+    }
+    let length = Some(expected.offset as u64);
+    let digest = expected.finish().unwrap();
+    let decide = |info: fang_files::Info| {
+        assert_eq!(Some(info.bytes), length);
+        assert_eq!(info.digest, digest);
+        state.checks.fetch_add(1, Ordering::Release);
+        if key == Key::Withdraw { state.barrier(); }
+        if !state.grant.load(Ordering::Acquire) { return Err(ApplicationError::Forbidden); }
+        Ok(if key == Key::Discard { Decision::Discard } else { Decision::Commit })
+    };
+    state.opened.fetch_add(1, Ordering::Release);
+    if matches!(key, Key::Raw | Key::Form) {
+        let id = if key == Key::Raw { 1 } else { 2 };
+        let item = root.begin(&state.uploads, id, length, Witness::new()).map_err(|_| ApplicationError::Internal)?;
+        return work.receive(item, digest, decide);
+    }
+    let item = state.uploads.begin(length, Witness::new(), || Ok(Draft { data: Vec::new(), key, state }))
+        .map_err(|_| ApplicationError::Internal)?;
+    work.receive(item, digest, decide)
+}
+
+// Compare the client's digest in the decision instead of passing it to receive,
+// so only a mismatch over a complete body is a 422.
+fn blob(state: &State, root: &Root, declared: [u8; 32], work: Work<'_>) -> Result<Outcome, ApplicationError> {
+    state.opened.fetch_add(1, Ordering::Release);
+    let item = root.begin(&state.uploads, BLOB, None, Sha256::new(&state.hashed))
+        .map_err(|_| ApplicationError::Internal)?;
+    let outcome = work.receive(item, None, |info| {
+        state.checks.fetch_add(1, Ordering::Release);
+        if info.digest != Some(declared) { return Err(ApplicationError::UnprocessableContent); }
+        Ok(Decision::Commit)
+    })?;
+    let hex: String = declared.iter().map(|byte| format!("{:02x}", byte)).collect();
+    *state.checksum.lock().unwrap() = Some(hex);
+    Ok(outcome)
+}
+
+pub fn handle(state: &State, root: &Root, key: Key, work: Work<'_>) -> Result<Outcome, ApplicationError> {
+    match key {
+        Key::File(BLOB) => {
+            let source = root.snapshot(BLOB).map_err(|_| ApplicationError::NotFound)?;
+            let hex = state.checksum.lock().unwrap().clone().ok_or(ApplicationError::NotFound)?;
+            let metadata = Representation::new(b"\"object-8\"", MIME, Some(NAME), Some(hex.as_bytes()))?;
+            work.send(Observed { state, source, stall_at: None }, metadata)
+        }
+        Key::Blob(declared) => blob(state, root, declared, work),
+        Key::File(id) => {
+            let source = root.snapshot(id).map_err(|_| ApplicationError::NotFound)?;
+            let checksum = if id == 1 { Some(ABC) } else { None };
+            let metadata = Representation::new(format!("\"object-{}\"", id).as_bytes(), MIME, Some(NAME), checksum)?;
+            // Hold the original after its first successful read. The client
+            // changes the mapping and unlinks it before the remaining reads.
+            let stall_at = if id == 5 { Some(1) } else { None };
+            work.send(Observed { state, source, stall_at }, metadata)
+        }
+        Key::Memory | Key::SlowRead => {
+            let data = state.memory.lock().unwrap().clone().ok_or(ApplicationError::NotFound)?;
+            let tag = format!("\"memory-{}\"", state.published.load(Ordering::Acquire));
+            let metadata = Representation::new(tag.as_bytes(), MIME, None, None)?;
+            let stall_at = if key == Key::SlowRead { Some(0) } else { None };
+            work.send(Observed { state, source: Memory(data), stall_at }, metadata)
+        }
+        _ => upload(state, root, key, work),
+    }
+}

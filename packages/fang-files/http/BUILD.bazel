@@ -1,0 +1,36 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_binary")
+
+DEPS = [
+    "@fang//:fang",
+    "@fang_files//:fang_files",
+    "@fang_files_linux//:fang_files_linux",
+    "@rattle//library/std",
+]
+
+rattle_library(
+    name = "fang_files_http",
+    deps = DEPS,
+    visibility = ["//visibility:public"],
+)
+
+FILES_IMPORTS = [
+    "fang_files_linux::ffi::fang_files_close",
+    "fang_files_linux::ffi::fang_files_create",
+    "fang_files_linux::ffi::fang_files_publish",
+    "fang_files_linux::ffi::fang_files_read",
+    "fang_files_linux::ffi::fang_files_root",
+    "fang_files_linux::ffi::fang_files_seal",
+    "fang_files_linux::ffi::fang_files_snapshot",
+    "fang_files_linux::ffi::fang_files_write",
+]
+
+rattle_binary(
+    name = "routes",
+    root = "tests/routes.rt",
+    srcs = ["tests/routes.rt"],
+    deps = [":fang_files_http"] + DEPS,
+    cc_deps = [],
+    axioms = FILES_IMPORTS,
+    foreign_stack = 524288,
+    fallback = False,
+)

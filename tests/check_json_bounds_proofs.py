@@ -1,4 +1,4 @@
-"""Hosted-only rejection controls for the production JSON byte bounds.
+"""Hosted-only rejection controls for the production JSON byte bounds and string scan.
 
 Do not infer a semantics failure from a failed build alone. All edits are
 isolated in one temporary source snapshot of the exact checked-out commit.
@@ -15,19 +15,27 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BOUNDS = Path("src/json_bounds.rt")
+BOUNDS = "json_bounds"
+SCAN = "json_scan"
 INPUTS = (".bazelversion", "BUILD.bazel", "MODULE.bazel", "src", "proofs", "specs")
 CASES = (
-    ("valid_limit", "if bytes < 2", "if bytes < 1", "minimum ceiling"),
-    ("valid_limit", "else { bytes <= maximum }", "else { bytes < maximum }", "maximum ceiling"),
-    ("admits", "    bytes <= limit\n", "    bytes < limit\n", "exact input boundary"),
-    ("fits_append", " + (key as u128)", "", "missing key charge"),
-    ("fits_append", " + (value as u128)", "", "missing value charge"),
-    ("fits_append", " + (punctuation as u128)", "", "missing punctuation charge"),
-    ("fits_append", " + (punctuation as u128) + 1;", " + (punctuation as u128);", "missing final delimiter"),
-    ("nested_depth", "Some(inner + 1)", "Some(inner)", "missing nesting level"),
+    (BOUNDS, "valid_limit", "if bytes < 2", "if bytes < 1", "minimum ceiling"),
+    (BOUNDS, "valid_limit", "else { bytes <= maximum }", "else { bytes < maximum }", "maximum ceiling"),
+    (BOUNDS, "admits", "    bytes <= limit\n", "    bytes < limit\n", "exact input boundary"),
+    (BOUNDS, "fits_append", " + (key as u128)", "", "missing key charge"),
+    (BOUNDS, "fits_append", " + (value as u128)", "", "missing value charge"),
+    (BOUNDS, "fits_append", " + (punctuation as u128)", "", "missing punctuation charge"),
+    (BOUNDS, "fits_append", " + (punctuation as u128) + 1;", " + (punctuation as u128);", "missing final delimiter"),
+    (BOUNDS, "nested_depth", "Some(inner + 1)", "Some(inner)", "missing nesting level"),
+    (SCAN, "plain_end", "bytes[at] >= 32", "bytes[at] >= 31", "accepted control byte"),
+    (SCAN, "plain_end", " && bytes[at] != b'\"'", "", "passed closing quote"),
+    (SCAN, "plain_end", " && bytes[at] != b'\\\\'", "", "passed escape"),
+    (SCAN, "plain_end", "    at\n}", "    from\n}", "lost position"),
 )
-EQUIVALENT = ("if bytes < 2", "if 2 > bytes")
+EQUIVALENT = (
+    (BOUNDS, "if bytes < 2", "if 2 > bytes"),
+    (SCAN, "bytes[at] >= 32", "bytes[at] > 31"),
+)
 
 
 def build(directory, negative=False):
@@ -55,10 +63,10 @@ def replace_one(source, old, new):
     return source.replace(old, new, 1)
 
 
-def require_rejection(run, name):
+def require_rejection(run, module, name):
     diagnostic = (
-        r"^error: `json_bounds-" + re.escape(name) + "`"
-        + r" has goals that its tactic doesn't prove\n[ ]+--> src/json_bounds\.rt:\d+:\d+$"
+        r"^error: `" + module + "-" + re.escape(name) + "`"
+        + r" has goals that its tactic doesn't prove\n[ ]+--> src/" + module + r"\.rt:\d+:\d+$"
     )
     errors = re.findall(r"^error: .*", run.stdout, re.MULTILINE)
     matches = re.findall(diagnostic, run.stdout, re.MULTILINE)
@@ -154,24 +162,26 @@ def main():
         work = Path(directory)
         with tarfile.open(fileobj=io.BytesIO(snapshot), mode="r:") as archive:
             archive.extractall(work, filter="data")
-        bounds = work / BOUNDS
-        original = bounds.read_bytes().decode("utf-8")
+        paths = {module: work / f"src/{module}.rt" for module in (BOUNDS, SCAN)}
+        original = {module: path.read_text(encoding="utf-8") for module, path in paths.items()}
         try:
-            bounds.write_bytes(replace_one(original, *EQUIVALENT).encode("utf-8"))
+            for module, old, new in EQUIVALENT:
+                paths[module].write_text(replace_one(original[module], old, new), encoding="utf-8")
             if build(work).returncode != 0:
-                raise AssertionError("equivalent guard did not prove")
-            print("equivalent JSON limit guard accepted", flush=True)
-            for name, old, new, description in CASES:
-                bounds.write_bytes(replace_one(original, old, new).encode("utf-8"))
+                raise AssertionError("equivalent guards did not prove")
+            print("equivalent JSON guards accepted", flush=True)
+            for module, _, _ in EQUIVALENT:
+                paths[module].write_text(original[module], encoding="utf-8")
+            for module, name, old, new, description in CASES:
+                paths[module].write_text(replace_one(original[module], old, new), encoding="utf-8")
                 print(f"{name} ({description}): {old!r} -> {new!r}", flush=True)
-                require_rejection(build(work, negative=True), name)
+                require_rejection(build(work, negative=True), module, name)
                 print(f"both production and test theorem reject {name}: {description}", flush=True)
-                bounds.write_bytes(original.encode("utf-8"))
+                paths[module].write_text(original[module], encoding="utf-8")
             if build(work).returncode != 0:
-                raise AssertionError("restored original bounds did not prove")
-            print("restored original bounds accepted", flush=True)
+                raise AssertionError("restored original sources did not prove")
+            print("restored original sources accepted", flush=True)
         finally:
-            bounds.write_bytes(original.encode("utf-8"))
             subprocess.run(["bazel", "shutdown"], cwd=work, check=False, timeout=60)
 
 

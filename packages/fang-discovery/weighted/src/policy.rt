@@ -1,0 +1,8 @@
+#![dialect(Rattle)]
+
+#[total]
+pub(super) fn valid_weight(weight: u32) -> bool
+    ensures { result ≡ (ltb 0 weight && leb weight 256) }
+{
+    weight != 0 && weight <= 256
+}

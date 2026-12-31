@@ -15,6 +15,7 @@ pub struct SessionPool<T: Transport + Send + 'static> {
     reads: &'static [&'static str],
     inserts: &'static [&'static str],
     cache_slots: usize,
+    insert_slots: usize,
     scoped_writes: bool,
     state: Mutex<Slots<Session<T>>>,
     room: Condvar,
@@ -74,7 +75,7 @@ impl<T: Transport + Send + 'static> SessionPool<T> {
     where F: Fn(Duration) -> Result<Session<T>, Error> + Send + Sync + 'static {
         Deadline::new(operation_timeout)?;
         Ok(Self {
-            connector: Box::new(connector), operation_timeout, reads: &[], inserts: &[], cache_slots: 0, scoped_writes: false,
+            connector: Box::new(connector), operation_timeout, reads: &[], inserts: &[], cache_slots: 0, insert_slots: 0, scoped_writes: false,
             state: Mutex::new(state), room: Condvar::new(),
         })
     }
@@ -122,6 +123,15 @@ impl<T: Transport + Send + 'static> SessionPool<T> {
         let mut pool = self.with_controlled_inserts(inserts)?;
         pool.scoped_writes = true;
         Ok(pool)
+    }
+
+    /// Keep up to 16 registered inserts prepared on each connection, apart
+    /// from the slots of the reads. Requires with_scoped_inserts. Without this
+    /// call every insert parses an unnamed statement.
+    pub fn with_prepared_inserts(mut self, slots: usize) -> Result<Self, Error> {
+        if !self.scoped_writes || self.insert_slots != 0 || slots == 0 || slots > 16 { return Err(Error::InvalidInput); }
+        self.insert_slots = slots;
+        Ok(self)
     }
 
     /// Wait for a slot until the exact monotonic checkout deadline, without
@@ -182,7 +192,14 @@ impl Mode {
     fn active(self) -> bool { matches!(self, Self::Transaction | Self::Scoped) }
 }
 
-const SCOPED_BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE";
+fn template(list: &'static [&'static str], sql: &str) -> Option<&'static str> {
+    for &template in list {
+        if template == sql { return Some(template); }
+    }
+    None
+}
+
+pub(crate) const SCOPED_BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE";
 
 /// Exclusive lease of one PostgreSQL session. Call release to reset and reuse
 /// an idle session. Drop never executes SQL and always closes an unreleased
@@ -195,6 +212,31 @@ pub struct SessionLease<'a, T: Transport + Send + 'static> {
 }
 
 impl<T: Transport + Send + 'static> SessionLease<'_, T> {
+    // Choose the reset policy before BEGIN. A strict transaction on a pool
+    // with scoped writes must not silently enter the cached write path.
+    pub(crate) fn prepare_transaction(&mut self, scoped: bool) -> Result<Duration, Error> {
+        if self.transaction_status() != Some(TransactionStatus::Idle) || self.mode.active() {
+            return Err(Error::TransactionState);
+        }
+        if scoped {
+            if self.mode != Mode::Reads || !self.pool.scoped_writes { return Err(Error::InvalidInput); }
+        } else {
+            self.mode = Mode::Strict;
+        }
+        Ok(self.pool.operation_timeout)
+    }
+
+    // The scoped BEGIN and its first registered read in one exchange. The
+    // caller has prepared a scoped transaction.
+    pub(crate) fn begin_with_read(&mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration)
+        -> Result<QueryResult, Error> {
+        let template = self.registered(sql).ok_or(Error::InvalidInput)?;
+        let answer = self.connection.as_mut().ok_or(Error::Closed)?
+            .controlled(Some(SCOPED_BEGIN), template, parameters, timeout, self.pool.cache_slots, collect_row)?;
+        self.mode = Mode::Scoped;
+        Ok(answer)
+    }
+
     fn connection(&mut self) -> Result<&mut Session<T>, Error> {
         // Every operation outside the controlled path requires strict reset
         // for the rest of the lease, including failed local validation.
@@ -204,18 +246,18 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
     }
 
     fn registered(&self, sql: &str) -> Option<&'static str> {
-        if self.mode != Mode::Strict {
-            for &template in self.pool.reads {
-                if template == sql { return Some(template); }
-            }
-        }
-        None
+        if self.mode != Mode::Strict { template(self.pool.reads, sql) } else { None }
     }
 
     /// Per-session totals across checkouts. Compare with release_with_stats
     /// on this lease to include the final reset.
     pub fn stats(&self) -> Option<crate::SessionStats> {
         self.connection.as_ref().map(|session| session.stats())
+    }
+
+    /// Per-session totals of the registered inserts. They survive a reset.
+    pub fn insert_stats(&self) -> Option<crate::InsertStats> {
+        self.connection.as_ref().map(|session| session.insert_stats())
     }
 
     pub fn transaction_status(&self) -> Option<TransactionStatus> {
@@ -230,7 +272,7 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
         -> Result<QueryResult, Error> {
         if let Some(template) = self.registered(sql) {
             let session = self.connection.as_mut().ok_or(Error::Closed)?;
-            return session.controlled(template, parameters, timeout, self.pool.cache_slots, collect_row);
+            return session.controlled(None, template, parameters, timeout, self.pool.cache_slots, collect_row);
         }
         self.connection()?.query_with_timeout(sql, parameters, timeout)
     }
@@ -240,7 +282,7 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
     ) -> Result<QueryResult, Error> {
         if let Some(template) = self.registered(sql) {
             let session = self.connection.as_mut().ok_or(Error::Closed)?;
-            return session.controlled(template, parameters, timeout, self.pool.cache_slots,
+            return session.controlled(None, template, parameters, timeout, self.pool.cache_slots,
                 |body, result| wire::visit_row(body, &result.columns, &mut visit));
         }
         self.connection()?.query_each(sql, parameters, timeout, visit)
@@ -256,9 +298,9 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
         if !self.mode.active() {
             return self.connection()?.execute_many_in_transaction(sql, rows, timeout);
         }
-        if !self.pool.inserts.contains(&sql) { return Err(Error::InvalidInput); }
-        self.connection.as_mut().ok_or(Error::Closed)?.insert_batch(sql, rows, timeout,
-            TransactionStatus::InTransaction, true)
+        let template = template(self.pool.inserts, sql).ok_or(Error::InvalidInput)?;
+        self.connection.as_mut().ok_or(Error::Closed)?
+            .registered_batch(template, rows, timeout, self.pool.insert_slots)
     }
 
     /// Borrow the session for one strict command. If the declared exact tag
@@ -318,6 +360,24 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
         self.connection()?.query_dml_with_timeout(sql, parameters, policy, expected_status, timeout)
     }
 
+    // A strict lease can run any returning write, a scoped one only an exact
+    // registered insert. A result that fails its check closes the transport,
+    // unless only the number of rows is wrong.
+    pub(crate) fn query_returning<F: FnOnce(&QueryResult) -> Result<(), Error>>(&mut self, sql: &str,
+        parameters: &[Parameter<'_>], timeout: Duration, check: F) -> Result<QueryResult, Error> {
+        let answer = if self.mode == Mode::Scoped {
+            if !self.pool.inserts.contains(&sql) { return Err(Error::InvalidInput); }
+            self.connection.as_mut().ok_or(Error::Closed)?.insert_returning(sql, parameters, timeout)?
+        } else {
+            self.connection()?.query_with_timeout(sql, parameters, timeout)?
+        };
+        if let Err(error) = check(&answer) {
+            if error == Error::Protocol { self.connection.as_mut().ok_or(Error::Closed)?.retire(); }
+            return Err(error);
+        }
+        Ok(answer)
+    }
+
     pub fn begin(&mut self) -> Result<(), Error> { self.connection()?.begin() }
     /// Only the registered reads and explicitly audited batches may run
     /// between these boundaries. Ordinary begin() always takes the strict path.
@@ -356,6 +416,19 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
     /// Return the final cumulative counters for this physical connection,
     /// including any reset, before another checkout can acquire it.
     pub fn release_with_stats(mut self) -> Result<crate::SessionStats, Error> {
+        self.release_once()
+    }
+
+    // On failure the connection is still charged to this lease. Read its
+    // final counters before Drop retires it, including a failed reset.
+    pub(crate) fn settle(mut self) -> (Result<(), Error>, Option<crate::SessionStats>) {
+        match self.release_once() {
+            Ok(stats) => (Ok(()), Some(stats)),
+            Err(error) => (Err(error), self.stats()),
+        }
+    }
+
+    fn release_once(&mut self) -> Result<crate::SessionStats, Error> {
         let deadline = Deadline::new(self.pool.operation_timeout)?;
         if self.transaction_status() != Some(TransactionStatus::Idle) { return Err(Error::TransactionState); }
         if self.mode.active() { return Err(Error::TransactionState); }
@@ -754,6 +827,14 @@ fn controlled_registration_is_explicit_and_bounded() {
     assert!(fresh().with_controlled_reads(READS, 1).unwrap().with_scoped_inserts(INSERTS).is_ok());
     assert!(fresh().with_controlled_reads(READS, 1).unwrap()
         .with_controlled_inserts(INSERTS).unwrap().with_scoped_inserts(INSERTS).is_err());
+    let scoped = || fresh().with_controlled_reads(READS, 1).unwrap().with_scoped_inserts(INSERTS).unwrap();
+    assert!(fresh().with_prepared_inserts(1).is_err());
+    assert!(fresh().with_controlled_reads(READS, 1).unwrap()
+        .with_controlled_inserts(INSERTS).unwrap().with_prepared_inserts(1).is_err());
+    assert!(scoped().with_prepared_inserts(0).is_err());
+    assert!(scoped().with_prepared_inserts(17).is_err());
+    assert!(scoped().with_prepared_inserts(16).is_ok());
+    assert!(scoped().with_prepared_inserts(1).unwrap().with_prepared_inserts(1).is_err());
     let pool = fresh().with_controlled_reads(READS, 0).unwrap();
     assert!(pool.with_controlled_reads(READS, 1).is_err());
 }

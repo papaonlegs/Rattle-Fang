@@ -1,0 +1,162 @@
+#![dialect(Rust)]
+
+//! One process and one immutable repository per object format.
+
+use rattle_git::{MAX_LIST_BYTES, Patch, Repository};
+use std::time::Instant;
+
+const ROUNDS: usize = 3;
+const SAMPLES: usize = 100;
+const METHODS: [&str; 5] = ["tree", "log", "refs", "blob", "diff"];
+const ARMS: [&str; 3] = ["forge", "open", "reuse"];
+const ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0],
+];
+
+// Keep the native return values until the interval ends. Both adapters
+// project to the same fixture records only during the subsequent check.
+enum Read {
+    ForgeTree(Vec<forge_git::Entry>),
+    Tree(Vec<rattle_git::Entry>),
+    ForgeLog(Vec<forge_git::Commit>),
+    Log(rattle_git::History),
+    ForgeRefs(Vec<forge_git::Branch>),
+    Refs(Vec<rattle_git::Reference>),
+    Blob(Vec<u8>),
+    ForgePatch(String),
+    Diff(rattle_git::Diff),
+}
+
+impl Read {
+    fn check(&self, expected: &[u8]) {
+        let mut text = String::new();
+        match self {
+            Self::ForgeTree(rows) => {
+                text.push_str(&format!("{}\n", rows.len()));
+                for row in rows {
+                    text.push_str(&format!("{}\t{}\t{}\t{}\n", row.mode, row.kind, row.oid, row.name));
+                }
+            }
+            Self::Tree(rows) => {
+                text.push_str(&format!("{}\n", rows.len()));
+                for row in rows {
+                    text.push_str(&format!("{}\t{}\t{}\t{}\n", row.mode, row.kind, row.oid, row.name));
+                }
+            }
+            Self::ForgeLog(rows) => {
+                text.push_str(&format!("{}\n", rows.len()));
+                for row in rows {
+                    text.push_str(&format!("{}\t{}\t{}\t{}\n", row.oid, row.author, row.timestamp, row.subject));
+                }
+            }
+            Self::Log(history) => {
+                assert!(!history.has_more);
+                text.push_str(&format!("{}\n", history.commits.len()));
+                for row in &history.commits {
+                    text.push_str(&format!("{}\t{}\t{}\t{}\n", row.oid, row.author, row.timestamp, row.subject));
+                }
+            }
+            Self::ForgeRefs(rows) => {
+                text.push_str(&format!("{}\n", rows.len()));
+                for row in rows { text.push_str(&format!("{}\t{}\n", row.oid, row.name)); }
+            }
+            Self::Refs(rows) => {
+                text.push_str(&format!("{}\n", rows.len()));
+                for row in rows { text.push_str(&format!("{}\t{}\n", row.oid, row.name)); }
+            }
+            Self::Blob(bytes) => {
+                assert!(bytes.as_slice() == expected);
+                return;
+            }
+            Self::ForgePatch(patch) => {
+                assert!(patch.as_bytes() == expected);
+                return;
+            }
+            Self::Diff(diff) => {
+                assert_eq!(diff.changes.len(), 6);
+                let Patch::Complete(bytes) = &diff.patch else { panic!("truncated fixture patch"); };
+                assert!(bytes.as_slice() == expected);
+                return;
+            }
+        }
+        assert!(text.as_bytes() == expected);
+    }
+}
+
+struct Fixture<'a> {
+    path: &'a str,
+    base: &'a str,
+    tip: &'a str,
+    opened: Repository<'a>,
+}
+
+impl Fixture<'_> {
+    fn package(&self, repo: &Repository<'_>, method: &str) -> Read {
+        match method {
+            "tree" => Read::Tree(repo.tree(self.tip, "").unwrap()),
+            "log" => Read::Log(repo.log(self.tip, 10).unwrap()),
+            "refs" => Read::Refs(repo.branches().unwrap()),
+            "blob" => Read::Blob(repo.blob(self.tip, "limit").unwrap()),
+            "diff" => Read::Diff(repo.diff(self.base, self.tip, MAX_LIST_BYTES).unwrap()),
+            _ => panic!("unknown package operation"),
+        }
+    }
+
+    fn read(&self, arm: &str, method: &str) -> Read {
+        match arm {
+            "open" => self.package(&Repository::open(self.path).unwrap(), method),
+            "reuse" => self.package(&self.opened, method),
+            "forge" => match method {
+                "tree" => Read::ForgeTree(forge_git::tree(self.path, self.tip, "").unwrap()),
+                "log" => Read::ForgeLog(forge_git::log(self.path, self.tip, 10).unwrap()),
+                "refs" => Read::ForgeRefs(forge_git::branches(self.path).unwrap()),
+                "blob" => Read::Blob(forge_git::blob(self.path, self.tip, "limit").unwrap()),
+                "diff" => Read::ForgePatch(forge_git::diff(self.path, self.base, self.tip).unwrap()),
+                _ => panic!("unknown Forge operation"),
+            },
+            _ => panic!("unknown adapter"),
+        }
+    }
+}
+
+fn main() {
+    let path = std::env::args().nth(1).unwrap();
+    let base = std::env::args().nth(2).unwrap();
+    let tip = std::env::args().nth(3).unwrap();
+    let directory = std::env::args().nth(4).unwrap();
+    let mut expected = Vec::new();
+    for method in METHODS {
+        let file = format!("{}/{}", directory, method);
+        expected.push(std::fs::read(file.as_str()).unwrap());
+    }
+    let started = Instant::now();
+    let opened = Repository::open(&path).unwrap();
+    let open_ns = started.elapsed().as_nanos();
+    let fixture = Fixture { path: &path, base: &base, tip: &tip, opened };
+    for index in 0..METHODS.len() {
+        for arm in ARMS { fixture.read(arm, METHODS[index]).check(&expected[index]); }
+    }
+
+    let mut rows = Vec::with_capacity(ROUNDS * METHODS.len() * SAMPLES * ARMS.len());
+    for round in 0..ROUNDS {
+        for offset in 0..METHODS.len() {
+            let index = (round + offset) % METHODS.len();
+            let method = METHODS[index];
+            for sample in 0..SAMPLES {
+                let order = ORDERS[(round * SAMPLES + sample + index) % ORDERS.len()];
+                for position in order {
+                    let arm = ARMS[position];
+                    let tick = Instant::now();
+                    let result = fixture.read(arm, method);
+                    let ns = tick.elapsed().as_nanos();
+                    result.check(&expected[index]);
+                    rows.push((round, method, sample, arm, ns));
+                }
+            }
+        }
+    }
+    println!("OPEN {}", open_ns);
+    for (round, method, sample, arm, ns) in rows {
+        println!("{} {} {} {} {}", round, method, sample, arm, ns);
+    }
+}

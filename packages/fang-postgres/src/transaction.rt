@@ -1,0 +1,479 @@
+//! Single-use lease orchestration. The callback has no session, pool,
+//! transaction boundary, release or reconnect capability.
+
+use crate::connection::Deadline;
+use crate::{DmlPolicy, Error, InsertStats, MAX_ROWS, Parameter, QueryResult, SessionLease, SessionStats,
+    TransactionStatus, Transport, Type, dml, pool, protocol, wire};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// Includes one charge per execution within each batch.
+pub const MAX_TRANSACTION_STATEMENTS: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionMode {
+    ReadCommittedWrite,
+    ReadCommittedReadOnly,
+    RepeatableReadOnly,
+    SerializableWrite,
+    ScopedReadCommittedWrite,
+}
+
+impl TransactionMode {
+    fn begin(self) -> &'static str {
+        match self {
+            Self::ReadCommittedWrite | Self::ScopedReadCommittedWrite => pool::SCOPED_BEGIN,
+            Self::ReadCommittedReadOnly => "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY",
+            Self::RepeatableReadOnly => "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+            Self::SerializableWrite => "BEGIN ISOLATION LEVEL SERIALIZABLE, READ WRITE",
+        }
+    }
+
+    fn read_only(self) -> bool {
+        matches!(self, Self::ReadCommittedReadOnly | Self::RepeatableReadOnly)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatementError {
+    Cancelled,
+    Driver(Error),
+}
+
+/// The caller must explicitly agree to commit the work.
+pub enum Decision<V, R> {
+    Commit(V),
+    Refuse(R),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TransactionOutcome<V, R> {
+    Committed(V),
+    Refused(R),
+    Cancelled,
+    Failed(Error),
+    CommitUnknown(Error),
+}
+
+/// A release failure never changes the acknowledged database outcome.
+pub struct TransactionReport<V, R> {
+    pub outcome: TransactionOutcome<V, R>,
+    pub release: Result<(), Error>,
+    pub stats: Option<SessionStats>,
+}
+
+/// The command that a returning write must complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteCommand {
+    Insert,
+    Update,
+    Delete,
+    /// `WITH` and a parenthesized INSERT, UPDATE or DELETE, read by a SELECT.
+    WithSelect,
+}
+
+/// The only result that `execute_returning` accepts. This is not SQL parsing
+/// or permission to execute a statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReturningPolicy<'a> {
+    pub command: WriteCommand,
+    /// One type for each column in order. Cast other types in the SQL.
+    pub columns: &'a [Type],
+    /// Inclusive range of returned rows, at most `MAX_ROWS`.
+    pub minimum: usize,
+    pub maximum: usize,
+}
+
+// PostgreSQL admits data-modifying statements in WITH only as `AS (INSERT`.
+fn modifies(sql: &[u8]) -> bool {
+    for i in 0..sql.len() {
+        if sql[i] == b'(' {
+            let inner = sql[i + 1..].trim_ascii_start();
+            if inner.starts_with(b"INSERT ") || inner.starts_with(b"UPDATE ") || inner.starts_with(b"DELETE ") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl ReturningPolicy<'_> {
+    fn admits(&self, sql: &str) -> bool {
+        let sql = sql.as_bytes();
+        let write = match self.command {
+            WriteCommand::Insert => sql.starts_with(b"INSERT "),
+            WriteCommand::Update => sql.starts_with(b"UPDATE "),
+            WriteCommand::Delete => sql.starts_with(b"DELETE "),
+            WriteCommand::WithSelect => sql.starts_with(b"WITH ") && modifies(sql),
+        };
+        write && !sql.contains(&b';') && !self.columns.is_empty() && self.columns.len() <= wire::MAX_COLUMNS
+            && self.minimum <= self.maximum && self.maximum <= MAX_ROWS
+    }
+
+    // The tag counts the rows of the command that returned them.
+    fn check(&self, answer: &QueryResult) -> Result<(), Error> {
+        let prefix: &[u8] = match self.command {
+            WriteCommand::Insert => b"INSERT 0 ",
+            WriteCommand::Update => b"UPDATE ",
+            WriteCommand::Delete => b"DELETE ",
+            WriteCommand::WithSelect => b"SELECT ",
+        };
+        let rows = answer.rows.len();
+        if !answer.command.starts_with(prefix)
+            || dml::decimal_count(&answer.command[prefix.len()..]) != Some(rows as u64)
+            || answer.columns.len() != self.columns.len()
+            || !self.columns.iter().zip(answer.columns.iter()).all(|(kind, column)| kind.describes(column.oid)) {
+            return Err(Error::Protocol);
+        }
+        if rows < self.minimum || rows > self.maximum { return Err(Error::Limit); }
+        Ok(())
+    }
+}
+
+/// Like `Decision`, with a refusal that also closes the physical session.
+pub enum Settlement<V, R> {
+    Commit(V),
+    /// Roll back. The session can return to the pool.
+    Refuse(R),
+    /// Roll back, then close the session even if the rollback succeeds.
+    Retire(R),
+}
+
+/// What became of the physical session. The pool slot is free in both cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    /// Idle in the pool, after the reset that the mode requires.
+    Returned,
+    /// Closed. The next checkout of this slot opens another session.
+    Retired,
+}
+
+/// Separate observations of one settled transaction.
+pub struct SettlementReport<V, R> {
+    /// A refusal keeps its reason, even if it follows a failed statement.
+    pub outcome: TransactionOutcome<V, R>,
+    /// The first error of BEGIN, a statement or the deadline, or the
+    /// cancellation. A COMMIT error appears only in `outcome`.
+    pub failure: Option<StatementError>,
+    /// Err if a rollback, reset or return to the pool lacks confirmation.
+    pub cleanup: Result<(), Error>,
+    pub disposition: Disposition,
+    pub stats: Option<SessionStats>,
+    pub inserts: Option<InsertStats>,
+}
+
+fn unfinished<V, R>(error: StatementError) -> TransactionOutcome<V, R> {
+    match error {
+        StatementError::Cancelled => TransactionOutcome::Cancelled,
+        StatementError::Driver(error) => TransactionOutcome::Failed(error),
+    }
+}
+
+// The work of one transaction, before the lease is settled.
+struct Attempt<V, R> {
+    outcome: TransactionOutcome<V, R>,
+    failure: Option<StatementError>,
+    retire: bool,
+    // Set once BEGIN can have reached the server.
+    rollback: Option<Duration>,
+}
+
+impl<V, R> Attempt<V, R> {
+    fn failed(error: StatementError, rollback: Option<Duration>) -> Self {
+        Self { outcome: unfinished(error), failure: Some(error), retire: true, rollback }
+    }
+}
+
+pub struct Transaction<'a, 'pool, T: Transport + Send + 'static> {
+    lease: &'a mut SessionLease<'pool, T>,
+    stop: &'a AtomicBool,
+    deadline: &'a Deadline,
+    operation: Duration,
+    read_only: bool,
+    remaining: usize,
+    failure: Option<StatementError>,
+}
+
+impl<'a, 'pool, T: Transport + Send + 'static> Transaction<'a, 'pool, T> {
+    fn admit(&mut self, count: usize) -> Result<Duration, StatementError> {
+        if self.stop.load(Ordering::Acquire) { return Err(StatementError::Cancelled); }
+        if self.lease.transaction_status() != Some(TransactionStatus::InTransaction) {
+            return Err(StatementError::Driver(Error::TransactionState));
+        }
+        if count == 0 || count > self.remaining { return Err(StatementError::Driver(Error::Limit)); }
+        self.remaining -= count;
+        let left = self.deadline.remaining().map_err(StatementError::Driver)?;
+        Ok(left.min(self.operation))
+    }
+
+    // Remember the first failure even if application code handles it and
+    // returns Commit. No later operation may use this transaction.
+    fn send<V, F>(&mut self, count: usize, work: F) -> Result<V, StatementError>
+    where F: FnOnce(&mut SessionLease<'pool, T>, Duration) -> Result<V, Error> {
+        if let Some(error) = self.failure { return Err(error); }
+        let result = match self.admit(count) {
+            Err(error) => Err(error),
+            Ok(timeout) => match work(self.lease, timeout) {
+                Err(error) => Err(StatementError::Driver(error)),
+                Ok(value) if self.lease.transaction_status() == Some(TransactionStatus::InTransaction) => Ok(value),
+                Ok(_) => Err(StatementError::Driver(Error::TransactionState)),
+            },
+        };
+        if let Err(error) = &result { self.failure = Some(*error); }
+        result
+    }
+
+    pub fn select(&mut self, sql: &str, parameters: &[Parameter<'_>]) -> Result<QueryResult, StatementError> {
+        self.send(1, |lease, timeout| {
+            wire::validate(sql, parameters)?;
+            if !sql.starts_with("SELECT ") || sql.as_bytes().contains(&b';') { return Err(Error::InvalidInput); }
+            lease.query_with_timeout(sql, parameters, timeout)
+        })
+    }
+
+    pub fn execute(&mut self, sql: &str, parameters: &[Parameter<'_>], policy: DmlPolicy)
+        -> Result<u64, StatementError> {
+        let read_only = self.read_only;
+        self.send(1, |lease, timeout| {
+            wire::validate(sql, parameters)?;
+            let prefix = match policy {
+                DmlPolicy::InsertOne => "INSERT ",
+                DmlPolicy::Delete { .. } => "DELETE ",
+            };
+            if read_only || !sql.starts_with(prefix) || sql.as_bytes().contains(&b';') {
+                return Err(Error::InvalidInput);
+            }
+            let answer = lease.query_dml_with_timeout(sql, parameters, policy,
+                TransactionStatus::InTransaction, timeout)?;
+            Ok(answer.affected_rows)
+        })
+    }
+
+    /// Run one trusted write that returns rows. `Error::Limit` reports a number
+    /// of rows outside the policy. As with any failed statement, the
+    /// transaction can then no longer commit.
+    pub fn execute_returning(&mut self, sql: &str, parameters: &[Parameter<'_>], policy: ReturningPolicy<'_>)
+        -> Result<QueryResult, StatementError> {
+        let read_only = self.read_only;
+        self.send(1, |lease, timeout| {
+            wire::validate(sql, parameters)?;
+            if read_only || !policy.admits(sql) { return Err(Error::InvalidInput); }
+            lease.query_returning(sql, parameters, timeout, |answer| policy.check(answer))
+        })
+    }
+
+    pub fn execute_many(&mut self, sql: &str, rows: &[&[Parameter<'_>]]) -> Result<Vec<u64>, StatementError> {
+        let read_only = self.read_only;
+        self.send(rows.len(), |lease, timeout| {
+            if read_only { return Err(Error::InvalidInput); }
+            lease.execute_many_in_transaction(sql, rows, timeout)
+        })
+    }
+}
+
+impl<'pool, T: Transport + Send + 'static> SessionLease<'pool, T> {
+    fn roll_back(&mut self, budget: Option<Duration>) -> Result<(), Error> {
+        let (Some(timeout), Some(status)) = (budget, self.transaction_status()) else { return Ok(()); };
+        if !protocol::needs_rollback(status) { return Ok(()); }
+        self.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK", TransactionStatus::Idle, timeout)
+            .map(|_| ())
+    }
+
+    fn start(&mut self, mode: TransactionMode, timeout: Duration) -> Result<(), Error> {
+        self.query_command_with_timeout(mode.begin(), &[], b"BEGIN", TransactionStatus::InTransaction, timeout)
+            .map(|_| ())
+    }
+
+    // At most one BEGIN, one callback and one COMMIT. Nothing is replayed.
+    fn attempt<S, V, R, B, F>(&mut self, mode: TransactionMode, timeout: Duration, stop: &AtomicBool, begin: B, body: F)
+        -> Attempt<V, R>
+    where B: FnOnce(&mut Self, Duration) -> Result<S, Error>,
+        F: FnOnce(&mut Transaction<'_, 'pool, T>, S) -> Result<Settlement<V, R>, StatementError> {
+        let operation = match self.prepare_transaction(mode == TransactionMode::ScopedReadCommittedWrite) {
+            Ok(limit) => limit,
+            Err(error) => return Attempt::failed(StatementError::Driver(error), None),
+        };
+        let deadline = match Deadline::new(timeout) {
+            Ok(value) => value,
+            Err(error) => return Attempt::failed(StatementError::Driver(error), None),
+        };
+        if stop.load(Ordering::Acquire) { return Attempt::failed(StatementError::Cancelled, None); }
+        let begin_time = match deadline.remaining() {
+            Ok(left) => left.min(operation),
+            Err(error) => return Attempt::failed(StatementError::Driver(error), None),
+        };
+        let rollback = Some(operation);
+        let started = match begin(self, begin_time) {
+            Ok(value) => value,
+            Err(error) => return Attempt::failed(StatementError::Driver(error), rollback),
+        };
+        if stop.load(Ordering::Acquire) { return Attempt::failed(StatementError::Cancelled, rollback); }
+        if let Err(error) = deadline.remaining() {
+            return Attempt::failed(StatementError::Driver(error), rollback);
+        }
+        let mut tx = Transaction {
+            lease: &mut *self, stop, deadline: &deadline, operation, read_only: mode.read_only(),
+            remaining: MAX_TRANSACTION_STATEMENTS, failure: None,
+        };
+        let decision = body(&mut tx, started);
+        let failure = tx.failure;
+        let value = match decision {
+            Err(error) => return Attempt::failed(failure.unwrap_or(error), rollback),
+            Ok(Settlement::Refuse(reason)) => return Attempt {
+                outcome: TransactionOutcome::Refused(reason), failure, retire: false, rollback,
+            },
+            Ok(Settlement::Retire(reason)) => return Attempt {
+                outcome: TransactionOutcome::Refused(reason), failure, retire: true, rollback,
+            },
+            Ok(Settlement::Commit(value)) => value,
+        };
+        let active = self.transaction_status() == Some(TransactionStatus::InTransaction);
+        let left = deadline.remaining();
+        let stopped = stop.load(Ordering::Acquire);
+        if !protocol::commit_admitted(failure.is_none(), active, stopped, left.is_ok()) {
+            let error = match failure {
+                Some(error) => error,
+                None if stopped => StatementError::Cancelled,
+                None => StatementError::Driver(left.err().unwrap_or(Error::TransactionState)),
+            };
+            return Attempt::failed(error, rollback);
+        }
+        // A failed declared COMMIT retires the transport. Never roll back or
+        // replay after one.
+        match self.query_command_with_timeout("COMMIT", &[], b"COMMIT",
+            TransactionStatus::Idle, left.unwrap().min(operation)) {
+            Ok(_) => Attempt { outcome: TransactionOutcome::Committed(value), failure: None, retire: false, rollback: None },
+            Err(error) => Attempt { outcome: TransactionOutcome::CommitUnknown(error), failure: None, retire: true, rollback: None },
+        }
+    }
+
+    /// Consume the lease. Work, including BEGIN and COMMIT, shares one
+    /// deadline. Rollback and reset get separate pool operation budgets.
+    pub fn transaction<V, R, F>(mut self, mode: TransactionMode, timeout: Duration, stop: &AtomicBool, body: F)
+        -> TransactionReport<V, R>
+    where F: FnOnce(&mut Transaction<'_, 'pool, T>) -> Result<Decision<V, R>, StatementError> {
+        let work = self.attempt(mode, timeout, stop, |lease, left| lease.start(mode, left), |tx, ()| Ok(match body(tx)? {
+            Decision::Commit(value) => Settlement::Commit(value),
+            Decision::Refuse(reason) => Settlement::Refuse(reason),
+        }));
+        let outcome = match work.failure { Some(error) => unfinished(error), None => work.outcome };
+        if let Err(error) = self.roll_back(work.rollback) {
+            // Drop retires an unconfirmed rollback, even on Idle.
+            return TransactionReport { outcome, release: Err(error), stats: self.stats() };
+        }
+        let (release, stats) = self.settle();
+        TransactionReport { outcome, release, stats }
+    }
+
+    fn conclude<V, R>(mut self, work: Attempt<V, R>) -> SettlementReport<V, R> {
+        let rolled_back = self.roll_back(work.rollback);
+        let inserts = self.insert_stats();
+        if work.retire || work.failure.is_some() || rolled_back.is_err() {
+            // Drop closes the session without a reset and frees the slot.
+            let cleanup = match (rolled_back, self.transaction_status()) {
+                (Err(error), _) => Err(error),
+                (Ok(()), Some(TransactionStatus::Idle)) => Ok(()),
+                (Ok(()), Some(_)) => Err(Error::TransactionState),
+                (Ok(()), None) => Err(Error::Closed),
+            };
+            return SettlementReport { outcome: work.outcome, failure: work.failure, cleanup,
+                disposition: Disposition::Retired, stats: self.stats(), inserts };
+        }
+        let (cleanup, stats) = self.settle();
+        let disposition = if cleanup.is_ok() { Disposition::Returned } else { Disposition::Retired };
+        SettlementReport { outcome: work.outcome, failure: work.failure, cleanup, disposition, stats, inserts }
+    }
+
+    /// Like `transaction`, but the callback can also ask to close the physical
+    /// session, and every failure closes it. Only an acknowledged commit or a
+    /// refusal without a failed statement returns the session to the pool.
+    pub fn settle_transaction<V, R, F>(mut self, mode: TransactionMode, timeout: Duration, stop: &AtomicBool,
+        body: F) -> SettlementReport<V, R>
+    where F: FnOnce(&mut Transaction<'_, 'pool, T>) -> Result<Settlement<V, R>, StatementError> {
+        let work = self.attempt(mode, timeout, stop, |lease, left| lease.start(mode, left), |tx, ()| body(tx));
+        self.conclude(work)
+    }
+
+    /// Like `settle_transaction` in the scoped mode, but BEGIN and the first
+    /// registered read share one exchange. The callback runs only after both
+    /// replies and the transaction state are valid. The read counts as one
+    /// execution. An error in either statement closes the session.
+    pub fn settle_transaction_with_read<V, R, F>(mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration,
+        stop: &AtomicBool, body: F) -> SettlementReport<V, R>
+    where F: FnOnce(&mut Transaction<'_, 'pool, T>, QueryResult) -> Result<Settlement<V, R>, StatementError> {
+        let work = self.attempt(TransactionMode::ScopedReadCommittedWrite, timeout, stop,
+            |lease, left| lease.begin_with_read(sql, parameters, left),
+            |tx, first| {
+                tx.remaining -= 1;
+                body(tx, first)
+            });
+        self.conclude(work)
+    }
+}
+
+#[test]
+fn returning_policy_admits_only_the_declared_write() {
+    let one = &[Type::I64];
+    let policy = |command| ReturningPolicy { command, columns: one, minimum: 0, maximum: 1 };
+    let insert = "INSERT INTO t VALUES ($1) RETURNING id";
+    let update = "UPDATE t SET n = $1 RETURNING id";
+    let delete = "DELETE FROM t RETURNING id";
+    let cleanup = "WITH gone AS (\n        DELETE FROM t RETURNING id) SELECT count(*) FROM gone";
+    let commands = [WriteCommand::Insert, WriteCommand::Update, WriteCommand::Delete, WriteCommand::WithSelect];
+    for (i, sql) in [insert, update, delete, cleanup].iter().enumerate() {
+        for (j, command) in commands.iter().enumerate() {
+            assert_eq!(policy(*command).admits(sql), i == j);
+        }
+    }
+    let with = policy(WriteCommand::WithSelect);
+    assert!(with.admits("WITH a AS (DELETE FROM t), b AS MATERIALIZED (UPDATE t SET n = 1 RETURNING n) SELECT 1::int8"));
+    assert!(!with.admits("WITH a AS (SELECT 1) SELECT * FROM a"));
+    assert!(!with.admits("WITH a AS (SELECT n FROM t FOR UPDATE ) SELECT * FROM a"));
+    assert!(!with.admits("SELECT 1 FROM (DELETE FROM t RETURNING id) x"));
+    assert!(!with.admits("WITH "));
+    assert!(!with.admits("WITH a AS ("));
+    for sql in ["SELECT 1", "insert into t values (1) returning id", "INSERT", "TRUNCATE t",
+        "INSERT INTO t VALUES (1) RETURNING id; DELETE FROM t"] {
+        assert!(!policy(WriteCommand::Insert).admits(sql));
+    }
+    let admits = |columns, minimum, maximum|
+        ReturningPolicy { command: WriteCommand::Insert, columns, minimum, maximum }.admits(insert);
+    assert!(admits(one, 0, MAX_ROWS));
+    assert!(admits(one, MAX_ROWS, MAX_ROWS));
+    assert!(!admits(one, 0, MAX_ROWS + 1));
+    assert!(!admits(one, 2, 1));
+    assert!(!admits(&[], 0, 1));
+    assert!(admits(&[Type::I64; wire::MAX_COLUMNS], 0, 1));
+    assert!(!admits(&[Type::I64; wire::MAX_COLUMNS + 1], 0, 1));
+}
+
+#[test]
+fn returning_policy_checks_tag_shape_and_rows() {
+    use crate::{Column, Field};
+    let answer = |command: &[u8], oids: &[u32], rows: usize| {
+        let mut answer = QueryResult::new();
+        answer.command = command.to_vec();
+        for &oid in oids { answer.columns.push(Column { name: b"id".to_vec(), oid }); }
+        for _ in 0..rows { answer.rows.push(vec![Field::Null]); }
+        answer
+    };
+    let policy = ReturningPolicy { command: WriteCommand::Insert, columns: &[Type::Text], minimum: 1, maximum: 2 };
+    for oid in [25, 1043] {
+        assert_eq!(policy.check(&answer(b"INSERT 0 1", &[oid], 1)), Ok(()));
+        assert_eq!(policy.check(&answer(b"INSERT 0 2", &[oid], 2)), Ok(()));
+    }
+    assert_eq!(policy.check(&answer(b"INSERT 0 0", &[25], 0)), Err(Error::Limit));
+    assert_eq!(policy.check(&answer(b"INSERT 0 3", &[25], 3)), Err(Error::Limit));
+    for tag in [b"INSERT 0 2".as_slice(), b"INSERT 0 01", b"INSERT 0 ", b"INSERT 0", b"INSERT 1 1", b"UPDATE 1", b"SELECT 1", b""] {
+        assert_eq!(policy.check(&answer(tag, &[25], 1)), Err(Error::Protocol));
+    }
+    for oids in [&[][..], &[20], &[25, 25]] {
+        assert_eq!(policy.check(&answer(b"INSERT 0 1", oids, 1)), Err(Error::Protocol));
+    }
+    for (command, tag) in [(WriteCommand::Update, b"UPDATE 1".as_slice()), (WriteCommand::Delete, b"DELETE 1"),
+        (WriteCommand::WithSelect, b"SELECT 1")] {
+        let policy = ReturningPolicy { command, ..policy };
+        assert_eq!(policy.check(&answer(tag, &[25], 1)), Ok(()));
+        assert_eq!(policy.check(&answer(b"INSERT 0 1", &[25], 1)), Err(Error::Protocol));
+    }
+}

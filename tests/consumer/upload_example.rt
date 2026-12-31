@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-use fang::{testing::exchange, App, ApplicationError, MultipartError, MultipartLimits, Request, RequestValues, Response, Router, Status};
+use fang::{testing::exchange, App, ApplicationError, MultipartError, MultipartEvent, MultipartLimits,
+    MultipartStreamError, Request, RequestValues, Response, Router, Status};
 use std::io;
 
 const TYPE: &[u8] = b"Content-Type: multipart/form-data; boundary=\"x y\"\r\n";
@@ -29,6 +30,56 @@ fn upload(request: &Request, _: &mut RequestValues) -> Result<Response, Applicat
             return reject(b"unexpected part");
         }
     }
+    if !title { return reject(b"missing part"); }
+    match file {
+        Some(data) => Response::attachment(b"upload.bin", data),
+        None => reject(b"missing part"),
+    }
+}
+
+// A small in-memory sink. This example slices a buffered request so it can
+// run without a listener. A reader route can instead reuse one input block.
+fn stream_upload(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let Ok(mut parser) = request.multipart_stream(&LIMITS) else { return reject(b"media type"); };
+    let mut title = false;
+    let mut in_file = false;
+    let mut file = None;
+    let body = request.body();
+    let mut offset = 0;
+    while offset < body.len() {
+        let end = (offset + 7).min(body.len());
+        let result = parser.push(&body[offset..end], &mut |event: MultipartEvent<'_>| {
+            match event {
+                MultipartEvent::Begin { name, filename, .. } => {
+                    if name == b"file" && filename.is_some() {
+                        in_file = true;
+                        file = Some(Vec::<u8>::new());
+                    } else if name == b"title" && filename.is_none() {
+                        in_file = false;
+                    } else {
+                        return Err(());
+                    }
+                }
+                MultipartEvent::Data(bytes) => {
+                    if in_file {
+                        file.as_mut().ok_or(())?.extend_from_slice(bytes);
+                    } else {
+                        title = true;
+                    }
+                }
+                MultipartEvent::End => if !in_file && !title { return Err(()); },
+            }
+            Ok(())
+        });
+        match result {
+            Err(MultipartStreamError::Sink(())) => return reject(b"unexpected part"),
+            Err(MultipartStreamError::Input(MultipartError::Limit)) => return reject(b"limit"),
+            Err(MultipartStreamError::Input(_)) => return reject(b"malformed"),
+            Ok(()) => offset = end,
+        }
+    }
+    // End closes one part. A later part or trailing junk can still fail.
+    if parser.finish().is_err() { return reject(b"malformed"); }
     if !title { return reject(b"missing part"); }
     match file {
         Some(data) => Response::attachment(b"upload.bin", data),
@@ -97,8 +148,14 @@ fn chunked(body: &[u8], size: usize) -> Vec<u8> {
 fn main() -> io::Result<()> {
     let mut app = App::new();
     app.post(b"/upload", upload)?;
-    let router = app.into_router()?;
+    check(app.into_router()?);
+    let mut streaming = App::new();
+    streaming.post(b"/upload", stream_upload)?;
+    check(streaming.into_router()?);
+    Ok(())
+}
 
+fn check(router: Router) {
     // Binary content, delimiter lookalikes and a path-like filename are plain data.
     let data = b"\x00\xff\r\n--x\r\n--x z\r\n";
     let close = b"\r\n--x y--\r\n";
@@ -128,5 +185,4 @@ fn main() -> io::Result<()> {
     assert_eq!(send(&router, TYPE, &repeated), refused(b"limit"));
     assert_eq!(send(&router, TYPE, &form(b"", data, close)), refused(b"unexpected part"));
     assert_eq!(send(&router, TYPE, b"--x y--"), refused(b"missing part"));
-    Ok(())
 }

@@ -369,7 +369,7 @@ def tracked():
         rows.append({"path":name,"mode":mode,"sha":digest})
     require(len(rows)==len({x["path"] for x in rows}),"duplicate committed path")
     manifest=json.loads((HERE/"dependency-roster.json").read_text())
-    require(manifest["schema"]==1 and len(manifest["rows"])==62,"wrong reviewed dependency roster")
+    require(manifest["schema"]==1 and len(manifest["rows"])==63,"wrong reviewed dependency roster")
     actual=[r for r in rows if r["path"].split("/")[1]!=PACKAGES[0] and selected_pin(r["path"])]
     require(sorted(actual,key=lambda x:x["path"])==sorted(manifest["rows"],key=lambda x:x["path"]),
         "reviewed dependency source closure changed; repin required")
@@ -829,7 +829,7 @@ def main():
         try:
             mark_stage("source-receipt")
             exact=snapshot_sha(location,rows)
-            receipt(evidence/"source-association.json",dict(labels,provider=args.provider,part=args.part,snapshot_sha256=exact,rattle=RATTLE,bazel="9.3.1",tracked_rows=len(rows),selected_dependencies=62,
+            receipt(evidence/"source-association.json",dict(labels,provider=args.provider,part=args.part,snapshot_sha256=exact,rattle=RATTLE,bazel="9.3.1",tracked_rows=len(rows),selected_dependencies=63,
                 bazel_version_shapes={"native":native_version,"consumer":consumer_version},
                 bazel_version_controls=version_count,failure_report_controls=reporter_count,aquery_stream_controls=aquery_count,
                 prerequisite_diagnostic_controls=prerequisite_count,prerequisite_reporter_controls=prerequisite_report_count,

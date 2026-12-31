@@ -153,6 +153,48 @@ rattle_library(
     proofs = [],
     deps = ["@fang//:fang", "@fang_http_client//:fang_http_client", "@rattle//library/std"],
 )
+rattle_library(
+    name = "fang_buffered_operation_bodyless_server",
+    root = "generated/buffered_operation_bodyless_server.rt",
+    srcs = ["generated/buffered_operation_bodyless_server.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_buffered_operation_bodyless_client",
+    root = "generated/buffered_operation_bodyless_client.rt",
+    srcs = ["generated/buffered_operation_bodyless_client.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@fang_http_client//:fang_http_client", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_buffered_operation_post_array_server",
+    root = "generated/buffered_operation_post_array_server.rt",
+    srcs = ["generated/buffered_operation_post_array_server.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_buffered_operation_post_array_client",
+    root = "generated/buffered_operation_post_array_client.rt",
+    srcs = ["generated/buffered_operation_post_array_client.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@fang_http_client//:fang_http_client", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_buffered_operation_response_array_server",
+    root = "generated/buffered_operation_response_array_server.rt",
+    srcs = ["generated/buffered_operation_response_array_server.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_buffered_operation_response_array_client",
+    root = "generated/buffered_operation_response_array_client.rt",
+    srcs = ["generated/buffered_operation_response_array_client.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@fang_http_client//:fang_http_client", "@rattle//library/std"],
+)
 rattle_binary(
     name = "consumer",
     root = "consumer.rt",
@@ -181,6 +223,12 @@ rattle_binary(
         ":fang_templated_buffered_client_adapters",
         ":fang_buffered_operation_server",
         ":fang_buffered_operation_client",
+        ":fang_buffered_operation_bodyless_server",
+        ":fang_buffered_operation_bodyless_client",
+        ":fang_buffered_operation_post_array_server",
+        ":fang_buffered_operation_post_array_client",
+        ":fang_buffered_operation_response_array_server",
+        ":fang_buffered_operation_response_array_client",
         "@fang_http_client//:fang_http_client",
         "@fang//:fang",
         "@rattle//library/std",

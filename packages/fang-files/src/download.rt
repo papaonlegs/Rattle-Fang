@@ -1,0 +1,74 @@
+#![dialect(Rust)]
+
+use super::{Error, MAX_CHUNK};
+
+/// An immutable version pinned until drop. Never reopen the original name.
+pub trait Snapshot {
+    fn length(&self) -> Option<u64>;
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Error>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request { Get, Head }
+
+/// Already resolved by the caller's single-range policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window { pub start: u64, pub bytes: u64 }
+
+pub struct Download<S: Snapshot> {
+    source: S,
+    total: Option<u64>,
+    length: Option<u64>,
+    offset: u64,
+    left: u64,
+    done: bool,
+    failed: bool,
+}
+
+impl<S: Snapshot> Download<S> {
+    pub fn new(source: S, method: Request, range: Option<Window>, limit: u64) -> Result<Self, Error> {
+        let total = source.length();
+        let (offset, length) = match range {
+            None => (0, total),
+            Some(w) => {
+                let size = total.ok_or(Error::Range)?;
+                if w.bytes == 0 || w.start >= size || w.bytes > size - w.start {
+                    return Err(Error::Range);
+                }
+                (w.start, Some(w.bytes))
+            }
+        };
+        let left = length.unwrap_or(limit);
+        if left > limit { return Err(Error::Limit); }
+        Ok(Self { source, total, length, offset, left, done: method == Request::Head, failed: false })
+    }
+
+    pub fn object_length(&self) -> Option<u64> { self.total }
+    pub fn content_length(&self) -> Option<u64> { self.length }
+
+    /// Zero means terminal EOF. Supply nonempty scratch storage. Once a read
+    /// fails the caller must abort the response, even if a prefix was sent.
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> {
+        if self.failed { return Err(Error::Closed); }
+        if self.done { return Ok(0); }
+        self.failed = true;
+        if out.is_empty() { return Err(Error::Invalid); }
+        if self.left == 0 {
+            if self.length.is_none() && self.source.read_at(self.offset, &mut [0u8; 1])? != 0 {
+                return Err(Error::Limit);
+            }
+            self.done = true;
+            self.failed = false;
+            return Ok(0);
+        }
+        let cap = self.left.min(MAX_CHUNK as u64).min(out.len() as u64) as usize;
+        let n = self.source.read_at(self.offset, &mut out[..cap])?;
+        if n > cap { return Err(Error::Storage); }
+        if n == 0 && self.length.is_some() { return Err(Error::Incomplete); }
+        self.done = n == 0;
+        self.offset += n as u64;
+        self.left -= n as u64;
+        self.failed = false;
+        Ok(n)
+    }
+}

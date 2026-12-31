@@ -1,0 +1,31 @@
+#![dialect(Rust)]
+
+//! The application owns the platform index. Keep it in sync on enqueue and forget.
+use fang_jobs::Lease;
+use fang_jobs_sqlite::{claim_by_id, recover, Error};
+use fang_sqlite::Transaction;
+use fang_sqlite::Value::{Integer, Text};
+
+pub fn create(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    tx.execute("CREATE TABLE targets(job_id INTEGER PRIMARY KEY,platform TEXT NOT NULL)", &[])?;
+    tx.execute("CREATE INDEX targets_platform ON targets(platform,job_id)", &[])?;
+    Ok(())
+}
+
+pub fn attach(tx: &mut Transaction<'_>, id: i64, platform: &str) -> Result<(), Error> {
+    tx.execute("INSERT INTO targets VALUES(?,?)", &[Integer(id), Text(String::from(platform))])?;
+    Ok(())
+}
+
+pub fn take(
+    tx: &mut Transaction<'_>, worker: i64, platform: &str,
+) -> Result<Option<Lease>, Error> {
+    recover(tx)?;
+    let rows = tx.query("SELECT q.id,q.attempt FROM targets t JOIN fang_jobs q ON q.id=t.job_id
+        WHERE t.platform=? AND q.state='queued' ORDER BY t.job_id LIMIT 1",
+        &[Text(String::from(platform))])?;
+    if rows.is_empty() { return Ok(None); }
+    let [row] = rows.as_slice() else { return Err(Error::InvalidData); };
+    let [Integer(id), Integer(observed)] = row.as_slice() else { return Err(Error::InvalidData); };
+    claim_by_id(tx, worker, *id, *observed)
+}

@@ -1,0 +1,79 @@
+#![dialect(Rust)]
+
+//! PostgreSQL binary UUID parameters and owned or streaming results.
+
+mod oid;
+
+use fang_postgres::{Column, Field, FieldRef, Parameter, Type};
+use fang_uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { UnexpectedOid, UnexpectedField }
+
+/// Own all sixteen octets. No lifetime is borrowed from the input value.
+pub fn bind(value: Uuid) -> Parameter<'static> {
+    Parameter::Uuid(value.into_bytes())
+}
+
+/// A missing UUID keeps its PostgreSQL type through Parse and Bind.
+pub fn bind_optional(value: Option<Uuid>) -> Parameter<'static> {
+    match value {
+        Some(id) => bind(id),
+        None => Parameter::Null(Type::Uuid),
+    }
+}
+
+/// Pair the column and field at the same index, including for SQL NULL.
+pub fn decode(column: &Column, field: &Field) -> Result<Option<Uuid>, Error> {
+    if !oid::accepts(column.oid) { return Err(Error::UnexpectedOid); }
+    match field {
+        Field::Null => Ok(None),
+        Field::Uuid(bytes) => Ok(Some(Uuid::from_bytes(*bytes))),
+        _ => Err(Error::UnexpectedField),
+    }
+}
+
+/// A returned UUID owns its bytes independently of the borrowed DataRow.
+pub fn decode_ref(column: &Column, field: &FieldRef<'_>) -> Result<Option<Uuid>, Error> {
+    if !oid::accepts(column.oid) { return Err(Error::UnexpectedOid); }
+    match field {
+        FieldRef::Null => Ok(None),
+        FieldRef::Uuid(bytes) => Ok(Some(Uuid::from_bytes(*bytes))),
+        _ => Err(Error::UnexpectedField),
+    }
+}
+
+#[test]
+fn binary_identity_and_typed_null() {
+    let column = Column { name: Vec::new(), oid: 2950 };
+    for bytes in [[0u8; 16], [255u8; 16], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]] {
+        let value = Uuid::from_bytes(bytes);
+        let Parameter::Uuid(raw) = bind_optional(Some(value)) else { panic!("expected UUID"); };
+        assert_eq!(raw, bytes);
+        assert_eq!(decode(&column, &Field::Uuid(bytes)), Ok(Some(value)));
+        assert_eq!(decode_ref(&column, &FieldRef::Uuid(bytes)), Ok(Some(value)));
+    }
+    assert!(matches!(bind_optional(None), Parameter::Null(Type::Uuid)));
+    assert_eq!(decode(&column, &Field::Null), Ok(None));
+    assert_eq!(decode_ref(&column, &FieldRef::Null), Ok(None));
+}
+
+#[test]
+fn reject_implicit_coercions_and_mismatched_metadata() {
+    let uuid = Column { name: Vec::new(), oid: 2950 };
+    let bytes = [0u8; 16];
+    for wrong in [0u32, 17, 25, 2949, 2951, u32::MAX] {
+        let column = Column { name: Vec::new(), oid: wrong };
+        assert_eq!(decode(&column, &Field::Null), Err(Error::UnexpectedOid));
+        assert_eq!(decode_ref(&column, &FieldRef::Null), Err(Error::UnexpectedOid));
+        assert_eq!(decode(&column, &Field::Uuid(bytes)), Err(Error::UnexpectedOid));
+        assert_eq!(decode_ref(&column, &FieldRef::Uuid(bytes)), Err(Error::UnexpectedOid));
+    }
+    for size in [0usize, 15, 16, 17, 36] {
+        let payload = vec![0u8; size];
+        assert_eq!(decode(&uuid, &Field::Bytes(payload.clone())), Err(Error::UnexpectedField));
+        assert_eq!(decode(&uuid, &Field::Raw(payload.clone())), Err(Error::UnexpectedField));
+        assert_eq!(decode_ref(&uuid, &FieldRef::Text(&payload)), Err(Error::UnexpectedField));
+        assert_eq!(decode_ref(&uuid, &FieldRef::Bytes(&payload)), Err(Error::UnexpectedField));
+    }
+}

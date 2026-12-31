@@ -1,0 +1,109 @@
+use fang::{BinaryProgress, BinaryReply, BinarySignal, BinaryStream, CompletionConfig, CompletionSender,
+    ReadyHttpConfig, Status, StreamOptions, run_ready_http1};
+use std::net::TcpListener;
+use std::sync::Mutex;
+
+fn known_size() -> Result<Response, ApplicationError> {
+    Response::stream_with(Status::Ok, StreamOptions { content_length: Some(SIZE),
+        ..StreamOptions::default() }, download).map_err(|_| ApplicationError::Internal)
+}
+
+enum Paused { Result(CompletionSender), Producer(BinarySignal) }
+
+struct Transfer {
+    upload: bool,
+    pause: bool,
+    slot: Arc<Mutex<Option<Paused>>>,
+    signal: BinarySignal,
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+impl BinaryStream for Transfer {
+    fn consume(&mut self, data: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        assert!(self.upload);
+        self.offset = verify(self.offset, data);
+        Ok(BinaryProgress::Bytes(data.len()))
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        if self.upload {
+            assert_eq!(self.offset, SIZE);
+            return Ok(BinaryReply::Buffered(Response::text("stored")?));
+        }
+        Ok(BinaryReply::Stream(Status::Ok, StreamOptions::default()))
+    }
+
+    fn produce(&mut self, out: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        if !self.pause {
+            if self.offset == SIZE { return Ok(BinaryProgress::Bytes(0)); }
+            assert_eq!(out.len(), BLOCK);
+            out.copy_from_slice(&self.bytes);
+            self.offset += BLOCK;
+            return Ok(BinaryProgress::Bytes(BLOCK));
+        }
+        let step = self.offset;
+        self.offset += 1;
+        match step {
+            0 => { out[..2].copy_from_slice(b"\0\xff"); Ok(BinaryProgress::Bytes(2)) }
+            1 => {
+                *self.slot.lock().unwrap() = Some(Paused::Producer(self.signal.clone()));
+                held();
+                Ok(BinaryProgress::Pending)
+            }
+            2 => { out[0] = 17; Ok(BinaryProgress::Bytes(1)) }
+            _ => Ok(BinaryProgress::Bytes(0)),
+        }
+    }
+}
+
+fn ready_routes() -> Router {
+    let mut builder = routes();
+    let mailbox: Arc<Mutex<Option<Paused>>> = Arc::new(Mutex::new(None));
+    let admission = mailbox.clone();
+    builder.add_pattern_with_completion(b"GET", b"/wait", 4, move |_, _, sender| {
+        *admission.lock().unwrap() = Some(Paused::Result(sender));
+        held();
+        Ok(())
+    }, &[]).unwrap();
+    for (method, path) in [("GET", "/hold"), ("GET", "/download"), ("POST", "/upload")] {
+        let slot = mailbox.clone();
+        let pause = path == "/hold";
+        let upload = path == "/upload";
+        builder.add_pattern_with_binary(method.as_bytes(), path.as_bytes(), limits(), move |_, _, signal| {
+            let bytes = if upload || pause { Vec::new() } else { block() };
+            Ok(Transfer { upload, pause, slot: slot.clone(), signal, bytes, offset: 0 })
+        }, &[]).unwrap();
+    }
+    builder.add_pattern_with_context(b"POST", b"/release", move |_, _| {
+        let job = mailbox.lock().unwrap().take().unwrap();
+        match job {
+            Paused::Producer(signal) => assert!(signal.notify().unwrap()),
+            Paused::Result(mut sender) => {
+                assert!(sender.set_status(Status::Ok));
+                sender.content_type(b"text/plain; charset=utf-8").unwrap();
+                assert!(sender.append(b"done"));
+                assert!(sender.publish().unwrap());
+            }
+        }
+        Response::text("ok")
+    }, &[]).unwrap();
+    builder.build().unwrap()
+}
+
+fn serve(args: &[String], stop: &AtomicBool) -> io::Result<()> {
+    if matches!(args[1].as_str(), "sync" | "fixed") { return synchronous(args, stop); }
+    assert_eq!(args[1].as_str(), "ready");
+    let router = ready_routes();
+    let completion = Some(CompletionConfig { extra_count: 1, initialized_bytes: 16520 });
+    if args[2].as_str() == "http" {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        ready(listener.local_addr()?.port())?;
+        let limits = ReadyHttpConfig { connections: 2, max_requests: 1,
+            handshake_timeout: Duration::from_secs(5), completion };
+        return run_ready_http1(&listener, &router, stop, &config(), limits, |stream| Ok(stream));
+    }
+    let server = https(args)?;
+    ready(server.local_addr()?.port())?;
+    server.run_ready(&router, stop, completion)
+}

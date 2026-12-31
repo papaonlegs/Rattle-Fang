@@ -1,0 +1,6 @@
+fn known_size() -> Result<Response, ApplicationError> { panic!("baseline has no fixed stream") }
+
+fn serve(args: &[String], stop: &AtomicBool) -> io::Result<()> {
+    assert_eq!(args[1].as_str(), "sync");
+    synchronous(args, stop)
+}

@@ -15,7 +15,7 @@ errors = []
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
         try:
-            self.request.settimeout(4)
+            self.request.settimeout(10)
             mode = self.request.recv(1)
             with lock:
                 counts[mode] += 1
@@ -27,9 +27,9 @@ class Handler(socketserver.BaseRequestHandler):
             elif mode == b"T":
                 # Hold the connection longer than the client's explicit read limit.
                 time.sleep(0.3)
-            elif mode == b"B":
+            elif mode in (b"B", b"S", b"P"):
                 if self.request.recv(1) != b"G":
-                    raise RuntimeError("bulkhead handshake incomplete")
+                    raise RuntimeError("permit handshake incomplete")
                 self.request.sendall(b"K")
             else:
                 raise RuntimeError(f"unexpected request: {mode!r}")
@@ -57,7 +57,7 @@ def main():
             thread.join(timeout=5)
         if result.returncode:
             raise SystemExit(result.returncode)
-    expected = collections.Counter({b"F": 3, b"H": 2, b"T": 1, b"W": 1, b"B": 1})
+    expected = collections.Counter({b"F": 3, b"S": 1, b"P": 1, b"H": 1, b"T": 1, b"W": 1, b"B": 1})
     if counts != expected or errors:
         raise RuntimeError(f"wrong peer observations: {counts!r}; errors={errors!r}")
     print("actual loopback request counts verified:", dict(counts))

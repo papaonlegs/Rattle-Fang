@@ -214,6 +214,9 @@ pub(super) struct CompletionCharge {
 }
 
 impl CompletionCharge {
+    pub(super) fn may_advance(&self, cancelled: bool, publishing: bool, pending: bool, ready: bool) -> bool {
+        extra_policy::may_advance(cancelled, publishing, pending, ready)
+    }
     pub(super) fn body_cap(&self) -> usize { self.body_cap }
     pub(super) fn nonce(&self) -> u64 { self.nonce }
     pub(super) fn permits_append(&self, initialized: usize, added: usize) -> bool {
@@ -349,6 +352,16 @@ mod tests {
         assert_eq!(extra_policy::refund_bytes(0, 1), None);
         assert_eq!(extra_policy::next_nonce(u64::MAX), None);
         assert!(!extra_policy::append_within(usize::MAX, 1, usize::MAX));
+        for cancelled in [false, true] {
+            for publishing in [false, true] {
+                for pending in [false, true] {
+                    for ready in [false, true] {
+                        let allowed = !cancelled && pending != ready && pending == publishing;
+                        assert_eq!(extra_policy::may_advance(cancelled, publishing, pending, ready), allowed);
+                    }
+                }
+            }
+        }
 
         // This issuer admits at most three total extra owners and two
         // complete one-byte reservations, regardless of offered kind/cap.

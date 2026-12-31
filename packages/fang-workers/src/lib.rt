@@ -1,13 +1,17 @@
 #![dialect(Rust)]
 
-//! Single-owner bounded FIFO admission and running charges for application-owned jobs.
-//! This is an optional local accounting package, not a worker pool or scheduler.
+//! Bounded admission, local charge accounting and optional application workers.
 mod math;
 mod running;
+mod admission;
+mod executor;
 #[cfg(test)]
 mod tests;
 
 pub use self::running::{RunningBudget, RunningPermit, RunningSnapshot, MAX_RUNNING};
+pub use self::admission::{AdmissionCounts, AdmissionError};
+pub use self::executor::{Executor, ExecutorConfig, ExecutorSnapshot, JobContext, StartError,
+    SubmissionError, Submitter, Ticket, MAX_WORKERS};
 
 use std::collections::VecDeque;
 

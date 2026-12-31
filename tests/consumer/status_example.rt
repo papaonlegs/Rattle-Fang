@@ -44,7 +44,7 @@ fn upstream(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationE
 }
 
 fn cached(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
-    let fresh = req.header_values(b"If-None-Match").iter().any(|value| *value == b"\"v1\"");
+    let fresh = req.matches_if_none_match(b"\"v1\"").map_err(|_| ApplicationError::Internal)?;
     let status = if fresh { Status::NotModified } else { Status::Ok };
     let body = if fresh { Vec::new() } else { b"v1\n".to_vec() };
     let mut response = Response::new(status, body).ok_or(ApplicationError::Internal)?;
@@ -98,6 +98,12 @@ fn main() -> io::Result<()> {
         not_modified.to_vec());
     assert_eq!(exchange(&router, b"HEAD /cached HTTP/1.1\r\nHost:x\r\nIf-None-Match: \"v1\"\r\n\r\n").unwrap(),
         not_modified.to_vec());
+    assert_eq!(exchange(&router, b"GET /cached HTTP/1.1\r\nHost:x\r\nIf-None-Match: \"other\", W/\"v1\"\r\n\r\n").unwrap(),
+        not_modified.to_vec());
+    assert_eq!(exchange(&router, b"HEAD /cached HTTP/1.1\r\nHost:x\r\nIf-None-Match: *\r\n\r\n").unwrap(),
+        not_modified.to_vec());
+    assert_eq!(exchange(&router, b"GET /cached HTTP/1.1\r\nHost:x\r\nIf-None-Match: \"v1\", not-a-tag\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"v1\"\r\nContent-Length: 3\r\n\r\nv1\n");
     // A 205 declares its empty content, except to HEAD.
     check(&router, b"POST", b"/form", b"205 Reset Content\r\nConnection: close\r\n", b"");
     check(&router, b"HEAD", b"/form", b"205 Reset Content\r\nConnection: close\r\n", b"");

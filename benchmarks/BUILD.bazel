@@ -8,6 +8,15 @@ rattle_binary(
     o3 = True,
 )
 
+# The control of apart.py. It serves like fang_server and loses a known time.
+rattle_binary(
+    name = "slow_server",
+    root = "slow_server.rt",
+    srcs = ["slow_server.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    o3 = True,
+)
+
 rattle_binary(
     name = "h2_server",
     root = "h2_server.rt",

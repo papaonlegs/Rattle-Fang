@@ -1,0 +1,110 @@
+#![dialect(Rust)]
+
+//! Single-client diagnostic on a disposable local trust-only backend.
+
+use fang_postgres::{Decision, DmlPolicy, Error, Lease, LoopbackTransport, Parameter, Pool, SessionStats,
+    Settlement, StatementError, Transaction, TransactionMode, TransactionOutcome, TransactionStatus};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+const INSERT: &str = "INSERT INTO public.transaction_probe VALUES ($1)";
+const READ: &str = "SELECT 1";
+const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE";
+const WAIT: Duration = Duration::from_secs(5);
+
+fn direct(mut db: Lease<'_>, row: &[Parameter<'_>], workload: &str) -> Result<SessionStats, Error> {
+    let active = TransactionStatus::InTransaction;
+    db.query_command_with_timeout(BEGIN, &[], b"BEGIN", active, WAIT)?;
+    if workload.starts_with("mixed") { db.query(READ, &[])?; }
+    if workload.ends_with("batch") {
+        assert_eq!(db.execute_many_in_transaction(INSERT, &[row; 100], WAIT)?, vec![1u64; 100]);
+    } else {
+        assert_eq!(db.query_dml_with_timeout(INSERT, row, DmlPolicy::InsertOne, active, WAIT)?.affected_rows, 1);
+    }
+    db.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, WAIT)?;
+    db.release_with_stats()
+}
+
+fn write(tx: &mut Transaction<'_, '_, LoopbackTransport>, row: &[Parameter<'_>], workload: &str)
+    -> Result<(), StatementError> {
+    if workload.ends_with("batch") {
+        assert_eq!(tx.execute_many(INSERT, &[row; 100])?, vec![1u64; 100]);
+    } else {
+        assert_eq!(tx.execute(INSERT, row, DmlPolicy::InsertOne)?, 1);
+    }
+    Ok(())
+}
+
+// The mixed workloads with BEGIN and their read in one exchange.
+fn pipelined(db: Lease<'_>, row: &[Parameter<'_>], workload: &str) -> Result<SessionStats, Error> {
+    assert!(workload.starts_with("mixed"));
+    let report = db.settle_transaction_with_read(READ, &[], WAIT, &AtomicBool::new(false), |tx, _| {
+        write(tx, row, workload)?;
+        Ok(Settlement::<(), ()>::Commit(()))
+    });
+    assert_eq!(report.outcome, TransactionOutcome::Committed(()));
+    report.cleanup?;
+    report.stats.ok_or(Error::Closed)
+}
+
+fn managed(db: Lease<'_>, row: &[Parameter<'_>], workload: &str, mode: TransactionMode)
+    -> Result<SessionStats, Error> {
+    let report = db.transaction(mode, WAIT, &AtomicBool::new(false), |tx| {
+        if workload.starts_with("mixed") { tx.select(READ, &[])?; }
+        write(tx, row, workload)?;
+        Ok(Decision::<(), ()>::Commit(()))
+    });
+    assert_eq!(report.outcome, TransactionOutcome::Committed(()));
+    report.release?;
+    report.stats.ok_or(Error::Closed)
+}
+
+fn main() -> Result<(), Error> {
+    let capacity = std::env::args().nth(1).unwrap().parse::<usize>().unwrap();
+    let scoped = std::env::args().nth(2).unwrap() == "scoped";
+    let api = std::env::args().nth(3).unwrap();
+    let helper = api != "direct";
+    let workload = std::env::args().nth(4).unwrap();
+    let pool = Pool::loopback_trust_extended(15432, "fang", "fang", capacity, WAIT)?;
+    let pool = if scoped {
+        pool.with_controlled_reads(&[READ], 1)?.with_scoped_inserts(&[INSERT])?
+    } else { pool };
+    let pool = if api == "prepared" { pool.with_prepared_inserts(1)? } else { pool };
+    let mode = if scoped { TransactionMode::ScopedReadCommittedWrite } else { TransactionMode::ReadCommittedWrite };
+    let mut setup = pool.checkout(WAIT)?;
+    setup.query("CREATE TABLE public.transaction_probe(n int)", &[])?;
+    setup.release()?;
+    // Hold each wave of leases to exercise every physical connection.
+    for wave in 0..(1 + 1000 / capacity) {
+        let mut leases = Vec::new();
+        for _ in 0..capacity { leases.push(pool.checkout(WAIT)?); }
+        for db in leases {
+            let before = db.stats().unwrap();
+            let row = &[Parameter::I32(1)];
+            let start = Instant::now();
+            let after = if api == "pipelined" {
+                pipelined(db, row, &workload)?
+            } else if helper { managed(db, row, &workload, mode)? } else { direct(db, row, &workload)? };
+            let elapsed = start.elapsed().as_nanos();
+            if wave > 0 {
+                println!("{} {} {} {}", after.exchanges - before.exchanges,
+                    after.resets - before.resets, after.cache_hits - before.cache_hits, elapsed);
+            }
+        }
+    }
+    // Include the warmup wave. The columns above stay the same for every API.
+    let (mut parses, mut hits, mut bytes) = (0, 0, 0);
+    let mut leases = Vec::new();
+    for _ in 0..capacity { leases.push(pool.checkout(WAIT)?); }
+    for db in leases {
+        let inserts = db.insert_stats().ok_or(Error::Closed)?;
+        parses += inserts.parses;
+        hits += inserts.hits;
+        bytes += inserts.request_bytes;
+        db.release()?;
+    }
+    eprintln!("registered inserts: {} parses, {} hits, {} request bytes", parses, hits, bytes);
+    let mut end = pool.checkout(WAIT)?;
+    end.query("DROP TABLE public.transaction_probe", &[])?;
+    end.release()
+}

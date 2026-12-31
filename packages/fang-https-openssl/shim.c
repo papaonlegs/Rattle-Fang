@@ -26,6 +26,8 @@ enum {
     VERIFY = -3,
     PROTOCOL = -4,
     FAILURE = -5,
+    RETRY_READ = -6,
+    RETRY_WRITE = -7,
     MAX_PEM_BYTES = 1048576,
     MAX_KEY_BYTES = 65536,
     MAX_CHAIN = 16,
@@ -33,9 +35,12 @@ enum {
 };
 #define MAX_TIMEOUT_MS UINT64_C(86400000)
 
+// Only the opt-in readiness owner passes zero. It checks an absolute budget
+// outside the shim and asks for one OpenSSL attempt without a poll.
 static bool deadline(uint64_t ms, uint64_t *end) {
+    if (ms == 0) { *end = 0; return true; }
     struct timespec now;
-    if (!ms || ms > MAX_TIMEOUT_MS || clock_gettime(CLOCK_MONOTONIC, &now) != 0) return false;
+    if (ms > MAX_TIMEOUT_MS || clock_gettime(CLOCK_MONOTONIC, &now) != 0) return false;
     const uint64_t start = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
     if (start > UINT64_MAX - ms) return false;
     *end = start + ms;
@@ -43,6 +48,7 @@ static bool deadline(uint64_t ms, uint64_t *end) {
 }
 
 static int remaining(uint64_t end) {
+    if (!end) return 1;
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return FAILURE;
     const uint64_t current = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
@@ -56,6 +62,7 @@ static int wait_socket(int fd, int ssl_error, uint64_t end) {
     if (ssl_error == SSL_ERROR_WANT_READ) events = POLLIN;
     else if (ssl_error == SSL_ERROR_WANT_WRITE) events = POLLOUT;
     else return PROTOCOL;
+    if (!end) return events == POLLIN ? RETRY_READ : RETRY_WRITE;
     for (;;) {
         int left = remaining(end);
         if (left < 0) return left;
@@ -419,6 +426,10 @@ void fang_https_session_close(uint64_t id) {
     destroy(entry);
 }
 
+static bool retry(int32_t result) {
+    return result == RETRY_READ || result == RETRY_WRITE;
+}
+
 int32_t fang_https_handshake(uint64_t id, uint64_t timeout_ms) {
     uint64_t end;
     if (!deadline(timeout_ms, &end)) return INVALID;
@@ -448,7 +459,7 @@ int32_t fang_https_handshake(uint64_t id, uint64_t timeout_ms) {
     }
 done:
     ERR_clear_error();
-    release(entry, result < 0);
+    release(entry, result < 0 && !retry(result));
     return result;
 }
 
@@ -484,7 +495,7 @@ static int32_t transfer(uint64_t id, uint8_t *out, const uint8_t *in,
     }
 done:
     ERR_clear_error();
-    release(entry, result < 0);
+    release(entry, result < 0 && !retry(result));
     return result;
 }
 
@@ -521,7 +532,7 @@ int32_t fang_https_shutdown(uint64_t id, uint64_t timeout_ms) {
     }
 done:
     ERR_clear_error();
-    // Always consume the TLS state once shutdown was attempted.
-    release(entry, true);
+    // A one-step WANT is the only nonterminal shutdown result.
+    release(entry, !retry(result));
     return result;
 }

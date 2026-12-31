@@ -1,0 +1,421 @@
+#![dialect(Rust)]
+
+// Synthetic grants for an isolated loopback process only.
+use fang::{App, ConcurrentConfig, Request, RequestValues, Response, ServerConfig};
+use fang_mcp::Budget;
+use fang_mcp::tools::{Application, Arguments, Failure, Field, Grant, Manual, Profile, Server, Tool, Type};
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+const ISSUE: &[Field] = &[
+    Field { name: "owner", kind: Type::Text, required: true },
+    Field { name: "repo", kind: Type::Text, required: true },
+    Field { name: "number", kind: Type::Integer(1), required: true },
+    Field { name: "page", kind: Type::Integer(0), required: false },
+    Field { name: "comment", kind: Type::Text, required: false },
+];
+const INPUT: &[Field] = &[Field { name: "input", kind: Type::Text, required: true }];
+const TOOLS: &[Tool] = &[
+    Tool { name: "issue", description: "Test issue", fields: ISSUE, read_only: true },
+    Tool { name: "repositories", description: "Test repositories", fields: &[], read_only: true },
+    Tool { name: "repository", description: "Test repository", fields: &[], read_only: true },
+    Tool { name: "tree", description: "Test tree", fields: &[], read_only: true },
+    Tool { name: "pull", description: "Test pull", fields: &[], read_only: true },
+    Tool { name: "runs", description: "Test runs", fields: &[], read_only: true },
+    Tool { name: "manual_help", description: "Test manual_help", fields: &[], read_only: true },
+    Tool { name: "board", description: "Test board", fields: &[], read_only: true },
+    Tool { name: "echo", description: "Test echo", fields: INPUT, read_only: true },
+    Tool { name: "health", description: "Test health", fields: &[], read_only: true },
+    Tool { name: "identity", description: "Test identity", fields: &[], read_only: true },
+    Tool { name: "pause", description: "Test pause", fields: &[], read_only: true },
+    Tool { name: "fail", description: "Test fail", fields: &[], read_only: true },
+    Tool { name: "public", description: "Test public", fields: &[], read_only: true },
+    Tool { name: "too_long", description: "Test too_long", fields: &[], read_only: true },
+    Tool { name: "output", description: "Test output", fields: INPUT, read_only: true },
+    Tool { name: "readme", description: "Test readme", fields: &[], read_only: true },
+    Tool { name: "list_files", description: "Test list_files", fields: &[], read_only: true },
+    Tool { name: "get_branch", description: "Test get_branch", fields: &[], read_only: true },
+    Tool { name: "compare", description: "Test compare", fields: &[], read_only: true },
+    Tool { name: "list_issues", description: "Test list_issues", fields: &[], read_only: true },
+    Tool { name: "tags", description: "Test tags", fields: &[], read_only: true },
+    Tool { name: "comments", description: "Test comments", fields: &[], read_only: true },
+    Tool { name: "read_pull", description: "Test read_pull", fields: &[], read_only: true },
+    Tool { name: "profile", description: "Test profile", fields: &[], read_only: true },
+    Tool { name: "status", description: "Test status", fields: &[], read_only: true },
+    Tool { name: "list_actions", description: "Test list_actions", fields: &[], read_only: true },
+    Tool { name: "release", description: "Test release", fields: &[], read_only: true },
+    Tool { name: "inspect", description: "Test inspect", fields: &[], read_only: true },
+    Tool { name: "diff", description: "Test diff", fields: &[], read_only: true },
+    Tool { name: "create_issue", description: "Test create_issue", fields: ISSUE, read_only: false },
+    Tool { name: "update_issue", description: "Test update_issue", fields: &[], read_only: false },
+    Tool { name: "create_branch", description: "Test create_branch", fields: &[], read_only: false },
+    Tool { name: "create_tag", description: "Test create_tag", fields: &[], read_only: false },
+    Tool { name: "comment", description: "Test comment", fields: &[], read_only: false },
+    Tool { name: "approve", description: "Test approve", fields: &[], read_only: false },
+    Tool { name: "close", description: "Test close", fields: &[], read_only: false },
+    Tool { name: "merge", description: "Test merge", fields: &[], read_only: false },
+    Tool { name: "update_file", description: "Test update_file", fields: &[], read_only: false },
+    Tool { name: "delete_branch", description: "Test delete_branch", fields: &[], read_only: false },
+    Tool { name: "upload", description: "Test upload", fields: &[], read_only: false },
+    Tool { name: "run", description: "Test run", fields: &[], read_only: false },
+    Tool { name: "retry", description: "Test retry", fields: &[], read_only: false },
+    Tool { name: "edit", description: "Test edit", fields: &[], read_only: false },
+    Tool { name: "set_profile", description: "Test set_profile", fields: &[], read_only: false },
+    Tool { name: "pin", description: "Test pin", fields: &[], read_only: false },
+    Tool { name: "unpin", description: "Test unpin", fields: &[], read_only: false },
+    Tool { name: "create_pull", description: "Test create_pull", fields: &[], read_only: false },
+    Tool { name: "edit_pull", description: "Test edit_pull", fields: &[], read_only: false },
+    Tool { name: "review", description: "Test review", fields: &[], read_only: false },
+    Tool { name: "publish", description: "Test publish", fields: &[], read_only: false },
+    Tool { name: "rename", description: "Test rename", fields: &[], read_only: false },
+    Tool { name: "assign", description: "Test assign", fields: &[], read_only: false },
+    Tool { name: "label", description: "Test label", fields: &[], read_only: false },
+    Tool { name: "mark", description: "Test mark", fields: &[], read_only: false },
+];
+const MANUAL: &[Manual] = &[Manual { name: "delete_issue", guidance: "Open the issue settings in the browser." }];
+
+struct State {
+    revoked: AtomicBool,
+    writes: AtomicUsize,
+    waiting: AtomicBool,
+}
+
+struct Demo(Arc<State>);
+
+impl Application for Demo {
+    fn verify(&self, req: &Request) -> Option<Grant> {
+        let header = req.unique_header(b"Authorization").ok()??;
+        let credential = if header == b"Bearer reader" { 1 }
+            else if header == b"Bearer writer" && !self.0.revoked.load(Ordering::Acquire) { 2 }
+            else { return None; };
+        Some(Grant { viewer: 7, credential })
+    }
+
+    fn allows(&self, grant: Grant, tool: &Tool) -> bool {
+        grant.viewer == 7 && (tool.read_only ||
+            (grant.credential == 2 && !self.0.revoked.load(Ordering::Acquire)))
+    }
+
+    fn invoke(&self, grant: Grant, tool: &Tool, args: &Arguments,
+        budget: &Budget<'_>) -> Result<String, Failure> {
+        if budget.stopped() || !self.allows(grant, tool) { return Err(Failure::Internal); }
+        if !tool.read_only { self.0.writes.fetch_add(1, Ordering::SeqCst); }
+        match tool.name {
+            "issue" | "create_issue" => Ok(format!("{}/{}/{}:{}:{}",
+                args.text("owner").ok_or(Failure::Internal)?, args.text("repo").ok_or(Failure::Internal)?,
+                args.integer("number").ok_or(Failure::Internal)?, args.integer("page").unwrap_or(0),
+                args.text("comment").unwrap_or(""))),
+            "echo" => Ok(args.text("input").ok_or(Failure::Internal)?.to_string()),
+            "identity" => Ok(format!("{}-{}", grant.viewer, grant.credential)),
+            "health" => Ok(self.0.writes.load(Ordering::SeqCst).to_string()),
+            "pause" => {
+                self.0.waiting.store(true, Ordering::Release);
+                while !self.0.revoked.load(Ordering::Acquire) && !budget.stopped() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok("withdrawn".to_string())
+            }
+            "fail" => Err(Failure::Internal),
+            "public" => Err(Failure::Public("Review the \"ref\".\n".to_string())),
+            "too_long" => Err(Failure::Public("private".repeat(300))),
+            "output" => match args.text("input") {
+                Some("near") => Ok("\"".repeat(524224)),
+                Some("over") => Ok("\"".repeat(524288)),
+                _ => Err(Failure::Internal),
+            },
+            _ => Ok("done".to_string()),
+        }
+    }
+}
+
+fn synthetic(app: &mut App, small: bool) -> io::Result<()> {
+    let state = Arc::new(State { revoked: AtomicBool::new(false), writes: AtomicUsize::new(0),
+        waiting: AtomicBool::new(false) });
+    let count = if small { 8 } else { TOOLS.len() };
+    let mcp = Server::new(Demo(Arc::clone(&state)), Profile {
+        name: "Forge demo", version: "0.1.0", instructions: "Review before writing. Never repeat a lost write.",
+        tools: &TOOLS[..count], manual: MANUAL, origin: "", concurrency: 4,
+        timeout: Duration::from_secs(8), value_bytes: 49152, response_bytes: 1048576,
+    }).unwrap();
+    let cancelled = AtomicBool::new(false);
+    app.post(b"/mcp", move |req: &Request, _: &mut RequestValues| mcp.post(req, &cancelled))?;
+    let probe = Arc::clone(&state);
+    app.get(b"/waiting", move |_: &Request, _: &mut RequestValues| {
+        Response::text(if probe.waiting.load(Ordering::Acquire) { "yes" } else { "no" })
+    })?;
+    app.post(b"/revoke", move |_: &Request, _: &mut RequestValues| {
+        state.revoked.store(true, Ordering::Release);
+        Response::text("ok")
+    })
+}
+
+// Keep the downstream wire example separate from the measured catalogs.
+// RattleForge 4619a1422b8c93291a7da035fead59bb277fcddf, src/mcp{,_tools}.rt.
+const OWNER: Field = Field { name: "owner", kind: Type::Text, required: true };
+const REPO: Field = Field { name: "repo", kind: Type::Text, required: true };
+const REPO_ID: Field = Field { name: "repo_id", kind: Type::Integer(1), required: true };
+const NUMBER: Field = Field { name: "number", kind: Type::Integer(1), required: true };
+const VERSION: Field = Field { name: "version", kind: Type::Integer(0), required: true };
+const AFTER: Field = Field { name: "after", kind: Type::Integer(0), required: false };
+const BEFORE: Field = Field { name: "before", kind: Type::Integer(0), required: false };
+const NAME: Field = Field { name: "name", kind: Type::Text, required: true };
+const BRANCH: Field = Field { name: "branch", kind: Type::Text, required: true };
+const OPTIONAL_BRANCH: Field = Field { name: "branch", kind: Type::Text, required: false };
+const OPTIONAL_PATH: Field = Field { name: "path", kind: Type::Text, required: false };
+const PATH: Field = Field { name: "path", kind: Type::Text, required: true };
+const SHA: Field = Field { name: "sha", kind: Type::Text, required: true };
+const BASE: Field = Field { name: "base", kind: Type::Text, required: true };
+const HEAD: Field = Field { name: "head", kind: Type::Text, required: true };
+const TITLE: Field = Field { name: "title", kind: Type::Text, required: true };
+const BODY: Field = Field { name: "body", kind: Type::Text, required: true };
+const MODE: Field = Field { name: "mode", kind: Type::Text, required: true };
+const FILE_EDIT: &[Field] = &[OWNER, REPO, REPO_ID, BRANCH, SHA, PATH, BODY,
+    Field { name: "message", kind: Type::Text, required: true }];
+
+const SMOKE_TOOLS: &[Tool] = &[
+    Tool { name: "repositories", description: "Visible projects", fields: &[AFTER], read_only: true },
+    Tool { name: "repository", description: "Project", fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "tree", description: "Files", fields: &[OWNER, REPO, OPTIONAL_PATH, OPTIONAL_BRANCH], read_only: true },
+    Tool { name: "file", description: "File", fields: &[OWNER, REPO, PATH, OPTIONAL_BRANCH], read_only: true },
+    Tool { name: "commits", description: "Commits", fields: &[OWNER, REPO, OPTIONAL_BRANCH], read_only: true },
+    Tool { name: "issues", description: "Issues", fields: &[OWNER, REPO, BEFORE], read_only: true },
+    Tool { name: "issue", description: "Issue", fields: &[OWNER, REPO, NUMBER], read_only: true },
+    Tool { name: "manual_help", description: "Manual instructions", read_only: true,
+        fields: &[Field { name: "action", kind: Type::Text, required: true }] },
+    Tool { name: "my_profile", description: "Account", fields: &[], read_only: true },
+    Tool { name: "profile", description: "Profile", fields: &[NAME], read_only: true },
+    Tool { name: "search", description: "Search", read_only: true,
+        fields: &[Field { name: "query", kind: Type::Text, required: true }] },
+    Tool { name: "avatar", description: "Avatar", fields: &[NAME], read_only: true },
+    Tool { name: "my_activity", description: "Activity", fields: &[], read_only: true },
+    Tool { name: "my_runners", description: "My runners", fields: &[], read_only: true },
+    Tool { name: "notifications", description: "Notifications", fields: &[], read_only: true },
+    Tool { name: "explore", description: "Explore", read_only: true,
+        fields: &[OWNER, REPO, MODE, OPTIONAL_BRANCH, OPTIONAL_PATH, Field { name: "query", kind: Type::Text, required: false }] },
+    Tool { name: "diff", description: "Compare", read_only: true,
+        fields: &[OWNER, REPO, SHA, Field { name: "base", kind: Type::Text, required: false }] },
+    Tool { name: "board", description: "Board", fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "issue_comments", description: "Comments", fields: &[OWNER, REPO, NUMBER, AFTER], read_only: true },
+    Tool { name: "pulls", description: "Pull requests", fields: &[OWNER, REPO, BEFORE], read_only: true },
+    Tool { name: "pull", description: "Pull request", fields: &[OWNER, REPO, NUMBER, BEFORE], read_only: true },
+    Tool { name: "release_asset", description: "Attachment", fields: &[OWNER, REPO, NAME], read_only: true },
+    Tool { name: "releases", description: "Releases", fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "runs", description: "Runs", read_only: true,
+        fields: &[OWNER, REPO, Field { name: "number", kind: Type::Integer(1), required: false }] },
+    Tool { name: "ci_decisions", description: "CI", fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "pipeline", description: "Pipeline", fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "runners", description: "Runners", fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "variables", description: "Variables", fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "members", description: "Members", fields: &[OWNER, REPO, AFTER], read_only: true },
+    Tool { name: "settings", description: "Settings", fields: &[OWNER, REPO], read_only: true },
+    Tool { name: "pin_repository", description: "Pin", read_only: false,
+        fields: &[OWNER, REPO, REPO_ID, Field { name: "mode", kind: Type::Text, required: false }] },
+    Tool { name: "update_profile", description: "Save profile", read_only: false,
+        fields: &[Field { name: "display", kind: Type::Text, required: true },
+            Field { name: "bio", kind: Type::Text, required: true },
+            Field { name: "avatar_hex", kind: Type::Text, required: false }] },
+    Tool { name: "create_repository", description: "New project", read_only: false,
+        fields: &[REPO, OPTIONAL_BRANCH, Field { name: "visibility", kind: Type::Text, required: false }] },
+    Tool { name: "mark_seen", description: "Mark seen", fields: &[NUMBER], read_only: false },
+    Tool { name: "create_issue", description: "New issue", read_only: false,
+        fields: &[OWNER, REPO, REPO_ID, TITLE, Field { name: "body", kind: Type::Text, required: false }] },
+    Tool { name: "edit_issue", description: "Edit issue", read_only: false,
+        fields: &[OWNER, REPO, REPO_ID, NUMBER, VERSION, TITLE, BODY] },
+    Tool { name: "issue_comment", description: "Comment", fields: &[OWNER, REPO, REPO_ID, NUMBER, BODY], read_only: false },
+    Tool { name: "move_issue", description: "Move issue", read_only: false,
+        fields: &[OWNER, REPO, REPO_ID, NUMBER, VERSION, Field { name: "stage", kind: Type::Text, required: true }] },
+    Tool { name: "issue_metadata", description: "Set issue fields", read_only: false,
+        fields: &[OWNER, REPO, REPO_ID, NUMBER, VERSION, Field { name: "assignee", kind: Type::Text, required: true },
+            Field { name: "labels", kind: Type::Text, required: true }, BRANCH,
+            Field { name: "pr", kind: Type::Integer(0), required: true }] },
+    Tool { name: "configure_board", description: "Save board", read_only: false,
+        fields: &[OWNER, REPO, REPO_ID, Field { name: "revision", kind: Type::Integer(0), required: true },
+            Field { name: "yaml", kind: Type::Text, required: true }] },
+    Tool { name: "create_branch", description: "New branch", fields: &[OWNER, REPO, REPO_ID, NAME, SHA], read_only: false },
+    Tool { name: "create_tag", description: "New tag", fields: &[OWNER, REPO, REPO_ID, NAME, SHA], read_only: false },
+    Tool { name: "create_file", description: "New file", fields: FILE_EDIT, read_only: false },
+    Tool { name: "edit_file", description: "Edit file", fields: FILE_EDIT, read_only: false },
+    Tool { name: "create_pull", description: "Open pull request", read_only: false,
+        fields: &[OWNER, REPO, REPO_ID, TITLE, Field { name: "base_branch", kind: Type::Text, required: true },
+            BASE, Field { name: "head_branch", kind: Type::Text, required: true }, HEAD] },
+    Tool { name: "review", description: "Review", read_only: false,
+        fields: &[OWNER, REPO, REPO_ID, NUMBER, BASE, HEAD, Field { name: "line", kind: Type::Integer(0), required: false }, BODY] },
+    Tool { name: "merge_pull", description: "Merge", read_only: false,
+        fields: &[OWNER, REPO, REPO_ID, NUMBER, BASE, HEAD, Field { name: "method", kind: Type::Text, required: true }] },
+    Tool { name: "close_pull", description: "Close", fields: &[OWNER, REPO, REPO_ID, NUMBER], read_only: false },
+    Tool { name: "publish_release", description: "Release", read_only: false,
+        fields: &[OWNER, REPO, REPO_ID, NAME, BRANCH, SHA, Field { name: "notes", kind: Type::Text, required: true },
+            Field { name: "filename", kind: Type::Text, required: false },
+            Field { name: "asset_hex", kind: Type::Text, required: false }] },
+    Tool { name: "launch_run", description: "Launch", read_only: false,
+        fields: &[OWNER, REPO, REPO_ID, BRANCH, SHA, Field { name: "label", kind: Type::Text, required: true }] },
+    Tool { name: "cancel_run", description: "Cancel", fields: &[OWNER, REPO, REPO_ID, NUMBER], read_only: false },
+    Tool { name: "update_pipeline", description: "Save pipeline", read_only: false,
+        fields: &[OWNER, REPO, REPO_ID, Field { name: "operation", kind: Type::Text, required: true },
+            Field { name: "arg", kind: Type::Text, required: true }] },
+    Tool { name: "set_variable", description: "Set variable", read_only: false,
+        fields: &[OWNER, REPO, REPO_ID, NAME, Field { name: "value", kind: Type::Text, required: true }] },
+    Tool { name: "set_description", description: "Set description", read_only: false,
+        fields: &[OWNER, REPO, REPO_ID, Field { name: "description", kind: Type::Text, required: true }] },
+    Tool { name: "explain_ci", description: "Explain CI", fields: &[OWNER, REPO, REPO_ID, MODE], read_only: false },
+];
+
+const GUIDANCE: &[Manual] = &[
+    Manual { name: "delete_issue", guidance: "Скажите владельцу открыть задачу и подтвердить удаление вручную." },
+    Manual { name: "delete_repository", guidance: "Скажите владельцу открыть настройки удаления репозитория." },
+    Manual { name: "invite_member", guidance: "Скажите владельцу открыть список участников для приглашения." },
+    Manual { name: "add_user", guidance: "Скажите пользователю обратиться к администратору сервера." },
+    Manual { name: "get_secret", guidance: "Скажите владельцу открыть настройки секретов. Не запрашивайте значение в чате." },
+    Manual { name: "remove_runner", guidance: "Скажите владельцу вручную отозвать раннер в настройках." },
+];
+
+const TIP: &str = "1234567890abcdef1234567890abcdef12345678";
+
+struct Changes {
+    attempts: usize,
+    applied: usize,
+    avatar: String,
+    pinned: bool,
+    asset: String,
+}
+
+struct Project {
+    member: AtomicBool,
+    rotated: AtomicBool,
+    changes: Mutex<Changes>,
+}
+
+struct Smoke(Arc<Project>);
+
+fn attachment<'a>(args: &'a Arguments, field: &str) -> Result<&'a str, Failure> {
+    let value = args.text(field).ok_or(Failure::Internal)?;
+    if value.is_empty() || value.len() % 2 != 0 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Failure::Public("Invalid attachment".to_string()));
+    }
+    Ok(value)
+}
+
+impl Application for Smoke {
+    fn verify(&self, req: &Request) -> Option<Grant> {
+        let rotated = self.0.rotated.load(Ordering::Acquire);
+        match req.unique_header(b"Authorization").ok()?? {
+            b"Bearer owner" if !rotated => Some(Grant { viewer: 7, credential: 1 }),
+            b"Bearer member" => Some(Grant { viewer: 8, credential: 2 }),
+            b"Bearer writer" if rotated => Some(Grant { viewer: 7, credential: 3 }),
+            _ => None,
+        }
+    }
+
+    fn allows(&self, grant: Grant, tool: &Tool) -> bool {
+        let rotated = self.0.rotated.load(Ordering::Acquire);
+        match (grant.viewer, grant.credential) {
+            (7, 1) => !rotated && tool.read_only,
+            (7, 3) => rotated,
+            (8, 2) => tool.read_only && (self.0.member.load(Ordering::Acquire) ||
+                !tool.fields.iter().any(|field| field.name == "owner")),
+            _ => false,
+        }
+    }
+
+    fn invoke(&self, grant: Grant, tool: &Tool, args: &Arguments,
+        budget: &Budget<'_>) -> Result<String, Failure> {
+        let mut saved = self.0.changes.lock().unwrap();
+        if !tool.read_only { saved.attempts += 1; }
+        if budget.stopped() || !self.allows(grant, tool) { return Err(Failure::Internal); }
+        let visible = grant.viewer == 7 || self.0.member.load(Ordering::Acquire);
+        if tool.fields.iter().any(|field| field.name == "owner") {
+            if !visible || args.text("owner") != Some("alice") || args.text("repo") != Some("Demo.v1") ||
+                (!tool.read_only && args.integer("repo_id") != Some(17)) {
+                return Err(Failure::Internal);
+            }
+        }
+        // Only the operations used by the downstream HTTP sequence have
+        // synthetic behavior. No accounts, Git objects or files are created.
+        match tool.name {
+            "repository" => return Ok(r#"{"id":17,"name":"Demo.v1"}"#.to_string()),
+            "repositories" => return Ok(if visible {
+                r#"{"repositories":[{"name":"Demo.v1"}]}"#.to_string()
+            } else { r#"{"repositories":[]}"#.to_string() }),
+            "tree" if args.text("path") == Some("docs") && args.text("branch") == Some("main") => {
+                return Ok(format!(r#"{{"commit":"{}","entries":["a+b & 1.txt"]}}"#, TIP));
+            }
+            "search" if args.text("query") == Some("Demo") => {
+                return Ok(if visible { "alice/Demo.v1".to_string() } else { String::new() });
+            }
+            "manual_help" => {
+                let action = args.text("action").ok_or(Failure::Internal)?;
+                let hint = GUIDANCE.iter().find(|item| item.name == action).ok_or(Failure::Internal)?;
+                return Ok(hint.guidance.to_string());
+            }
+            "update_profile" if args.text("display") == Some("Alice") && args.text("bio") == Some("CI profile") => {
+                let value = attachment(args, "avatar_hex")?;
+                if !value.starts_with("89504e470d0a1a0a") {
+                    return Err(Failure::Public("Expected a PNG signature".to_string()));
+                }
+                saved.avatar = value.to_string();
+            }
+            "avatar" if args.text("name") == Some("alice") => return Ok(saved.avatar.clone()),
+            "pin_repository" => {
+                saved.pinned = match args.text("mode") {
+                    Some("on") if !saved.pinned => true,
+                    Some("off") if saved.pinned => false,
+                    _ => return Err(Failure::Internal),
+                };
+            }
+            "publish_release" if args.text("name") == Some("mcp-test") && args.text("branch") == Some("main") &&
+                args.text("sha") == Some(TIP) && args.text("notes") == Some("MCP release") => {
+                if args.text("filename") != Some("build.bin") || !saved.asset.is_empty() {
+                    return Err(Failure::Public("Invalid release".to_string()));
+                }
+                saved.asset = attachment(args, "asset_hex")?.to_string();
+            }
+            "release_asset" if args.text("name") == Some("mcp-test") => return Ok(saved.asset.clone()),
+            _ => return Err(Failure::Internal),
+        }
+        saved.applied += 1;
+        Ok("OK".to_string())
+    }
+}
+
+fn smoke(app: &mut App) -> io::Result<()> {
+    let project = Arc::new(Project { member: AtomicBool::new(true), rotated: AtomicBool::new(false),
+        changes: Mutex::new(Changes { attempts: 0, applied: 0, avatar: String::new(), pinned: false, asset: String::new() }) });
+    let mcp = Server::new(Smoke(project.clone()), Profile {
+        name: "RattleForge", version: "0.1.0", instructions: "Use manual_help for restricted actions. Never repeat a lost write.",
+        tools: SMOKE_TOOLS, manual: GUIDANCE, origin: "", concurrency: 4,
+        timeout: Duration::from_secs(8), value_bytes: 49152, response_bytes: 1048576,
+    }).unwrap();
+    let cancelled = AtomicBool::new(false);
+    app.post(b"/mcp", move |req: &Request, _: &mut RequestValues| mcp.post(req, &cancelled))?;
+    let membership = project.clone();
+    app.post(b"/withdraw", move |_, _| {
+        membership.member.store(false, Ordering::Release);
+        Response::text("ok")
+    })?;
+    let owner = project.clone();
+    app.post(b"/rotate", move |_, _| {
+        owner.rotated.store(true, Ordering::Release);
+        Response::text("writer")
+    })?;
+    app.get(b"/changes", move |_, _| {
+        let saved = project.changes.lock().unwrap();
+        Response::text(&format!("{} {} {}", saved.attempts, saved.applied, saved.pinned))
+    })
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.configure(ServerConfig { response_body_limit: 1048576, ..ServerConfig::default() });
+    match std::env::args().nth(1).as_deref() {
+        Some("smoke") => smoke(&mut app)?,
+        mode => synthetic(&mut app, mode == Some("small"))?,
+    }
+    let listener = app.bind("127.0.0.1:0")?;
+    println!("{}", listener.local_addr()?.port());
+    io::stdout().flush()?;
+    listener.run_concurrent(&AtomicBool::new(false), ConcurrentConfig {
+        workers: 4, queue_capacity: 8, drain_timeout: Duration::from_secs(1),
+    })
+}

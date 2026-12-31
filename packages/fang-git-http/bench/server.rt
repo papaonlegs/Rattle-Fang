@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+
+//! Single optimized executable for both transfer paths. Each invocation
+//! exposes just one operation, one repository and a loopback control port.
+mod basic;
+
+use fang::{App, ApplicationError, ConcurrentConfig, Request, RequestError, RequestValues,
+    Response, ServerConfig};
+use fang_git_http::{Access, CONTROL_BYTES, Denial, Limits, Repositories, mount};
+use fang_process_stream::ProcessStream;
+use forge_git_http::Transfers;
+use rattle_process::{Command, Group, Stdio};
+use std::io::{self, Write};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+use std::time::{Duration, Instant};
+
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+// basic.rt is copied verbatim from the same reference tree. Give its
+// authorization callback the same inputs on the candidate path.
+struct Grant { id: i64, actor: i64, user: String }
+
+struct Endpoint(Access);
+impl Endpoint {
+    fn writes(self) -> bool { matches!(self.0, Access::Write) }
+}
+
+struct Directory(forge_access::Access);
+
+impl Repositories for Directory {
+    fn resolve(&self, owner: &str, name: &str) -> Result<String, Denial> {
+        if !forge_access::valid_project_path(owner, name) { return Err(Denial::NotFound); }
+        Ok("1.git".to_string())
+    }
+
+    fn authorize(&self, req: &Request, repo: &str, access: Access) -> Result<String, Denial> {
+        let grant = basic::authorize(req, &self.0, Endpoint(access)).map_err(|_| Denial::Unauthorized)?;
+        if repo != "1.git" || grant.id != 1 || grant.actor != 1 { return Err(Denial::Forbidden); }
+        Ok(grant.user)
+    }
+
+    fn post_push(&self, _: &str, _: &str, _: &[u8]) -> Result<(), RequestError> {
+        Err("read only")
+    }
+}
+
+struct Slot(Arc<AtomicUsize>);
+impl Drop for Slot {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+}
+
+// Preserve the reference admission, visibility walk, argv and response
+// headers. Pass stdout and the slot to the reusable producer.
+fn archive(req: &Request, repo: &str, oid: &str, active: &Arc<AtomicUsize>, timeout: Duration)
+    -> Result<Response, RequestError> {
+    let previous = active.fetch_add(1, Ordering::AcqRel);
+    let slot = Slot(active.clone());
+    if previous >= 1 { return Err("busy"); }
+    forge_git::visible_commit(repo, oid).map_err(|_| "commit")?;
+    let mut cmd = Command::new(b"git");
+    cmd.cwd(b"/").env(b"PATH", b"/usr/bin:/bin").env(b"LC_ALL", b"C")
+        .env(b"GIT_CONFIG_GLOBAL", b"/dev/null").env(b"GIT_CONFIG_NOSYSTEM", b"1")
+        .env(b"GIT_TERMINAL_PROMPT", b"0").env(b"GIT_NO_REPLACE_OBJECTS", b"1")
+        .arg(b"-c").arg(b"core.hooksPath=/dev/null")
+        .stdin(Stdio::Null).stdout(Stdio::Pipe).stderr(Stdio::Null).group(Group::NewGroup)
+        .arg(b"--git-dir").arg(repo.as_bytes()).arg(b"archive").arg(b"--format=zip")
+        .arg(format!("--prefix=source-{}/", &oid[..8]).as_bytes()).arg(oid.as_bytes()).arg(b"--");
+    if req.interruption().is_some() { return Err("interrupted"); }
+    let end = Instant::try_now().map_err(|_| "clock")?.checked_add(timeout).ok_or("time")?;
+    let child = cmd.spawn().map_err(|_| "spawn")?;
+    let stream = ProcessStream::new(child, slot, end, MAX_BYTES)?;
+    let mut response = stream.response(Vec::new(), None)?;
+    response.content_type(b"application/octet-stream")?;
+    let disposition = format!("attachment; filename=\"source-{}.zip\"", &oid[..8]);
+    response.add_header(b"Content-Disposition", disposition.as_bytes()).map_err(|_| "header")?;
+    Ok(response)
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 4 { return Err(io::ErrorKind::InvalidInput.into()); }
+    let mut app = App::new();
+    let timeout = Duration::from_secs(60);
+    let root = &args[2];
+    let repo = forge_git::repo_path(root, 1).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let oid = args[3].clone();
+    match args[1].as_str() {
+        "forge-zip" => {
+            let transfers = Transfers::from_env()?;
+            app.get(b"/archive", move |req: &Request, _: &mut RequestValues| {
+                transfers.archive(req, &repo, &oid, "zip")
+            })?;
+        }
+        "fang-zip" => {
+            let active = Arc::new(AtomicUsize::new(0));
+            app.get(b"/archive", move |req: &Request, _: &mut RequestValues| {
+                archive(req, &repo, &oid, &active, timeout).map_err(|_| ApplicationError::Internal)
+            })?;
+        }
+        "forge-clone" => {
+            Transfers::from_env()?.mount(&mut app, Arc::new(forge_access::Access), root)?;
+        }
+        "fang-clone" => {
+            mount(&mut app, root, Directory(forge_access::Access), Limits {
+                max_active: 1, max_push_bytes: MAX_BYTES, max_download_bytes: MAX_BYTES, timeout,
+            })?;
+        }
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    }
+    app.get(b"/health", |_: &Request, _: &mut RequestValues| Response::text("ok"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let shutdown = stop.clone();
+    app.post(b"/stop", move |_: &Request, _: &mut RequestValues| {
+        shutdown.store(true, Ordering::Release);
+        Ok(Response::no_content())
+    })?;
+    app.configure(ServerConfig {
+        response_body_limit: CONTROL_BYTES, write_timeout: timeout, ..ServerConfig::default()
+    });
+    let server = app.bind("127.0.0.1:0")?;
+    println!("{}", server.local_addr()?.port());
+    io::stdout().flush()?;
+    server.run_concurrent(&stop, ConcurrentConfig {
+        workers: 4, queue_capacity: 8, drain_timeout: Duration::from_secs(2),
+    })
+}

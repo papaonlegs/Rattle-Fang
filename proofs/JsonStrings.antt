@@ -1,0 +1,58 @@
+-- The scan of a JSON string that nobody reads passes exactly the bytes that a walk over whole characters
+-- passes, for every sequence of bytes. Escapes are a separate matter: both leave them to the same code.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.fang.specs.JsonStrings use all_plain, continuation, is_plain, plain_run
+from native.List use drop, length, take
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+pub plain_byte_goes_on : (bytes : List ℕ) (at byte : ℕ)
+    → HasAt bytes at byte
+    → 32 ≤ byte → byte ≢ 34 → byte ≢ 92
+    → plain_run (drop at bytes) ≡ 1 + plain_run (drop (at + 1) bytes)
+plain_byte_goes_on bytes at byte found printable unquoted unescaped = grind (drop_at bytes at found)
+
+pub other_byte_ends : (bytes : List ℕ) (at byte : ℕ)
+    → HasAt bytes at byte
+    → is_plain byte ≡ false
+    → plain_run (drop at bytes) ≡ 0
+other_byte_ends bytes at byte found other = grind (drop_at bytes at found)
+
+pub nothing_is_left : (bytes : List ℕ) (at : ℕ)
+    → length bytes ≤ at
+    → plain_run (drop at bytes) ≡ 0
+nothing_is_left [] zero past = grind
+nothing_is_left [] (suc at) past = grind
+nothing_is_left (_ ∷ rest) zero past = grind
+nothing_is_left (_ ∷ rest) (suc at) past = grind (nothing_is_left rest at)
+
+-- The bytes that are passed are in the input, and all of them stand for themselves.
+pub run_is_plain : (bytes : List ℕ)
+    → (plain_run bytes ≤ length bytes) × (all_plain (take (plain_run bytes) bytes) ≡ true)
+run_is_plain [] = grind
+run_is_plain (byte ∷ rest) = grind (run_is_plain rest)
+
+-- The byte at which the scan stops is a quote, a backslash or a control byte.
+pub run_ends_at_another_byte : (bytes : List ℕ) (byte : ℕ)
+    → HasAt bytes (plain_run bytes) byte
+    → is_plain byte ≡ false
+run_ends_at_another_byte [] byte found = grind
+run_ends_at_another_byte (first ∷ rest) byte found = grind (run_ends_at_another_byte rest byte)
+
+-- The scan ends at the same byte wherever its input is split.
+pub run_continues_after_a_split : (before after : List ℕ)
+    → all_plain before ≡ true
+    → plain_run (before ++ after) ≡ length before + plain_run after
+run_continues_after_a_split [] after plain = grind
+run_continues_after_a_split (byte ∷ before) after plain = grind (run_continues_after_a_split before after)
+
+-- A walk over whole characters takes one plain byte and the continuation bytes after it. That never goes
+-- past the end of the run, so walk and scan stop at the same byte. The input need not be UTF-8.
+pub character_stays_in_the_run : (rest : List ℕ)
+    → plain_run rest ≡ continuation rest + plain_run (drop (continuation rest) rest)
+character_stays_in_the_run [] = grind
+character_stays_in_the_run (byte ∷ rest) = grind (character_stays_in_the_run rest)

@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+
+use super::*;
+
+// AES-256-GCM test case used by RattleForge's existing OpenSSL fixture.
+// Only this private known-answer test supplies a fixed encryption nonce.
+#[test]
+fn existing_record_layout() {
+    let raw = [
+        0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
+        0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08,
+        0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
+        0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08,
+    ];
+    let aad = [
+        0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef,
+        0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef,
+        0xab, 0xad, 0xda, 0xd2,
+    ];
+    let wire = [
+        0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad,
+        0xde, 0xca, 0xf8, 0x88, 0x52, 0x2d, 0xc1, 0xf0,
+        0x99, 0x56, 0x7d, 0x07, 0xf4, 0x7f, 0x37, 0xa3,
+        0x2a, 0x84, 0x42, 0x7d, 0x64, 0x3a, 0x8c, 0xdc,
+        0xbf, 0xe5, 0xc0, 0xc9, 0x75, 0x98, 0xa2, 0xbd,
+        0x25, 0x55, 0xd1, 0xaa, 0x8c, 0xb0, 0x8e, 0x48,
+        0x59, 0x0d, 0xbb, 0x3d, 0xa7, 0xb0, 0x8b, 0x10,
+        0x56, 0x82, 0x88, 0x38, 0xc5, 0xf6, 0x1e, 0x63,
+        0x93, 0xba, 0x7a, 0x0a, 0xbc, 0xc9, 0xf6, 0x62,
+        0x76, 0xfc, 0x6e, 0xce, 0x0f, 0x4e, 0x17, 0x68,
+        0xcd, 0xdf, 0x88, 0x53, 0xbb, 0x2d, 0x55, 0x1b,
+    ];
+    let message = [
+        0xd9, 0x31, 0x32, 0x25, 0xf8, 0x84, 0x06, 0xe5,
+        0xa5, 0x59, 0x09, 0xc5, 0xaf, 0xf5, 0x26, 0x9a,
+        0x86, 0xa7, 0xa9, 0x53, 0x15, 0x34, 0xf7, 0xda,
+        0x2e, 0x4c, 0x30, 0x3d, 0x8a, 0x31, 0x8a, 0x72,
+        0x1c, 0x3c, 0x0c, 0x95, 0x95, 0x68, 0x09, 0x53,
+        0x2f, 0xcf, 0x0e, 0x24, 0x49, 0xa6, 0xb5, 0x25,
+        0xb1, 0x6a, 0xed, 0xf5, 0xaa, 0x0d, 0xe6, 0x57,
+        0xba, 0x63, 0x7b, 0x39,
+    ];
+    let key = Key::import(&raw).unwrap();
+    let end = wire.len() - TAG_BYTES;
+    let iv = &wire[..NONCE_BYTES];
+    let ciphertext = &wire[NONCE_BYTES..end];
+    let tag = &wire[end..];
+    let output = key.open(&aad, iv, ciphertext, tag).unwrap();
+    assert_eq!(output.bytes(), &message[..]);
+    let mut body = vec![0; message.len()];
+    let mut auth = [0; TAG_BYTES];
+    assert!(ffi::fang_aead_encrypt(&raw, iv, &aad, &message, &mut body, &mut auth));
+    assert_eq!(body.as_slice(), ciphertext);
+    assert_eq!(&auth[..], tag);
+}
+
+#[test]
+fn authentication_and_failure_atomicity() {
+    let raw = [7; KEY_BYTES];
+    let key = Key::import(&raw).unwrap();
+    let aad = b"11:fixture:variable";
+    let data = b"x\0y";
+    let sealed = key.seal(aad, data).unwrap();
+    let iv = &sealed.nonce;
+    let cipher = &sealed.ciphertext;
+    let tag = &sealed.tag;
+    assert_eq!(key.open(aad, iv, cipher, tag).unwrap().bytes(), data);
+    assert!(matches!(key.open(b"12:fixture:variable", iv, cipher, tag), Err(Error::Unavailable)));
+    let other = Key::import(&[8; KEY_BYTES]).unwrap();
+    assert!(matches!(other.open(aad, iv, cipher, tag), Err(Error::Unavailable)));
+    let mut bad = *tag;
+    bad[0] ^= 1;
+    let mut output = [0xaa; 3];
+    assert!(!ffi::fang_aead_decrypt(&raw, iv, aad, cipher, &bad, &mut output));
+    assert_eq!(output, [0xaa; 3]);
+    assert!(matches!(key.open(aad, &iv[..11], cipher, tag), Err(Error::Length)));
+    assert!(matches!(key.open(aad, iv, cipher, &tag[..15]), Err(Error::Length)));
+    assert!(matches!(key.open(aad, iv, &cipher[..2], tag), Err(Error::Unavailable)));
+}
+
+#[test]
+fn record_limits() {
+    assert!(matches!(Key::import(&[0; 31]), Err(Error::Length)));
+    let key = Key::import(&[1; KEY_BYTES]).unwrap();
+    let aad = vec![2; MAX_AAD + 1];
+    let record = vec![3; MAX_RECORD + 1];
+    assert!(key.seal(b"", b"x").is_err());
+    assert!(key.seal(b"x", b"").is_err());
+    assert!(key.seal(&aad, b"x").is_err());
+    assert!(key.seal(b"x", &record).is_err());
+    let full = key.seal(&aad[..MAX_AAD], &record[..MAX_RECORD]).unwrap();
+    let value = key.open(&aad[..MAX_AAD], &full.nonce, &full.ciphertext, &full.tag).unwrap();
+    assert_eq!(value.bytes(), &record[..MAX_RECORD]);
+}

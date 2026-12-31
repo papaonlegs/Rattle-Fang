@@ -1,0 +1,20 @@
+#![dialect(Rust)]
+
+mod measurement;
+mod json_path;
+mod json_legacy;
+mod json_optimized;
+
+const COUNTED: bool = false;
+
+fn snapshot() {}
+
+fn main() -> std::io::Result<()> {
+    let args = measurement::arguments();
+    assert!(args.rss_phases);
+    measurement::startup(&args);
+    assert_eq!(args.kind, b"json");
+    json_path::run(args.n, args.fast, args.count, false, true);
+    measurement::released(&args);
+    Ok(())
+}

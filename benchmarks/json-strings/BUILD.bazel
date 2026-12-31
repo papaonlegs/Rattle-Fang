@@ -1,0 +1,42 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The reference revision has no borrowed accessor, so it gets its own last part.
+[genrule(
+    name = role + "_source",
+    srcs = ["main.rt", role + ".rt"],
+    outs = [role + "_profile.rt"],
+    cmd = "cat $(SRCS) > \"$@\"",
+) for role in ("reference", "candidate")]
+
+[rattle_binary(
+    name = role,
+    root = role + "_profile.rt",
+    srcs = [role + "_profile.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    const_eval = True,
+    o3 = True,
+    fallback = False,
+    tags = ["manual"],
+) for role in ("reference", "candidate")]
+
+genrule(
+    name = "allocation_source",
+    srcs = ["main.rt", "candidate.rt", "counted.rt"],
+    outs = ["allocation_probe.rt"],
+    cmd = """
+        sed 's/^fn main() {/fn timing_main() {/' $(location main.rt) > "$@"
+        cat $(location candidate.rt) $(location counted.rt) >> "$@"
+    """,
+)
+
+# ../sync/allocations.py looks for the exact symbol sync_allocations::snapshot.
+rattle_binary(
+    name = "sync_allocations",
+    root = "allocation_probe.rt",
+    srcs = ["allocation_probe.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    fuel = 0,
+    const_eval = True,
+    fallback = False,
+    tags = ["manual"],
+)

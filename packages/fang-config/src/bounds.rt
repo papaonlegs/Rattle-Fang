@@ -1,6 +1,6 @@
 #![dialect(Rattle)]
 
-use crate::{MAX_INPUT_BYTES, MAX_ENTRIES, MAX_KEY_BYTES, MAX_TEXT_BYTES};
+use crate::{MAX_INPUT_BYTES, MAX_ENTRIES, MAX_KEY_BYTES, MAX_TEXT_BYTES, MAX_SEPARATOR_BYTES, MAX_SECRET_PATH_BYTES};
 
 // Scalar admission rules called by the actual parser. These contracts do
 // not establish the full cursor grammar or duplicate-detection algorithm.
@@ -23,3 +23,13 @@ pub(super) fn text_bytes(size: usize) -> bool
 pub(super) fn entry_slot(count: usize) -> bool
     ensures { result ≡ ltb count types.MAX_ENTRIES }
 { count < MAX_ENTRIES }
+
+#[total]
+pub(super) fn separator_bytes(size: usize) -> bool
+    ensures { result ≡ (ltb 0 size && leb size types.MAX_SEPARATOR_BYTES) }
+{ size != 0 && size <= MAX_SEPARATOR_BYTES }
+
+#[total]
+pub(super) fn path_bytes(size: usize) -> bool
+    ensures { result ≡ leb size types.MAX_SECRET_PATH_BYTES }
+{ size <= MAX_SECRET_PATH_BYTES }

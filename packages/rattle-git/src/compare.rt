@@ -1,0 +1,259 @@
+//! Compare complete immutable commit IDs. Visibility remains a caller policy.
+
+use crate::{Error, MAX_LIST_BYTES, Repository, Reviewed, decode, process, validate};
+use rattle_process::ExitStatus;
+use std::sync::atomic::AtomicBool;
+
+pub const MAX_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Delta {
+    Binary,
+    Lines { added: u64, removed: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub path: String,
+    pub delta: Delta,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Patch {
+    Complete(Vec<u8>),
+    Truncated,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diff {
+    pub changes: Vec<Change>,
+    pub patch: Patch,
+}
+
+// A pair of complete records in input order, including for equal IDs.
+fn pair_records(data: &[u8], width: usize) -> Result<(String, String), Error> {
+    let size = 2 * (width + 1);
+    if data.len() > size { return Err(Error::Truncated); }
+    if data.len() != size { return Err(Error::Git); }
+    let (a, b) = data.split_at(width + 1);
+    Ok((decode::oid(decode::line(a)?, width)?, decode::oid(decode::line(b)?, width)?))
+}
+
+impl<'a> Repository<'a> {
+    /// ZIP of a caller-authorized commit. No extraction or host path lookup.
+    pub fn archive_zip(&self, commit: &str) -> Result<Vec<u8>, Error> {
+        let id = self.verify_commit(commit)?;
+        let prefix = format!("--prefix=source-{}/", &id[..8]);
+        self.git(&["archive", "--format=zip", &prefix, &id], MAX_ARCHIVE_BYTES)
+    }
+
+    /// Require the commit itself. Refuse an annotated tag ID even if it peels.
+    pub fn verify_commit(&self, oid: &str) -> Result<String, Error> {
+        if !validate::oid(oid, self.width) { return Err(Error::InvalidInput); }
+        let spec = format!("{}^{{commit}}", oid);
+        let data = self.git(&["rev-parse", "--verify", spec.as_str()], self.width + 1)?;
+        let id = decode::oid(decode::line(&data)?, self.width)?;
+        if !id.as_bytes().eq_ignore_ascii_case(oid.as_bytes()) { return Err(Error::InvalidInput); }
+        Ok(id)
+    }
+
+    fn resolve_two(&self, first: &str, second: &str) -> Result<(String, String), Error> {
+        let data = self.git(&["rev-parse", "--revs-only", first, second, "--"], 2 * (self.width + 1))?;
+        pair_records(&data, self.width)
+    }
+
+    pub(crate) fn verify_pair(&self, base: &str, head: &str) -> Result<(String, String), Error> {
+        if !validate::oid(base, self.width) { return Err(Error::InvalidInput); }
+        // Preserve the original left-to-right error order on invalid pairs.
+        if !validate::oid(head, self.width) {
+            self.verify_commit(base)?;
+            return Err(Error::InvalidInput);
+        }
+        let pair = self.resolve_two(&format!("{}^{{commit}}", base), &format!("{}^{{commit}}", head));
+        self.checked_pair(base, head, pair)
+    }
+
+    fn checked_pair(&self, base: &str, head: &str, pair: Result<(String, String), Error>)
+        -> Result<(String, String), Error> {
+        let (left, right) = match pair {
+            Ok(ids) => ids,
+            Err(Error::Git) => {
+                // A missing second object can suppress the first peeled ID.
+                self.verify_commit(base)?;
+                return Err(Error::Git);
+            }
+            Err(error) => return Err(error),
+        };
+        // Peeling an annotated tag is not permission to use its target.
+        if !left.as_bytes().eq_ignore_ascii_case(base.as_bytes()) ||
+            !right.as_bytes().eq_ignore_ascii_case(head.as_bytes()) {
+            return Err(Error::InvalidInput);
+        }
+        Ok((left, right))
+    }
+
+    pub(crate) fn verified_commit_tree(&self, tip: &str) -> Result<(String, String), Error> {
+        if !validate::oid(tip, self.width) { return Err(Error::InvalidInput); }
+        let (commit, tree) = self.resolve_two(&format!("{}^{{commit}}", tip), &format!("{}^{{tree}}", tip))?;
+        if !commit.as_bytes().eq_ignore_ascii_case(tip.as_bytes()) { return Err(Error::InvalidInput); }
+        Ok((commit, tree))
+    }
+
+    /// Reuse the commit and tree identity on a repository already opened,
+    /// including one opened with a caller deadline.
+    pub fn review(&self, oid: &str) -> Result<Reviewed<'a>, Error> {
+        let (commit, tree) = self.verified_commit_tree(oid)?;
+        let repository = Self { path: self.path, width: self.width, control: self.control };
+        Ok(Reviewed { repository, commit, tree })
+    }
+
+    /// Fuse the bare/format check with verification of one complete commit
+    /// and its tree. Invalid syntax never reaches Git's revision parser.
+    pub fn open_reviewed(path: &'a str, stop: Option<&'a AtomicBool>, oid: &str) -> Result<Reviewed<'a>, Error> {
+        if !matches!(oid.len(), 40 | 64) || !validate::oid(oid, oid.len()) {
+            return Self::open_with_stop(path, stop)?.review(oid);
+        }
+        let (repository, commit, tree) = Self::open_revisions(path, stop, oid, None)?;
+        Ok(Reviewed { repository, commit, tree })
+    }
+
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool, Error> {
+        let (left, right) = self.verify_pair(ancestor, descendant)?;
+        self.ancestor_pair(&left, &right)
+    }
+
+    pub(crate) fn ancestor_pair(&self, left: &str, right: &str) -> Result<bool, Error> {
+        let args = ["merge-base", "--is-ancestor", left, right];
+        match process::outcome(self.path, self.control, &args, 0)?.0 {
+            ExitStatus::Exited(0) => Ok(true),
+            ExitStatus::Exited(1) => Ok(false),
+            _ => Err(Error::Git),
+        }
+    }
+
+    /// A complete path summary accompanies even an oversized patch. Never
+    /// return a patch prefix that could be mistaken for an applicable change.
+    pub fn diff(&self, base: &str, head: &str, patch_bytes: usize) -> Result<Diff, Error> {
+        if patch_bytes > MAX_LIST_BYTES { return Err(Error::Limit); }
+        let (left, right) = self.verify_pair(base, head)?;
+        self.diff_verified(&left, &right, patch_bytes)
+    }
+
+    /// One comparison without a retained repository handle. Apply the same
+    /// path, storage format, commit identity and output limits as open + diff.
+    pub fn diff_at(path: &'a str, stop: Option<&'a AtomicBool>, base: &str, head: &str, patch_bytes: usize)
+        -> Result<Diff, Error> {
+        let (repo, left, right) = Self::open_diff_pair(path, stop, base, head, patch_bytes)?;
+        repo.diff_verified(&left, &right, patch_bytes)
+    }
+
+    /// Return only Git's patch bytes, without requesting or decoding numstat.
+    /// Discard the entire patch if it exceeds the caller's byte budget.
+    pub fn patch_at(path: &'a str, stop: Option<&'a AtomicBool>, base: &str, head: &str, patch_bytes: usize)
+        -> Result<Patch, Error> {
+        let (repo, left, right) = Self::open_diff_pair(path, stop, base, head, patch_bytes)?;
+        match repo.git(&[
+            "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+            "--ignore-submodules=none", "--patch", &left, &right, "--",
+        ], patch_bytes) {
+            Ok(data) => Ok(Patch::Complete(data)),
+            Err(Error::Truncated) => {
+                process::check_stop(stop)?;
+                Ok(Patch::Truncated)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn open_diff_pair(path: &'a str, stop: Option<&'a AtomicBool>, base: &str, head: &str, patch_bytes: usize)
+        -> Result<(Self, String, String), Error> {
+        // Never send unchecked revision syntax to Git. Ineligible pairs still
+        // observe open errors first and then the original left-to-right checks.
+        if patch_bytes > MAX_LIST_BYTES || !matches!(base.len(), 40 | 64)
+            || !validate::oid(base, base.len()) || !validate::oid(head, base.len()) {
+            let repo = Self::open_with_stop(path, stop)?;
+            if patch_bytes > MAX_LIST_BYTES { return Err(Error::Limit); }
+            let (left, right) = repo.verify_pair(base, head)?;
+            return Ok((repo, left, right));
+        }
+        Self::open_revisions(path, stop, base, Some(head))
+    }
+
+    // Both callers have checked the hex spelling and candidate width of
+    // every input. An absent second ID requests the first commit's tree.
+    fn open_revisions(path: &'a str, stop: Option<&'a AtomicBool>, base: &str, head: Option<&str>)
+        -> Result<(Self, String, String), Error> {
+        validate::directory(path)?;
+        let first = format!("{}^{{commit}}", base);
+        let second = match head {
+            Some(id) => format!("{}^{{commit}}", id),
+            None => format!("{}^{{tree}}", base),
+        };
+        let args = ["rev-parse", "--is-bare-repository", "--show-object-format",
+            "--revs-only", first.as_str(), second.as_str(), "--"];
+        let max_output = b"false\nsha256\n".len() + 2 * (64 + 1);
+        let control = process::Control::new(stop);
+        let data = match process::run(path, control, &args, max_output) {
+            Ok(data) => data,
+            Err(Error::Git) => {
+                // A failed resolution can suppress the repository preamble
+                // or an earlier tag. Recover the first error, never proceed.
+                Self::open_with_stop(path, stop)?.verify_commit(base)?;
+                return Err(Error::Git);
+            }
+            Err(error) => return Err(error),
+        };
+        let (width, ids) = if let Some(ids) = data.strip_prefix(b"true\nsha1\n") {
+            (40, ids)
+        } else if let Some(ids) = data.strip_prefix(b"true\nsha256\n") {
+            (64, ids)
+        } else if data.starts_with(b"false\nsha1\n") || data.starts_with(b"false\nsha256\n") {
+            return Err(Error::NotBare);
+        } else {
+            return Err(Error::InvalidData);
+        };
+        // A 40-digit argument can resolve as an abbreviation in SHA-256 storage.
+        if width != base.len() { return Err(Error::InvalidInput); }
+        let repo = Self { path, control, width };
+        let pair = pair_records(ids, width);
+        let (left, right) = match head {
+            Some(id) => repo.checked_pair(base, id, pair)?,
+            None => {
+                let (commit, tree) = pair?;
+                if !commit.as_bytes().eq_ignore_ascii_case(base.as_bytes()) { return Err(Error::InvalidInput); }
+                (commit, tree)
+            }
+        };
+        Ok((repo, left, right))
+    }
+
+    fn diff_verified(&self, left: &str, right: &str, patch_bytes: usize) -> Result<Diff, Error> {
+        // With renames disabled a numstat pathname is never empty. Its last
+        // NUL and Git's -z section separator delimit the opaque patch bytes.
+        let raw = match self.git(&[
+            "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+            "--ignore-submodules=none", "--numstat", "-z", "--patch", left, right, "--",
+        ], MAX_LIST_BYTES + 1 + patch_bytes) {
+            Ok(data) => data,
+            Err(Error::Truncated) => {
+                // A short combined capture cannot prove a complete summary.
+                // If the summary fits, the patch necessarily exceeded its cap.
+                let summary = self.git(&[
+                    "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+                    "--ignore-submodules=none", "--numstat", "-z", left, right, "--",
+                ], MAX_LIST_BYTES)?;
+                return Ok(Diff { changes: decode::changes(&summary)?, patch: Patch::Truncated });
+            }
+            Err(error) => return Err(error),
+        };
+        if raw.is_empty() { return Ok(Diff { changes: Vec::new(), patch: Patch::Complete(Vec::new()) }); }
+        let mut end = 1;
+        while end < raw.len() && (raw[end - 1] != 0 || raw[end] != 0) { end += 1; }
+        if end > MAX_LIST_BYTES { return Err(Error::Truncated); }
+        if end == raw.len() { return Err(Error::InvalidData); }
+        let changes = decode::changes(&raw[..end])?;
+        let bytes = &raw[end + 1..];
+        let patch = if bytes.len() > patch_bytes { Patch::Truncated } else { Patch::Complete(bytes.to_vec()) };
+        Ok(Diff { changes, patch })
+    }
+}

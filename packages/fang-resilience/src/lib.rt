@@ -3,11 +3,14 @@
 //! Optional bounded resilience policies. No transport, threads, sleeps, or
 //! default framework behavior. Each endpoint index is caller-defined.
 mod math;
+mod permit;
+pub use self::permit::{OwnedPermit, PermitPool};
 #[cfg(test)]
 mod tests;
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use crate::math::{Timer, allows_replay};
 
 pub const MAX_ENDPOINTS: usize = 64;
 pub const MAX_IN_FLIGHT: u32 = 1024;
@@ -164,15 +167,6 @@ struct Core {
 
 fn span(ms: u64) -> u64 { ms * NS_PER_MS }
 
-fn allows_replay(safety: Safety, health: Health, replay: Replay) -> bool {
-    if health != Health::Failure || safety == Safety::NeverReplay { return false; }
-    match replay {
-        Replay::TransientBeforeSend | Replay::DefinitiveRetryableReply => true,
-        Replay::AmbiguousTransport => safety == Safety::ReadOnlyIdempotent,
-        Replay::Permanent => false,
-    }
-}
-
 /// Equal jitter: positive delay in [ceil(cap/2), cap] with explicit caller entropy.
 /// The caller controls entropy; this is not a cryptographic random-number generator.
 fn delay_ns(config: RetryConfig, attempts: u32, entropy: u64) -> u64 {
@@ -224,15 +218,20 @@ impl Core {
     fn advance(&mut self, now: u64, admitting: bool) -> Result<(), Error> {
         self.observe(now)?;
         let Some(c) = self.config.circuit else { return Ok(()); };
-        match self.phase {
-            Phase::HalfOpen { until, .. } if now >= until => self.open(now, c),
-            Phase::Open { until } if admitting && now >= until => {
+        let action = match self.phase {
+            Phase::Closed => return Ok(()),
+            Phase::Open { until } => math::timer(now, until, false, admitting),
+            Phase::HalfOpen { until, .. } => math::timer(now, until, true, admitting),
+        };
+        match action {
+            Timer::Reopen => self.open(now, c),
+            Timer::Probe => {
                 let Some(end) = math::checked_deadline(now, span(c.probe_window_ms)) else { self.poison(); return Err(Error::Clock); };
                 self.bump()?;
                 self.phase = Phase::HalfOpen { until: end, successes: 0, probes: 0 };
                 Ok(())
             }
-            _ => Ok(()),
+            Timer::Hold => Ok(()),
         }
     }
 
@@ -396,6 +395,15 @@ impl PolicySet {
 
     pub fn endpoint(&self, index: usize) -> Option<&Endpoint> { self.endpoints.get(index) }
     pub fn len(&self) -> usize { self.endpoints.len() }
+
+    /// Visit each fixed endpoint once, in index order. Snapshot and unlock
+    /// before entering application code, including a reentrant exporter.
+    pub fn visit_metrics<F: FnMut(usize, Snapshot)>(&self, mut visit: F) {
+        for (index, endpoint) in self.endpoints.iter().enumerate() {
+            let sample = endpoint.snapshot();
+            visit(index, sample);
+        }
+    }
 }
 
 pub struct Endpoint { origin: Instant, state: Mutex<Core> }
@@ -515,11 +523,10 @@ impl AttemptPermit<'_, '_> {
             return Decision::Finished;
         }
         let delay = delay_ns(r, operation.attempts, entropy);
-        if delay >= math::remaining(now, operation.deadline) {
+        let Some(until) = math::retry_time(now, delay, operation.deadline) else {
             operation.finished = true;
             return Decision::Expired;
-        }
-        let Some(until) = math::checked_deadline(now, delay) else { core.poison(); operation.finished = true; return Decision::ClockFailed; };
+        };
         operation.not_before = until;
         Decision::RetryAfter(Duration::from_nanos(delay))
     }

@@ -22,6 +22,7 @@ mod hpack_table;
 mod json;
 mod json_bounds;
 mod json_record;
+mod json_scan;
 mod json_tree;
 mod mime;
 mod pool;
@@ -32,6 +33,7 @@ mod request_log;
 mod http2_fields;
 mod routing;
 mod server;
+mod sse;
 mod stream;
 mod suspend;
 #[cfg(test)]
@@ -50,19 +52,25 @@ pub use crate::http2_server::{Http2Config, Http2Server};
 pub use crate::http2_session::Http2Context;
 pub use crate::mime::mime_type_for_name;
 pub use crate::input_error::{InputError, InputErrorKind, InputErrors};
-pub use crate::json::{quote_json_string, quote_json_string_with_limits, JsonError, JsonFieldError, JsonIntegerError, JsonLimits, JsonText};
-pub use crate::json_record::{JsonArray, JsonBuffer, JsonObject, JsonRecordError, JsonWriter};
-pub use crate::json_tree::{JsonTree, JsonValue};
+pub use crate::json::{quote_json_string, quote_json_string_with_limits, JsonError, JsonFieldError, JsonIntegerError, JsonLimits, JsonStringRef, JsonText};
+pub use crate::json_record::{JsonArray, JsonBuffer, JsonObject, JsonQuoted, JsonRecordError, JsonWriter};
+pub use crate::json_tree::{JsonIndexError, JsonTree, JsonValue};
 pub use crate::pool::completion::CompletionSender;
+pub use crate::protocol::{BinaryHeaders, CompletionChallenge};
+pub use crate::pool::ready::{run_ready_http1, BinaryAdmission, BinaryProgress, BinaryReply, BinarySignal, BinaryStream,
+    ReadyHttpConfig, ReadyHttpTransport, ReadyStep};
+pub use crate::protocol::ByteRange;
+pub use crate::protocol::{MultipartEvent, MultipartStream, MultipartStreamError};
 pub use crate::protocol::{Interruption, MultipartError, MultipartLimits, MultipartPart, QueryIntegerError, Redirect,
     Request, Response, Status, StatusCode};
 pub use crate::readiness::Shutdown;
 pub use crate::referrer_policy::ReferrerPolicy;
+pub use crate::sse::{EventError, EventId, EventLimits, EventSender, ReadyEvents};
 pub use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute};
 pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware, ErrorClass, ErrorHandlers,
     ErrorPolicy, MissPolicy, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
 pub use crate::server::{AdaptiveConfig, CompletionConfig, ConcurrentConfig, Server, ServerConfig};
-pub use crate::stream::StreamWriter;
+pub use crate::stream::{StreamOptions, StreamWriter};
 pub use crate::text_input::{TextValue, TextValues};
 pub use crate::websocket::{WebSocketError, WebSocketEvent, WebSocketMessage, WebSocketWriter};
 pub use crate::trusted_proxies::TrustedProxies;
@@ -493,7 +501,7 @@ fn special_wire<F: Fn() -> bool>(version: protocol::Version, request: &protocol:
     if !is_head && matches!(version, protocol::Version::V10) {
         return Some(Wire::Buffered(protocol::application_error(version, ApplicationError::Internal, false)?, next));
     }
-    let head = protocol::stream_head(version, &response, is_head);
+    let head = protocol::stream_head(version, &response, is_head, producer.options().content_length);
     Some(Wire::Stream(head, is_head, producer))
 }
 

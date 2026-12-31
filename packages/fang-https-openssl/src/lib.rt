@@ -1,10 +1,11 @@
 #![dialect(Rust)]
 
 //! Optional HTTPS listener with HTTP/1 streaming and bounded reuse. The
-//! native Fang parser and router remain independent of OpenSSL. Serving is synchronous.
+//! native Fang parser and router remain independent of OpenSSL.
 
 mod ffi;
 mod handshake;
+mod ready;
 
 use fang::{serve_streaming_http1_repeated, BufferedHttpTransport, Router, ServerConfig, Shutdown};
 use std::io;

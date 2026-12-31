@@ -1,0 +1,66 @@
+//! Optional single-attempt TLS operations. Synchronous entries still require
+//! positive timeouts. Zero selects one attempt through the same eight imports.
+use super::{failure, ffi, HttpsServer, Session};
+use fang::{run_ready_http1, CompletionConfig, ReadyHttpConfig, ReadyHttpTransport, ReadyStep, Router};
+use std::io;
+use std::net::TcpStream;
+use std::sync::atomic::AtomicBool;
+
+fn step(result: i32) -> io::Result<ReadyStep> {
+    match result {
+        -6 => Ok(ReadyStep::Read),
+        -7 => Ok(ReadyStep::Write),
+        n if n >= 0 => Ok(ReadyStep::Complete(n as usize)),
+        _ => Err(failure(result)),
+    }
+}
+
+impl ReadyHttpTransport for Session {
+    fn socket(&self) -> &TcpStream { self.stream.as_ref().expect("owned TLS socket") }
+
+    fn try_handshake(&mut self) -> io::Result<ReadyStep> {
+        step(ffi::fang_https_handshake(self.handle, 0))
+    }
+
+    fn try_read(&mut self, data: &mut [u8]) -> io::Result<ReadyStep> {
+        step(ffi::fang_https_read(self.handle, data, 0))
+    }
+
+    fn try_write(&mut self, data: &[u8]) -> io::Result<ReadyStep> {
+        step(ffi::fang_https_write(self.handle, data, 0))
+    }
+
+    fn try_shutdown(&mut self) -> io::Result<ReadyStep> {
+        step(ffi::fang_https_shutdown(self.handle, 0))
+    }
+}
+
+impl HttpsServer {
+    /// Exclusively own this listener until stopped. Preserves its connection,
+    /// handshake and request limits. Completion handlers may hand off their
+    /// sender but must never wait for the result on this I/O owner.
+    /// Calling a synchronous serving entry while active returns WouldBlock.
+    pub fn run_ready(&self, router: &Router, stop: &AtomicBool, completion: Option<CompletionConfig>) -> io::Result<()> {
+        {
+            let mut active = self.active.lock().map_err(|_| io::ErrorKind::Other)?;
+            if *active != 0 { return Err(io::ErrorKind::WouldBlock.into()); }
+            *active = self.capacity;
+        }
+        let limits = ReadyHttpConfig { connections: self.capacity, max_requests: self.max_requests,
+            handshake_timeout: self.handshake_timeout, completion };
+        let result = run_ready_http1(&self.listener, router, stop, &self.config, limits, |socket| {
+            let context = self.context.lock().map_err(|_| io::ErrorKind::Other)?;
+            Session::new(&context, socket)
+        });
+        *self.active.lock().map_err(|_| io::ErrorKind::Other)? = 0;
+        result
+    }
+}
+
+#[test]
+fn same_direction_and_cross_direction_retries_are_pending() {
+    assert!(matches!(step(-6), Ok(ReadyStep::Read)));
+    assert!(matches!(step(-7), Ok(ReadyStep::Write)));
+    assert!(matches!(step(17), Ok(ReadyStep::Complete(17))));
+    assert!(step(-2).is_err());
+}

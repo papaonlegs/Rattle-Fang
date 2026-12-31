@@ -53,6 +53,8 @@ jobs:
             python3 --version
             sha256sum benchmarks/sync/{*.rt,*.py,*.bazel,.bazelversion}
           } > "$RUNNER_TEMP/sync-results/inputs.txt"
+      - name: Validate RSS phase protocol and accounting fixtures
+        run: python3 -I -m unittest discover -s benchmarks/sync -p test_rss_profile.py
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -115,6 +117,71 @@ jobs:
             --reference "$RUNNER_TEMP/reference-counted" --allocations-only > "$OUT/allocations.jsonl"
           python3 -I benchmarks/sync/report.py "$OUT/allocations.jsonl" 1 > "$OUT/allocations.md"
           cat "$OUT/allocations.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build historical timing and phase-aware RSS controls
+        run: |
+          set -euo pipefail
+          historical_reference=1238583eeed30c2ae093c7732e5d2ca69d7aca5f
+          historical_candidate=805eed14464667bfd80762b658ee3e4714a4aab6
+          for arm in reference candidate; do
+            if [[ "$arm" == reference ]]; then rev="$historical_reference"; else rev="$historical_candidate"; fi
+            git cat-file -e "$rev^{commit}"
+            root="$RUNNER_TEMP/rss-$arm-source"
+            work="$RUNNER_TEMP/rss-$arm-harness"
+            git worktree add --detach "$root" "$rev"
+            test "$(git -C "$root" rev-parse HEAD)" = "$rev"
+            mkdir "$work"
+            cp benchmarks/sync/{*.rt,*.bazel,.bazelversion} "$work/"
+            # Use the original bounded timing harness source, not a phase-aware
+            # substitute, for the historical ordinary peak comparison.
+            for file in main.rt driver.rt legacy.rt optimized.rt MODULE.bazel .bazelversion; do
+              git show "$historical_candidate:benchmarks/sync/$file" > "$work/$file"
+            done
+            if [[ "$arm" == reference ]]; then
+              cp "$work/legacy.rt" "$work/optimized.rt"
+              cp "$work/json_legacy.rt" "$work/json_optimized.rt"
+              cp "$work/postgres_legacy.rt" "$work/postgres_optimized.rt"
+              cp "$work/rss_legacy_http.rt" "$work/rss_optimized_http.rt"
+            fi
+            (
+              cd "$work"
+              echo "Historical $arm $rev" >> "$OUT/rss-inputs.txt"
+              printf 'Source tree %s\n' "$(git -C "$root" rev-parse HEAD^{tree})" >> "$OUT/rss-inputs.txt"
+              echo "Rattle $RATTLE_COMMIT" >> "$OUT/rss-inputs.txt"
+              sha256sum *.rt *.bazel .bazelversion >> "$OUT/rss-inputs.txt"
+              test "$(bazel --version)" = "bazel 9.3.1"
+              bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+                --override_module="fang=$root" --override_module="fang_postgres=$root/packages/fang-postgres" \
+                --disk_cache="$HOME/.cache/rattle-proofs" --sandbox_default_allow_network=false \
+                //:sync_profile //:sync_rss_combined //:sync_rss_json //:sync_rss_postgres \
+                2>&1 | tee "$OUT/rss-$arm-build.log"
+              for target in sync_profile sync_rss_combined sync_rss_json sync_rss_postgres; do
+                path="$RUNNER_TEMP/rss-$arm-$target"
+                cp "bazel-bin/$target" "$path"
+                sha256sum "$path" >> "$OUT/rss-inputs.txt"
+                stat --format='%n %s bytes' "$path" >> "$OUT/rss-inputs.txt"
+              done
+            )
+          done
+      - name: Reproduce historical ordinary peak and compare stopped phase snapshots
+        run: |
+          set -euo pipefail
+          python3 -I benchmarks/sync/measure.py "$RUNNER_TEMP/rss-candidate-sync_profile" \
+            --reference "$RUNNER_TEMP/rss-reference-sync_profile" --case json --case prepared --case batch \
+            --pairs 6 --operations 512 > "$OUT/rss-historical-timing.jsonl"
+          python3 -I benchmarks/sync/report.py "$OUT/rss-historical-timing.jsonl" 6 > "$OUT/rss-historical-timing.md"
+          cat "$OUT/rss-historical-timing.md" >> "$GITHUB_STEP_SUMMARY"
+          python3 -I benchmarks/sync/rss_profile.py measure \
+            --reference-combined "$RUNNER_TEMP/rss-reference-sync_rss_combined" \
+            --candidate-combined "$RUNNER_TEMP/rss-candidate-sync_rss_combined" \
+            --reference-json "$RUNNER_TEMP/rss-reference-sync_rss_json" \
+            --candidate-json "$RUNNER_TEMP/rss-candidate-sync_rss_json" \
+            --reference-postgres "$RUNNER_TEMP/rss-reference-sync_rss_postgres" \
+            --candidate-postgres "$RUNNER_TEMP/rss-candidate-sync_rss_postgres" \
+            --operations 512 > "$OUT/rss-phases.jsonl"
+          python3 -I benchmarks/sync/rss_profile.py report "$OUT/rss-phases.jsonl" > "$OUT/rss-phases.md"
+          # The full 5-phase × 6-arm report can be large. Keep it with the
+          # raw samples and provenance in the existing workflow artifact.
+          printf '\nHistorical RSS attribution: see rss-phases.md, rss-phases.jsonl and rss-inputs.txt in the artifact.\n' >> "$GITHUB_STEP_SUMMARY"
       - name: Remove disposable service
         if: always()
         run: docker rm -f sync-pg || true

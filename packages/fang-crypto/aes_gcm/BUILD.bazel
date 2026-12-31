@@ -1,0 +1,29 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "provider",
+    srcs = ["provider.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    deps = ["@fang_openssl_backend//:openssl"],
+)
+
+rattle_library(
+    name = "fang_aes_gcm",
+    deps = ["@fang_tls_openssl//:fang_tls_openssl", "@rattle//library/std"],
+    cc_deps = [":provider"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "aes_gcm_test",
+    crate = ":fang_aes_gcm",
+    cc_deps = [],
+    axioms = [
+        "fang_aes_gcm::ffi::fang_aead_encrypt",
+        "fang_aes_gcm::ffi::fang_aead_decrypt",
+        "fang_tls_openssl::ffi::*",
+    ],
+    foreign_stack = 524288,
+    fallback = False,
+)

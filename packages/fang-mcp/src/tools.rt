@@ -1,0 +1,352 @@
+#![dialect(Rust)]
+
+//! Tools-only profile for stateless clients using the 2025 wire versions.
+use super::{Budget, Entry, Kind, Permit, wire};
+use fang::{ApplicationError as Error, Cors, JsonError, JsonIndexError, JsonLimits,
+    JsonValue, Request, Response, Status, quote_json_string, quote_json_string_with_limits};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::time::{Duration, Instant};
+
+type Reply = Result<Response, Error>;
+
+/// Stable application identifiers. Never put a bearer token in these fields.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Grant {
+    pub viewer: u64,
+    pub credential: u64,
+}
+
+pub enum Type { Text, Integer(i64) }
+
+pub struct Field {
+    pub name: &'static str,
+    pub kind: Type,
+    pub required: bool,
+}
+
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub fields: &'static [Field],
+    pub read_only: bool,
+}
+
+/// Public instructions for a fixed action which is never advertised or called.
+pub struct Manual {
+    pub name: &'static str,
+    pub guidance: &'static str,
+}
+
+pub struct Profile {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub instructions: &'static str,
+    pub tools: &'static [Tool],
+    pub manual: &'static [Manual],
+    pub origin: &'static str,
+    pub concurrency: usize,
+    pub timeout: Duration,
+    pub value_bytes: usize,
+    pub response_bytes: usize,
+}
+
+enum Value { Text(String), Integer(i64) }
+
+/// Only declared, present fields. No conversions between strings and numbers.
+pub struct Arguments(Vec<(&'static str, Value)>);
+
+impl Arguments {
+    pub fn text(&self, name: &str) -> Option<&str> {
+        for (key, value) in &self.0 {
+            if *key == name {
+                if let Value::Text(text) = value { return Some(text.as_str()); }
+            }
+        }
+        None
+    }
+
+    pub fn integer(&self, name: &str) -> Option<i64> {
+        for (key, value) in &self.0 {
+            if *key == name {
+                if let Value::Integer(n) = value { return Some(*n); }
+            }
+        }
+        None
+    }
+}
+
+pub enum Failure { Public(String), Internal }
+
+pub trait Application {
+    fn verify(&self, request: &Request) -> Option<Grant>;
+    fn allows(&self, grant: Grant, tool: &Tool) -> bool;
+    /// Called once at most. Check live access before mutations and respect the budget.
+    fn invoke(&self, grant: Grant, tool: &Tool, args: &Arguments,
+        budget: &Budget<'_>) -> Result<String, Failure>;
+}
+
+pub struct Server<A> {
+    app: A,
+    profile: Profile,
+    limits: JsonLimits,
+    active: AtomicUsize,
+    descriptions: Vec<String>,
+}
+
+fn valid_name(name: &'static str) -> bool {
+    Entry { kind: Kind::Tool, key: name, description: "", input: false }.valid()
+}
+
+fn quoted(value: &str) -> Option<String> {
+    String::from_utf8(quote_json_string(value.as_bytes()).ok()?).ok()
+}
+
+fn describe(tool: &Tool) -> Option<String> {
+    if !valid_name(tool.name) || tool.description.len() > 1024 || tool.fields.len() > 32 {
+        return None;
+    }
+    let mut properties = String::new();
+    let mut required = String::new();
+    for (i, field) in tool.fields.iter().enumerate() {
+        if !valid_name(field.name) || tool.fields[..i].iter().any(|f| f.name == field.name) {
+            return None;
+        }
+        if i > 0 { properties.push(','); }
+        let name = quoted(field.name)?;
+        properties.push_str(&name);
+        properties.push(':');
+        match field.kind {
+            Type::Text => properties.push_str(r#"{"type":"string"}"#),
+            Type::Integer(min) => properties.push_str(&format!(r#"{{"type":"integer","minimum":{}}}"#, min)),
+        }
+        if field.required {
+            if !required.is_empty() { required.push(','); }
+            required.push_str(&name);
+        }
+    }
+    let schema = format!(r#"{{"type":"object","properties":{{{}}},"required":[{}],"additionalProperties":false}}"#,
+        properties, required);
+    Some(format!(r#"{{"name":{},"description":{},"inputSchema":{},"annotations":{{"readOnlyHint":{}}}}}"#,
+        quoted(tool.name)?, quoted(tool.description)?, schema, tool.read_only))
+}
+
+fn decode(value: JsonValue<'_>, limit: usize) -> Result<String, Error> {
+    let bytes = value.string().map_err(|_| Error::BadRequest)?;
+    if bytes.len() > limit { return Err(Error::BadRequest); }
+    String::from_utf8(bytes).map_err(|_| Error::BadRequest)
+}
+
+fn text(value: JsonValue<'_>, name: &str, limit: usize) -> Result<String, Error> {
+    decode(value.field(name).map_err(|_| Error::BadRequest)?, limit)
+}
+
+fn arguments(tool: &Tool, supplied: Option<JsonValue<'_>>, limit: usize) -> Option<Arguments> {
+    let mut args = Vec::new();
+    let Some(input) = supplied else {
+        if tool.fields.iter().any(|f| f.required) { return None; }
+        return Some(Arguments(args));
+    };
+    let count = input.member_count().ok()?;
+    if count > tool.fields.len() { return None; }
+    for field in tool.fields {
+        let Some(value) = input.optional(field.name).ok()? else {
+            if field.required { return None; }
+            continue;
+        };
+        let checked = match field.kind {
+            Type::Text => Value::Text(decode(value, limit).ok()?),
+            Type::Integer(min) => {
+                let n = value.integer().ok()?;
+                if n < min { return None; }
+                Value::Integer(n)
+            }
+        };
+        args.push((field.name, checked));
+    }
+    if count != args.len() { return None; }
+    Some(Arguments(args))
+}
+
+fn cached_off(mut response: Response) -> Reply {
+    response.add_header(b"Cache-Control", b"private, no-store").map_err(|_| Error::Internal)?;
+    Ok(response)
+}
+
+fn compatible(version: &[u8]) -> bool {
+    version == b"2025-11-25" || version == b"2025-06-18" || version == b"2025-03-26"
+}
+
+impl<A: Application> Server<A> {
+    /// Prepare the descriptors once without any account or grant data.
+    pub fn new(app: A, profile: Profile) -> Option<Self> {
+        if profile.tools.len() > 64 || profile.manual.len() > 64 ||
+            profile.name.is_empty() || profile.name.len() > 256 || profile.version.is_empty() ||
+            profile.version.len() > 64 || profile.instructions.len() > 4096 ||
+            profile.concurrency == 0 || profile.concurrency > 256 ||
+            profile.timeout.is_zero() || profile.timeout > Duration::from_secs(60) ||
+            profile.value_bytes == 0 || profile.value_bytes > 65536 ||
+            profile.response_bytes < 1024 || profile.response_bytes > 1048576 { return None; }
+        if !profile.origin.is_empty() && (!profile.origin.starts_with("https://") ||
+            Cors::new().allow_origin(profile.origin.as_bytes()).is_err()) { return None; }
+        let limits = JsonLimits::new(profile.response_bytes)?;
+        let mut descriptions = Vec::new();
+        let mut bytes = 0;
+        for (i, tool) in profile.tools.iter().enumerate() {
+            if profile.tools[..i].iter().any(|prev| prev.name == tool.name) { return None; }
+            let row = describe(tool)?;
+            bytes += row.len() + 1;
+            if bytes > profile.response_bytes { return None; }
+            descriptions.push(row);
+        }
+        for (i, hint) in profile.manual.iter().enumerate() {
+            if !valid_name(hint.name) || hint.guidance.is_empty() || hint.guidance.len() > 2048 ||
+                profile.manual[..i].iter().any(|prev| prev.name == hint.name) ||
+                profile.tools.iter().any(|tool| tool.name == hint.name) { return None; }
+        }
+        Some(Self { app, profile, limits, active: AtomicUsize::new(0), descriptions })
+    }
+
+    pub fn post(&self, request: &Request, cancel: &AtomicBool) -> Reply {
+        let response = match self.handle(request, cancel) {
+            Err(Error::BadRequest) => wire::empty(Status::BadRequest)?,
+            Err(Error::Forbidden) => wire::empty(Status::Forbidden)?,
+            other => other?,
+        };
+        cached_off(response)
+    }
+
+    fn handle(&self, req: &Request, cancel: &AtomicBool) -> Reply {
+        if let Some(origin) = req.unique_header(b"Origin").map_err(|_| Error::Forbidden)? {
+            if self.profile.origin.is_empty() || origin != self.profile.origin.as_bytes() {
+                return Err(Error::Forbidden);
+            }
+        }
+        if req.method() != b"POST" || req.raw_query().is_some() ||
+            req.unique_header(b"Authorization").is_err() { return Err(Error::BadRequest); }
+        let Some(_permit) = Permit::enter(&self.active, self.profile.concurrency) else {
+            return wire::empty(Status::TooManyRequests);
+        };
+        let Ok(started) = Instant::try_now() else { return wire::empty(Status::ServiceUnavailable); };
+        let budget = Budget { request: req, started, timeout: self.profile.timeout, cancelled: cancel };
+        if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+        let Some(grant) = self.app.verify(req) else { return wire::challenge(); };
+        if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+        let mut disclosed = Vec::new();
+        let reply = self.dispatch(req, grant, &budget, &mut disclosed);
+        if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+        if self.app.verify(req) != Some(grant) { return wire::challenge(); }
+        for index in disclosed {
+            if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+            if !self.app.allows(grant, &self.profile.tools[index]) { return Err(Error::Forbidden); }
+        }
+        if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+        reply
+    }
+
+    fn send(&self, id: &str, member: &str) -> Reply {
+        let mut body = format!(r#"{{"jsonrpc":"2.0","id":{},"#, id);
+        // Include the RPC envelope and escape expansion. Never truncate a value.
+        if body.len() + member.len() + 1 > self.limits.max_bytes() {
+            body.push_str(r#""error":{"code":-32603,"message":"Response too large. Check state before retrying."}"#);
+        } else {
+            body.push_str(member);
+        }
+        body.push('}');
+        Response::json_with_limits(Status::Ok, body.into_bytes(), self.limits).map_err(|_| Error::Internal)
+    }
+
+    fn content(&self, id: &str, value: &str, failed: bool) -> Reply {
+        let fallback = r#""result":{"isError":true,"content":[{"type":"text","text":"Tool execution failed. Check state before retrying."}]}"#;
+        let Ok(bytes) = quote_json_string_with_limits(value.as_bytes(), self.limits) else {
+            return self.send(id, fallback);
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|_| Error::Internal)?;
+        let member = format!(r#""result":{{"isError":{},"content":[{{"type":"text","text":{}}}]}}"#, failed, text);
+        if member.len() + id.len() + 24 > self.limits.max_bytes() { return self.send(id, fallback); }
+        self.send(id, &member)
+    }
+
+    fn dispatch(&self, req: &Request, grant: Grant, budget: &Budget<'_>, disclosed: &mut Vec<usize>) -> Reply {
+        let version = req.unique_header(b"MCP-Protocol-Version").map_err(|_| Error::BadRequest)?;
+        if let Some(header) = version {
+            if !compatible(header) { return Err(Error::BadRequest); }
+        }
+        let doc = match req.indexed_json(JsonLimits::standard()) {
+            Ok(doc) => doc,
+            Err(JsonIndexError::Document(JsonError::MediaType)) => return wire::empty(Status::UnsupportedMediaType),
+            Err(_) => return Err(Error::BadRequest),
+        };
+        let request = doc.root();
+        if text(request, "jsonrpc", 8)? != "2.0" ||
+            request.optional("result").map_err(|_| Error::BadRequest)?.is_some() ||
+            request.optional("error").map_err(|_| Error::BadRequest)?.is_some() {
+            return Err(Error::BadRequest);
+        }
+        let method = text(request, "method", 64)?;
+        let params = request.optional("params").map_err(|_| Error::BadRequest)?;
+        if let Some(p) = params { p.member_count().map_err(|_| Error::BadRequest)?; }
+        let Some(id) = request.optional("id").map_err(|_| Error::BadRequest)? else {
+            if method == "notifications/initialized" { return wire::empty(Status::Accepted); }
+            return Err(Error::BadRequest);
+        };
+        let raw_id = id.text();
+        if raw_id.as_bytes().len() > 512 || (id.integer().is_err() && id.string().is_err()) {
+            return Err(Error::BadRequest);
+        }
+        let id = std::str::from_utf8(raw_id.as_bytes()).map_err(|_| Error::BadRequest)?;
+        match method.as_str() {
+            "initialize" => {
+                let p = params.ok_or(Error::BadRequest)?;
+                let wanted = text(p, "protocolVersion", 32)?;
+                let selected = if compatible(wanted.as_bytes()) { wanted.as_str() } else { "2025-11-25" };
+                let info = p.field("clientInfo").map_err(|_| Error::BadRequest)?;
+                text(info, "name", 256)?;
+                text(info, "version", 64)?;
+                p.field("capabilities").and_then(|v| v.member_count()).map_err(|_| Error::BadRequest)?;
+                self.send(id, &format!(r#""result":{{"protocolVersion":"{}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":{},"version":{}}},"instructions":{}}}"#,
+                    selected, quoted(self.profile.name).ok_or(Error::Internal)?,
+                    quoted(self.profile.version).ok_or(Error::Internal)?,
+                    quoted(self.profile.instructions).ok_or(Error::Internal)?))
+            }
+            "ping" => self.send(id, r#""result":{}"#),
+            "tools/list" => {
+                let mut member = String::from(r#""result":{"tools":["#);
+                for (i, tool) in self.profile.tools.iter().enumerate() {
+                    if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+                    if self.app.allows(grant, tool) {
+                        if !disclosed.is_empty() { member.push(','); }
+                        member.push_str(&self.descriptions[i]);
+                        disclosed.push(i);
+                    }
+                }
+                member.push_str("]}");
+                self.send(id, &member)
+            }
+            "tools/call" => self.call(grant, id, params.ok_or(Error::BadRequest)?, budget, disclosed),
+            _ => self.send(id, r#""error":{"code":-32601,"message":"Method not found"}"#),
+        }
+    }
+
+    fn call(&self, grant: Grant, id: &str, params: JsonValue<'_>, budget: &Budget<'_>,
+        disclosed: &mut Vec<usize>) -> Reply {
+        let key = text(params, "name", 128)?;
+        let supplied = params.optional("arguments").map_err(|_| Error::BadRequest)?;
+        let unavailable = "Unavailable. Use a listed tool or ask the user to perform the action manually.";
+        let Some(index) = self.profile.tools.iter().position(|tool| tool.name == key) else {
+            let hint = self.profile.manual.iter().find(|h| h.name == key);
+            return self.content(id, hint.map(|h| h.guidance).unwrap_or(unavailable), true);
+        };
+        let tool = &self.profile.tools[index];
+        if !self.app.allows(grant, tool) { return self.content(id, unavailable, true); }
+        disclosed.push(index);
+        let Some(args) = arguments(tool, supplied, self.profile.value_bytes) else {
+            return self.content(id, "Invalid tool arguments", true);
+        };
+        if budget.stopped() { return wire::empty(Status::ServiceUnavailable); }
+        match self.app.invoke(grant, tool, &args, budget) {
+            Ok(value) => self.content(id, &value, false),
+            Err(Failure::Public(message)) if message.len() <= 2048 => self.content(id, &message, true),
+            _ => self.content(id, "Tool execution failed. Check state before retrying.", true),
+        }
+    }
+}

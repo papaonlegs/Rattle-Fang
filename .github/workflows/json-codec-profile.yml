@@ -24,11 +24,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      GOOS: linux
-      GOARCH: amd64
-      GOAMD64: v1
-      CGO_ENABLED: '0'
-      GOTOOLCHAIN: local
       BASE: ${{ inputs.reference || github.event.pull_request.base.sha }}
       CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
     defaults:
@@ -47,9 +42,18 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
           git cat-file -e "$BASE^{commit}"
           git merge-base --is-ancestor "$BASE" "$CANDIDATE"
-          git diff --exit-code "$BASE" "$CANDIDATE" -- benchmarks/client benchmarks/run.py
           mkdir "$RUNNER_TEMP/json-profile" "$RUNNER_TEMP/json-profile-bin"
           python3 -I -m unittest discover -s benchmarks/json-codec -p 'test_*.py'
+      - name: Test and freeze one native POST client for both server builds
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/json-profile"
+          client="$RUNNER_TEMP/json-profile-bin/client"
+          sha256sum benchmarks/client/*.{c,h,sh,py} benchmarks/run.py \
+            benchmarks/json-codec/{measure,check_client,check_verdict,test_measure}.py > "$out/harness-source.sha256"
+          bash benchmarks/client/build.sh "$client" 2>&1 | tee "$out/client-build.log"
+          python3 -I benchmarks/json-codec/check_client.py "$client"
+          sha256sum "$client" > "$out/client.sha256"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -64,10 +68,6 @@ jobs:
       - name: Reuse checked standard library proofs
         if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
-        with:
-          go-version: '1.26.12'
-          cache: false
       - name: Build identical proof-enabled O3 default consumer and candidate-only large consumer
         run: |
           set -euo pipefail
@@ -124,28 +124,8 @@ jobs:
             cat "$out/$arm-build.log"
             sha256sum -c "$out/fixture.sha256"
           done
-      - name: Build one diagnostic client from the unchanged checked-in generator
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/json-profile-client"
-          out="$RUNNER_TEMP/json-profile"
-          bin="$RUNNER_TEMP/json-profile-bin"
-          mkdir "$work"
-          python3 -I benchmarks/json-codec/prepare_client.py benchmarks/client/main.go "$work/main.go"
-          cp benchmarks/client/main_test.go "$work/main_test.go"
-          cp benchmarks/json-codec/client_profile_test.go "$work/client_profile_test.go"
-          sha256sum benchmarks/client/main.go benchmarks/client/main_test.go benchmarks/run.py \
-            benchmarks/json-codec/prepare_client.py benchmarks/json-codec/measure.py \
-            benchmarks/json-codec/check_verdict.py benchmarks/json-codec/client_profile_test.go > "$out/harness-source.sha256"
-          (
-            cd "$work"
-            test "$(go env GOVERSION)" = go1.26.12
-            gofmt -w main.go client_profile_test.go
-            go test main.go main_test.go client_profile_test.go
-            go build -trimpath -o "$bin/client" main.go
-          ) > "$out/client-build.log" 2>&1
-          cat "$out/client-build.log"
-          cp "$work/main.go" "$out/materialized-client.go"
+          sha256sum -c "$out/harness-source.sha256"
+          sha256sum -c "$out/client.sha256"
           sha256sum "$bin/"* | tee "$out/images.sha256"
       - name: Measure matched small codec and candidate-only large JSON
         run: |

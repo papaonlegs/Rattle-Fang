@@ -1,6 +1,122 @@
 #![dialect(Rust)]
 
 use super::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+
+fn require_transfer<T: Send + Sync + 'static>(item: T) -> T { item }
+
+fn handoff(slot: &mut Option<OwnedPermit>, permit: OwnedPermit) -> Result<(), OwnedPermit> {
+    if slot.is_some() { return Err(permit); }
+    *slot = Some(permit);
+    Ok(())
+}
+
+#[test]
+fn shared_pools_refuse_without_spending_another_routes_budget() {
+    assert!(PermitPool::new(0).is_none());
+    if usize::MAX > u32::MAX as usize {
+        assert!(PermitPool::new((u32::MAX as u64 + 1) as usize).is_none());
+    }
+    assert_eq!(PermitPool::new(u32::MAX as usize).unwrap().capacity(), u32::MAX as usize);
+    let git = PermitPool::new(1).unwrap();
+    let archives = git.clone();
+    let files = PermitPool::new(1).unwrap();
+    let transfer = require_transfer(git.try_acquire().unwrap());
+    drop(git);
+    let mut slot = None;
+    assert!(handoff(&mut slot, files.try_acquire().unwrap()).is_ok());
+    assert_eq!(archives.active(), 1);
+    assert!(archives.try_acquire().is_none());
+    // The full destination returns the incoming owner. Neither slot was lost.
+    let rejected = handoff(&mut slot, transfer);
+    assert!(rejected.is_err());
+    assert_eq!(files.active(), 1);
+    drop(slot);
+    assert_eq!(files.active(), 0);
+    assert_eq!(archives.active(), 1);
+    assert!(archives.try_acquire().is_none());
+    drop(rejected);
+    assert_eq!(archives.active(), 0);
+    // Destroying the last issuing handle cannot invalidate an outstanding permit.
+    let last = archives.try_acquire().unwrap();
+    drop(archives);
+    drop(last);
+}
+
+fn await_count(value: &AtomicUsize, expected: usize) {
+    let start = Instant::now();
+    while value.load(Ordering::Acquire) != expected {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn concurrent_owners_hold_the_limit_until_physical_cleanup() {
+    const CLIENTS: usize = 12;
+    let pool = PermitPool::new(3).unwrap();
+    for _ in 0..3 {
+        let ready = AtomicUsize::new(0);
+        let acquired = AtomicUsize::new(0);
+        let completed = AtomicUsize::new(0);
+        let release = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..CLIENTS {
+                workers.push(scope.spawn(|| {
+                    ready.fetch_add(1, Ordering::AcqRel);
+                    await_count(&ready, CLIENTS);
+                    let permit = pool.try_acquire();
+                    if permit.is_some() { acquired.fetch_add(1, Ordering::AcqRel); }
+                    completed.fetch_add(1, Ordering::AcqRel);
+                    await_count(&release, 1);
+                    drop(permit);
+                }));
+            }
+            await_count(&completed, CLIENTS);
+            assert_eq!(acquired.load(Ordering::Acquire), pool.capacity());
+            assert_eq!(pool.active(), pool.capacity());
+            assert!(pool.try_acquire().is_none());
+            release.store(1, Ordering::Release);
+            for worker in workers { worker.join().unwrap(); }
+        });
+        assert_eq!(pool.active(), 0);
+    }
+}
+
+#[test]
+fn cancellation_is_distinct_from_releasing_a_handed_off_charge() {
+    let pool = PermitPool::new(1).unwrap();
+    let cancel = AtomicBool::new(false);
+    let cleaning = AtomicUsize::new(0);
+    let release = AtomicUsize::new(0);
+    let permit = pool.try_acquire().unwrap();
+    thread::scope(|scope| {
+        let signal = &cancel;
+        let started = &cleaning;
+        let finish = &release;
+        let worker = scope.spawn(move || {
+            let start = Instant::now();
+            while !signal.load(Ordering::Acquire) {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                thread::yield_now();
+            }
+            started.store(1, Ordering::Release);
+            await_count(finish, 1);
+            drop(permit);
+        });
+        cancel.store(true, Ordering::Release);
+        await_count(&cleaning, 1);
+        assert_eq!(pool.active(), 1);
+        assert!(pool.try_acquire().is_none());
+        release.store(1, Ordering::Release);
+        worker.join().unwrap();
+    });
+    assert_eq!(pool.active(), 0);
+    assert!(pool.try_acquire().is_some());
+    assert_eq!(pool.active(), 0);
+}
 
 fn configured() -> Config {
     Config {
@@ -213,4 +329,68 @@ fn epoch_overflow_fails_closed_after_physical_release() {
     assert!(core.snapshot().clock_failed);
     assert_eq!(core.snapshot().in_flight, 0);
     assert!(matches!(core.admit(2, false), Err(Error::Clock)));
+}
+
+#[test]
+fn timers_and_retry_windows_are_strict_at_the_boundary() {
+    for now in [9u64, 10, 11, u64::MAX] {
+        assert!(matches!(math::timer(now, 10, false, false), Timer::Hold));
+        assert_eq!(matches!(math::timer(now, 10, false, true), Timer::Probe), now >= 10);
+        for admitting in [true, false] {
+            assert_eq!(matches!(math::timer(now, 10, true, admitting), Timer::Reopen), now >= 10);
+        }
+    }
+    assert_eq!(math::retry_time(5, 4, 10), Some(9));
+    assert_eq!(math::retry_time(5, 5, 10), None);
+    assert_eq!(math::retry_time(5, 6, 10), None);
+    assert_eq!(math::retry_time(u64::MAX, 1, u64::MAX), None);
+    assert_eq!(math::retry_time(u64::MAX - 2, 1, u64::MAX), Some(u64::MAX - 1));
+}
+
+#[test]
+fn export_visits_each_index_once_without_holding_a_lock() {
+    let table = PolicySet::new(&vec![Config::bulkhead(1); MAX_ENDPOINTS]).unwrap();
+    let mut visits = 0usize;
+    table.visit_metrics(|index, sample| {
+        assert_eq!(index, visits);
+        assert_eq!(sample.metrics.attempts, 0);
+        let endpoint = table.endpoint(index).unwrap();
+        let mut operation = endpoint.operation(5000, Safety::NeverReplay).unwrap();
+        let permit = operation.try_start().unwrap();
+        assert_eq!(permit.finish(Health::Success, Replay::Permanent, 0), Decision::Finished);
+        visits += 1;
+    });
+    assert_eq!(visits, MAX_ENDPOINTS);
+    table.visit_metrics(|_, sample| {
+        assert_eq!(sample.in_flight, 0);
+        assert_eq!(sample.metrics.successes, 1);
+        assert_eq!(sample.metrics.retries, 0);
+    });
+}
+
+#[test]
+fn exhausted_retry_budget_does_not_start_probe_time() {
+    let mut config = configured();
+    config.max_in_flight = 2;
+    config.circuit.as_mut().unwrap().failure_threshold = 1;
+    config.circuit.as_mut().unwrap().open_ms = 5;
+    let mut core = Core::new(config);
+    for _ in 0..2 {
+        let retry = core.admit(0, true).unwrap();
+        core.finish(retry, 0, Health::Neutral).unwrap();
+    }
+    let stale = core.admit(0, false).unwrap();
+    let failed = core.admit(0, false).unwrap();
+    core.finish(failed, 0, Health::Failure).unwrap();
+    assert!(matches!(core.admit(span(5), true), Err(Error::RetryBudget)));
+    assert_eq!(core.snapshot().circuit, CircuitState::Open);
+    let probe = core.admit(span(10), true).unwrap();
+    assert_eq!(core.snapshot().circuit, CircuitState::HalfOpen);
+    assert_eq!(core.snapshot().retry_tokens, 0);
+    assert!(matches!(core.admit(span(11), true), Err(Error::BulkheadFull)));
+    core.abandon(stale);
+    core.finish(probe, span(29), Health::Success).unwrap();
+    assert_eq!(core.snapshot().circuit, CircuitState::HalfOpen);
+    assert_eq!(core.snapshot().metrics.retries, 3);
+    assert_eq!(core.snapshot().metrics.stale, 1);
 }

@@ -38,10 +38,11 @@ def sample(binary, arm, count):
         "user_seconds": user, "system_seconds": system,
         "cpu_ns_per_uuid": (user + system) * 1e9 / ids,
         "wall_ns_per_uuid": wall_ns / ids,
+        "ids_per_s": ids * 1e9 / wall_ns,
         # Source-level counts, not instrumented production provider counters.
         "provider_calls_per_batch": count if arm == "repeated" else 1,
         # Logical random storage only; result vector of 16*count is common.
-        "random_storage_bytes": 10 if arm == "repeated" else 1280 if arm == "atuin-reference" else 10 * count,
+        "random_storage_bytes": 10 if arm == "repeated" else 10 * count if arm == "heap" else 1280,
         "projection_scratch_bytes": 10 if arm == "batch" else 8 if arm == "atuin-reference" else 0,
         "result_payload_bytes": 16 * count,
     }
@@ -83,6 +84,7 @@ def main():
                 "median_cpu_ns_per_uuid": statistics.median(cpu),
                 "min_cpu_ns_per_uuid": min(cpu), "max_cpu_ns_per_uuid": max(cpu),
                 "median_wall_ns_per_uuid": statistics.median(wall),
+                "median_ids_per_s": statistics.median(r["ids_per_s"] for r in chosen),
                 **{k: chosen[0][k] for k in ("provider_calls_per_batch", "random_storage_bytes",
                                                "projection_scratch_bytes", "result_payload_bytes")},
             })
@@ -106,12 +108,12 @@ def main():
     (args.output / "batch-samples.json").write_text(json.dumps({
         "metadata": metadata, "samples": rows, "summary": summary,
     }, indent=2) + "\n")
-    lines = ["| Count | Arm | CPU ns/UUID: median (min–max) | Wall ns/UUID median | Provider calls/batch | Random bytes | Projection scratch bytes | Result bytes |",
-             "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    lines = ["| Count | Arm | CPU ns/UUID median (min–max) | Wall ns/UUID median | IDs/s median | Provider calls/batch | Random bytes | Projection scratch bytes | Result bytes |",
+             "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for s in summary:
         lines.append(f"| {s['count']} | {s['arm']} | {s['median_cpu_ns_per_uuid']:.1f} "
                      f"({s['min_cpu_ns_per_uuid']:.1f}–{s['max_cpu_ns_per_uuid']:.1f}) | "
-                     f"{s['median_wall_ns_per_uuid']:.1f} | {s['provider_calls_per_batch']} | "
+                     f"{s['median_wall_ns_per_uuid']:.1f} | {s['median_ids_per_s']:.1f} | {s['provider_calls_per_batch']} | "
                      f"{s['random_storage_bytes']} | {s['projection_scratch_bytes']} | {s['result_payload_bytes']} |")
     (args.output / "batch-summary.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))

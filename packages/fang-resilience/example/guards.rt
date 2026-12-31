@@ -1,0 +1,96 @@
+#![dialect(Rust)]
+
+// Private controls reproduce just the counter, ownership and drop patterns
+// in the original handlers. They are confined to the measurement binaries.
+use fang_resilience::{OwnedPermit, PermitPool};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub(crate) enum Gate {
+    Mcp(AtomicUsize, usize),
+    Files(Arc<AtomicUsize>, usize),
+    Git(Arc<AtomicUsize>, usize),
+    Shared(PermitPool),
+}
+
+pub(crate) struct Borrowed<'a>(&'a AtomicUsize);
+impl Drop for Borrowed<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Release); }
+}
+
+pub(crate) struct Git(Arc<AtomicUsize>);
+impl Drop for Git {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+}
+
+pub(crate) struct Files(Arc<AtomicUsize>);
+impl Drop for Files {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Release); }
+}
+
+pub(crate) enum Charge<'a> {
+    Borrowed(Borrowed<'a>),
+    Files(Files),
+    Git(Git),
+    Shared(OwnedPermit),
+}
+
+impl Gate {
+    pub(crate) fn new(arm: &str, capacity: usize) -> Self {
+        match arm {
+            "mcp" => Self::Mcp(AtomicUsize::new(0), capacity),
+            "files" => Self::Files(Arc::new(AtomicUsize::new(0)), capacity),
+            "git" => Self::Git(Arc::new(AtomicUsize::new(0)), capacity),
+            "shared" => Self::Shared(PermitPool::new(capacity).unwrap()),
+            _ => panic!("unknown guard"),
+        }
+    }
+
+    pub(crate) fn acquire(&self) -> Option<Charge<'_>> {
+        match self {
+            Self::Mcp(count, limit) => {
+                let mut n = count.load(Ordering::Acquire);
+                while n < *limit {
+                    match count.compare_exchange(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+                        Ok(_) => return Some(Charge::Borrowed(Borrowed(count))),
+                        Err(current) => n = current,
+                    }
+                }
+                None
+            }
+            Self::Files(count, limit) => {
+                let mut n = count.load(Ordering::Acquire);
+                while n < *limit {
+                    match count.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+                        Ok(_) => return Some(Charge::Files(Files(count.clone()))),
+                        Err(current) => n = current,
+                    }
+                }
+                None
+            }
+            Self::Git(count, limit) => {
+                let old = count.fetch_add(1, Ordering::AcqRel);
+                let slot = Git(count.clone());
+                if old >= *limit { return None; }
+                Some(Charge::Git(slot))
+            }
+            Self::Shared(pool) => pool.try_acquire().map(Charge::Shared),
+        }
+    }
+
+    pub(crate) fn active(&self) -> usize {
+        match self {
+            Self::Mcp(count, _) => count.load(Ordering::Acquire),
+            Self::Files(count, _) => count.load(Ordering::Acquire),
+            Self::Git(count, _) => count.load(Ordering::Acquire),
+            Self::Shared(pool) => pool.active(),
+        }
+    }
+
+    pub(crate) fn offer(&self) -> bool {
+        let charge = self.acquire();
+        let admitted = charge.is_some();
+        drop(charge);
+        admitted
+    }
+}

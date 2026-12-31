@@ -1,0 +1,321 @@
+#![dialect(Rust)]
+
+mod writes;
+
+use rattle_git::{Delta, Error, MAX_BLOB_BYTES, MAX_COMMITS, MAX_ENTRIES, MAX_LIST_BYTES,
+    MAX_REFS, Patch, Repository};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn snapshot(repo: &Repository<'_>, first: &str, tip: &str, tag: &str) {
+    let heads = repo.branches().unwrap();
+    assert_eq!(heads.len(), 2);
+    assert_eq!(heads[0].name.as_str(), "backup/source");
+    assert_eq!(heads[0].oid.as_str(), first);
+    assert_eq!(heads[1].name.as_str(), "main");
+    assert_eq!(heads[1].oid.as_str(), tip);
+    assert_eq!(repo.resolve("main").unwrap().as_str(), tip);
+    let tags = repo.tags().unwrap();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].oid.as_str(), tag);
+    assert_eq!(repo.resolve_tag("main").unwrap().as_str(), first);
+    let page = repo.log(tip, 1).unwrap();
+    assert!(page.has_more);
+    assert_eq!(page.commits.len(), 1);
+    let history = repo.log(tip, MAX_COMMITS).unwrap();
+    assert!(!history.has_more);
+    assert_eq!(history.commits.len(), 2);
+    assert_eq!(history.commits[0].author.as_str(), "Archivist");
+    assert_eq!(history.commits[0].subject.as_str(), "Next");
+    assert_eq!(history.commits[0].timestamp, 1700000000);
+    assert_eq!(history.commits[1].oid.as_str(), first);
+    assert_eq!(repo.blob(first, "payload").unwrap().as_slice(), b"old");
+    assert_eq!(repo.blob(tip, "payload").unwrap().as_slice(), b"\0\xff\n");
+    assert_eq!(repo.blob(tip, "empty").unwrap().len(), 0);
+    assert_eq!(repo.blob(tip, "limit").unwrap().len(), MAX_BLOB_BYTES);
+    assert_eq!(repo.blob(tip, "overflow"), Err(Error::Limit));
+    assert_eq!(repo.blob(tip, "link").unwrap().as_slice(), b"../target");
+    let nested = repo.tree(tip, "folder").unwrap();
+    assert_eq!(nested.len(), 1);
+    assert_eq!(nested[0].name.as_str(), "-a\tb\nф");
+    assert_eq!(nested[0].kind.as_str(), "blob");
+    assert_eq!(nested[0].mode.as_str(), "100755");
+    assert_eq!(repo.blob(tip, "folder/-a\tb\nф").unwrap().as_slice(), b"old");
+    assert_eq!(repo.blob(tip, "missing"), Err(Error::Git));
+    let missing = "a".repeat(tip.len());
+    assert_eq!(repo.tree(&missing, ""), Err(Error::Git));
+    assert_eq!(repo.log(&missing, 1), Err(Error::Git));
+    for name in ["", "HEAD", "--all", "a..b", "one/.two", "x.lock", "a@{0}", "a~1", "x^{}", "x:yz", "a\\b"] {
+        assert_eq!(repo.resolve(name), Err(Error::InvalidInput));
+    }
+    for path in ["", ".", "..", "a/..", "/a", "foo/", "a//b", "a\0b"] {
+        assert_eq!(repo.blob(tip, path), Err(Error::InvalidInput));
+    }
+    let wrong = if tip.len() == 64 { 40 } else { 64 };
+    assert_eq!(repo.log(&"b".repeat(wrong), 1), Err(Error::InvalidInput));
+    assert_eq!(repo.log(tip, MAX_COMMITS + 1), Err(Error::Limit));
+    assert_eq!(repo.log(tip, 0), Err(Error::InvalidInput));
+}
+
+fn compare(repo: &Repository<'_>, path: &str, first: &str, tip: &str, tag: &str) {
+    assert_eq!(repo.verify_commit(first).unwrap().as_str(), first);
+    assert_eq!(repo.verify_commit(tag), Err(Error::InvalidInput));
+    assert!(matches!(repo.log_pages(tag), Err(Error::InvalidInput)));
+    assert!(matches!(repo.log_pages("main"), Err(Error::InvalidInput)));
+    assert_eq!(repo.diff(tag, tip, 0), Err(Error::InvalidInput));
+    assert_eq!(repo.diff(tip, tag, 0), Err(Error::InvalidInput));
+    assert_eq!(repo.is_ancestor(first, tag), Err(Error::InvalidInput));
+    let missing = "a".repeat(tip.len());
+    assert_eq!(repo.diff(&missing, tip, 0), Err(Error::Git));
+    assert_eq!(repo.is_ancestor(tip, &missing), Err(Error::Git));
+    // Both inputs fail. The first commit's error takes precedence.
+    assert_eq!(repo.diff(&missing, "main", 0), Err(Error::Git));
+    assert_eq!(repo.diff(tag, &missing, 0), Err(Error::InvalidInput));
+    assert_eq!(repo.is_ancestor(&missing, "main"), Err(Error::Git));
+    assert_eq!(repo.is_ancestor(tag, &missing), Err(Error::InvalidInput));
+    assert!(matches!(repo.log_pages(&missing), Err(Error::Git)));
+    assert_eq!(repo.archive_zip(tag), Err(Error::InvalidInput));
+    assert!(repo.archive_zip(tip).unwrap().starts_with(b"PK\x03\x04"));
+    assert_eq!(repo.verify_commit("main"), Err(Error::InvalidInput));
+    assert_eq!(repo.verify_commit(&"0".repeat(tip.len())), Err(Error::InvalidInput));
+    assert_eq!(repo.is_ancestor(first, first), Ok(true));
+    assert_eq!(repo.is_ancestor(first, tip), Ok(true));
+    assert_eq!(repo.is_ancestor(tip, first), Ok(false));
+    assert_eq!(repo.diff(first, tip, MAX_LIST_BYTES + 1), Err(Error::Limit));
+    assert_eq!(repo.diff(first, "main", 1), Err(Error::InvalidInput));
+    let reject = |left: &str, right: &str, limit: usize, error: Error| {
+        assert_eq!(Repository::diff_at(path, None, left, right, limit), Err(error));
+        assert_eq!(Repository::patch_at(path, None, left, right, limit), Err(error));
+    };
+    reject("--all", tip, 0, Error::InvalidInput);
+    reject(first, &"0".repeat(tip.len()), 0, Error::InvalidInput);
+    reject(tag, tip, 0, Error::InvalidInput);
+    reject(first, tag, 0, Error::InvalidInput);
+    reject(tag, &missing, 0, Error::InvalidInput);
+    reject(&missing, "main", 0, Error::Git);
+    reject(first, &missing, 0, Error::Git);
+    let blob = repo.tree(first, "").unwrap()[0].oid.clone();
+    reject(&blob, tip, 0, Error::Git);
+    reject(first, &blob, 0, Error::Git);
+    reject(first, tip, MAX_LIST_BYTES + 1, Error::Limit);
+    reject(first, "main", MAX_LIST_BYTES + 1, Error::Limit);
+    // A real 40-digit prefix in SHA-256 storage can resolve successfully.
+    let wrong = if tip.len() == 64 { tip[..40].to_string() } else { "b".repeat(64) };
+    reject(&wrong, &wrong, 0, Error::InvalidInput);
+    reject(first, &wrong, 0, Error::InvalidInput);
+    let same = repo.diff(first, first, 0).unwrap();
+    assert!(same.changes.is_empty());
+    assert_eq!(same.patch, Patch::Complete(Vec::new()));
+    let full = repo.diff(first, tip, MAX_LIST_BYTES).unwrap();
+    assert_eq!(Repository::diff_at(path, None, first, tip, MAX_LIST_BYTES).unwrap(), full);
+    assert_eq!(Repository::patch_at(path, None, first, tip, MAX_LIST_BYTES).unwrap(), full.patch);
+    assert_eq!(full.changes.len(), 6);
+    assert_eq!(full.changes[1].path.as_str(), "folder/-a\tb\nф");
+    assert_eq!(full.changes[1].delta, Delta::Lines { added: 1, removed: 0 });
+    assert_eq!(full.changes[5].path.as_str(), "payload");
+    assert_eq!(full.changes[5].delta, Delta::Binary);
+    let Patch::Complete(bytes) = full.patch else { panic!("unexpected truncation"); };
+    assert!(bytes.starts_with(b"diff --git "));
+    assert_eq!(repo.diff(first, tip, bytes.len()).unwrap().patch, Patch::Complete(bytes.clone()));
+    let small = repo.diff(first, tip, bytes.len() - 1).unwrap();
+    assert_eq!(small.patch, Patch::Truncated);
+    assert_eq!(small.changes, full.changes);
+    let omitted = repo.diff(first, tip, 0).unwrap();
+    assert_eq!(omitted, small);
+    let mut tags = repo.tag_pages().unwrap();
+    assert_eq!(tags.next_page(1).unwrap()[0].oid.as_str(), tag);
+    assert!(tags.next_page(1).unwrap().is_empty());
+}
+
+// Recreate numstat records so Python can compare both outputs against
+// independent Git queries without interpreting the opaque patch as text.
+fn emit_diff(path: &str, base: &str, head: &str, limit: usize) {
+    let result = Repository::diff_at(path, None, base, head, limit).unwrap();
+    let mut output = Vec::new();
+    for change in result.changes {
+        match change.delta {
+            Delta::Binary => output.extend_from_slice(b"-\t-\t"),
+            Delta::Lines { added, removed } => {
+                output.extend_from_slice(format!("{}\t{}\t", added, removed).as_bytes());
+            }
+        }
+        output.extend_from_slice(change.path.as_bytes());
+        output.push(0);
+    }
+    output.push(0);
+    std::io::stdout().write_all(&output).unwrap();
+    emit_patch(result.patch);
+}
+
+fn emit_patch(patch: Patch) {
+    let mut stdout = std::io::stdout();
+    match patch {
+        Patch::Complete(data) => {
+            stdout.write_all(b"C").unwrap();
+            stdout.write_all(&data).unwrap();
+        }
+        Patch::Truncated => stdout.write_all(b"T").unwrap(),
+    }
+}
+
+fn pages(repo: &Repository<'_>, id: &str) {
+    let mut refs = repo.branch_pages().unwrap();
+    assert_eq!(refs.remaining(), MAX_REFS + 1);
+    assert_eq!(refs.next_page(0), Err(Error::InvalidInput));
+    assert_eq!(refs.next_page(MAX_REFS + 1), Err(Error::Limit));
+    let first = refs.next_page(MAX_REFS).unwrap();
+    assert_eq!(first.len(), MAX_REFS);
+    assert_eq!(first[0].name.as_str(), "backup/source");
+    assert_eq!(refs.remaining(), 1);
+    assert_eq!(refs.next_page(3).unwrap()[0].name.as_str(), "x999");
+    assert!(refs.next_page(1).unwrap().is_empty());
+
+    let mut entries = repo.tree_pages(id, "").unwrap();
+    assert_eq!(entries.remaining(), MAX_ENTRIES + 1);
+    assert_eq!(entries.next_page(MAX_ENTRIES + 1), Err(Error::Limit));
+    let first = entries.next_page(MAX_ENTRIES).unwrap();
+    assert_eq!(first[0].name.as_str(), "0");
+    assert_eq!(entries.next_page(10).unwrap()[0].name.as_str(), "999");
+    assert_eq!(entries.remaining(), 0);
+}
+
+fn history(repo: &Repository<'_>, tip: &str) {
+    let mut log = repo.log_pages(tip).unwrap();
+    assert_eq!(log.remaining(), MAX_COMMITS + 3);
+    assert_eq!(log.next_page(MAX_COMMITS + 1), Err(Error::Limit));
+    for number in 0..103 {
+        let next = log.next_page(1).unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].subject, format!("Commit {}", 102 - number));
+    }
+    assert!(log.next_page(1).unwrap().is_empty());
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap();
+    let path = std::env::args().nth(2).unwrap();
+    let id = std::env::args().nth(3).unwrap_or_default();
+    if matches!(mode.as_str(), "diff-at" | "patch-at") {
+        let head = std::env::args().nth(4).unwrap();
+        let limit = std::env::args().nth(5).unwrap().parse::<usize>().unwrap();
+        if mode.as_str() == "patch-at" {
+            emit_patch(Repository::patch_at(&path, None, &id, &head, limit).unwrap());
+        } else {
+            emit_diff(&path, &id, &head, limit);
+        }
+        return;
+    }
+    if mode.as_str() == "writes" {
+        writes::initialize(&path, &id);
+        return;
+    }
+    let probe = "1".repeat(40);
+    if mode.as_str() == "symlink" {
+        assert!(matches!(Repository::open(&path), Err(Error::InvalidInput)));
+        assert_eq!(Repository::diff_at(&path, None, &probe, &probe, 0), Err(Error::InvalidInput));
+        assert_eq!(Repository::patch_at(&path, None, &probe, &probe, 0), Err(Error::InvalidInput));
+        return;
+    }
+    if mode.as_str() == "worktree" {
+        assert!(matches!(Repository::open(&path), Err(Error::NotBare)));
+        assert_eq!(Repository::diff_at(&path, None, &probe, &probe, 0), Err(Error::NotBare));
+        assert_eq!(Repository::diff_at(&path, None, "", "", MAX_LIST_BYTES + 1), Err(Error::NotBare));
+        assert_eq!(Repository::patch_at(&path, None, &probe, &probe, 0), Err(Error::NotBare));
+        assert_eq!(Repository::patch_at(&path, None, "", "", MAX_LIST_BYTES + 1), Err(Error::NotBare));
+        return;
+    }
+    if mode.as_str() == "timeout" {
+        assert!(matches!(Repository::open(&path), Err(Error::Timeout)));
+        return;
+    }
+    let stop = AtomicBool::new(false);
+    if matches!(mode.as_str(), "cancel" | "cancel-diff" | "cancel-patch") {
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                while std::fs::symlink_metadata(&id).is_err() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                stop.store(true, Ordering::Release);
+            });
+            if mode.as_str() == "cancel-diff" {
+                assert_eq!(Repository::diff_at(&path, Some(&stop), &probe, &probe, 0), Err(Error::Cancelled));
+            } else if mode.as_str() == "cancel-patch" {
+                assert_eq!(Repository::patch_at(&path, Some(&stop), &probe, &probe, 0), Err(Error::Cancelled));
+            } else {
+                assert!(matches!(Repository::open_with_stop(&path, Some(&stop)), Err(Error::Cancelled)));
+            }
+            waiter.join().unwrap();
+        });
+        return;
+    }
+    let repo = Repository::open_with_stop(&path, Some(&stop)).unwrap();
+    match mode.as_str() {
+        "locked" | "race" | "alias" => writes::publication(&repo, mode.as_str(), &id),
+        "empty" => {
+            assert!(repo.branches().unwrap().is_empty());
+            assert!(repo.tags().unwrap().is_empty());
+            assert_eq!(repo.resolve("main"), Err(Error::Git));
+            stop.store(true, Ordering::Release);
+            assert_eq!(repo.branches(), Err(Error::Cancelled));
+            assert_eq!(Repository::diff_at(&path, Some(&stop), &probe, &probe, 0), Err(Error::Cancelled));
+            assert_eq!(Repository::patch_at(&path, Some(&stop), &probe, &probe, 0), Err(Error::Cancelled));
+        }
+        "snapshot" => snapshot(&repo, &id, &std::env::args().nth(4).unwrap(), &std::env::args().nth(5).unwrap()),
+        "compare" => compare(&repo, &path, &id, &std::env::args().nth(4).unwrap(), &std::env::args().nth(5).unwrap()),
+        "history" => history(&repo, &id),
+        "moved" => {
+            assert_eq!(repo.resolve("main").unwrap(), std::env::args().nth(4).unwrap());
+            assert_eq!(repo.blob(&id, "payload").unwrap().as_slice(), b"\0\xff\n");
+        }
+        "exact" => {
+            assert_eq!(repo.tree(&id, "").unwrap().len(), MAX_ENTRIES);
+            assert_eq!(repo.branches().unwrap().len(), MAX_REFS);
+            let base = std::env::args().nth(4).unwrap();
+            let result = Repository::diff_at(&path, None, &base, &id, 0).unwrap();
+            assert_eq!(result.changes.len(), MAX_ENTRIES);
+            assert_eq!(result.patch, Patch::Truncated);
+        }
+        "over" => {
+            assert_eq!(repo.tree(&id, ""), Err(Error::Limit));
+            assert_eq!(repo.branches(), Err(Error::Limit));
+            let base = std::env::args().nth(4).unwrap();
+            assert_eq!(Repository::diff_at(&path, None, &base, &id, 0), Err(Error::Limit));
+            assert_eq!(Repository::patch_at(&path, None, &base, &id, 0), Ok(Patch::Truncated));
+            pages(&repo, &id);
+        }
+        "wide" => {
+            assert!(matches!(repo.tree_pages(&id, ""), Err(Error::Truncated)));
+            let base = std::env::args().nth(4).unwrap();
+            assert_eq!(Repository::diff_at(&path, None, &base, &id, 0), Err(Error::Truncated));
+        }
+        "truncated" => {
+            let tag = std::env::args().nth(4).unwrap();
+            assert_eq!(repo.log(&id, 1), Err(Error::Truncated));
+            assert!(matches!(repo.log_pages(&id), Err(Error::Truncated)));
+            assert!(matches!(repo.log_pages(&tag), Err(Error::InvalidInput)));
+        }
+        "large-patch" => {
+            let first = std::env::args().nth(4).unwrap();
+            let large = repo.diff(&first, &id, 16).unwrap();
+            assert_eq!(Repository::diff_at(&path, None, &first, &id, 16).unwrap(), large);
+            assert_eq!(Repository::patch_at(&path, None, &first, &id, MAX_LIST_BYTES), Ok(Patch::Truncated));
+            assert_eq!(large.patch, Patch::Truncated);
+            assert_eq!(large.changes.len(), 1);
+            assert_eq!(large.changes[0].path.as_str(), "payload");
+            assert_eq!(large.changes[0].delta, Delta::Lines { added: 1, removed: 1 });
+        }
+        "missing-blob" => {
+            let first = std::env::args().nth(4).unwrap();
+            assert_eq!(Repository::patch_at(&path, None, &first, &id, MAX_LIST_BYTES), Err(Error::Git));
+        }
+        "encoding" => {
+            assert_eq!(repo.tree(&id, ""), Err(Error::InvalidData));
+            let first = std::env::args().nth(4).unwrap();
+            assert_eq!(repo.diff(&first, &id, 100), Err(Error::InvalidData));
+            assert_eq!(Repository::diff_at(&path, None, &first, &id, 100), Err(Error::InvalidData));
+        }
+        _ => panic!("unknown mode"),
+    }
+}

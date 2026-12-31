@@ -1,0 +1,105 @@
+#![dialect(Rust)]
+
+//! Transport-independent vocabulary and admission bounds for leased jobs.
+//! The coordinator owns all decisions about time and worker identity.
+
+pub const MAX_JOBS: i64 = 1024;
+pub const MAX_PAYLOAD_BYTES: usize = 16_384;
+pub const MAX_ATTEMPTS: i64 = 64;
+pub const MAX_LEASE_SECONDS: i64 = 86_400;
+
+/// All retained jobs consume capacity, including terminal jobs awaiting removal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub capacity: i64,
+    pub lease_seconds: i64,
+    pub max_attempts: i64,
+}
+
+impl Config {
+    pub fn is_valid(&self) -> bool {
+        self.capacity > 0 && self.capacity <= MAX_JOBS &&
+            self.lease_seconds > 0 && self.lease_seconds <= MAX_LEASE_SECONDS &&
+            self.max_attempts > 0 && self.max_attempts <= MAX_ATTEMPTS
+    }
+}
+
+/// Scoped to one database. The application supplies the authenticated worker ID.
+/// The number increases once per committed claim, even by the same worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attempt {
+    pub job_id: i64,
+    pub number: i64,
+    pub worker_id: i64,
+}
+
+impl Attempt {
+    /// Structural check only. The coordinator must still check the live lease.
+    pub fn is_valid(&self) -> bool {
+        self.job_id > 0 && self.worker_id > 0 && self.number > 0 && self.number <= MAX_ATTEMPTS
+    }
+}
+
+/// The deadline is exclusive, in Unix seconds. Keep payloads out of diagnostics.
+pub struct Lease {
+    pub attempt: Attempt,
+    pub expires_at_seconds: i64,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Succeeded,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Queued,
+    Leased,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub state: State,
+    pub attempts: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Attempt, Config, MAX_ATTEMPTS, MAX_JOBS, MAX_LEASE_SECONDS};
+
+    #[test]
+    fn configuration_and_attempt_bounds() {
+        let mut config = Config {
+            capacity: MAX_JOBS, lease_seconds: MAX_LEASE_SECONDS, max_attempts: MAX_ATTEMPTS,
+        };
+        assert!(config.is_valid());
+        config.capacity += 1;
+        assert!(!config.is_valid());
+        config.capacity = 1;
+        config.lease_seconds += 1;
+        assert!(!config.is_valid());
+        config.lease_seconds = 1;
+        config.max_attempts += 1;
+        assert!(!config.is_valid());
+        config.max_attempts = 1;
+        assert!(config.is_valid());
+
+        let mut attempt = Attempt { job_id: 1, number: MAX_ATTEMPTS, worker_id: 1 };
+        assert!(attempt.is_valid());
+        attempt.number += 1;
+        assert!(!attempt.is_valid());
+        attempt.number = 0;
+        assert!(!attempt.is_valid());
+        attempt.number = 1;
+        attempt.worker_id = 0;
+        assert!(!attempt.is_valid());
+        attempt.worker_id = 1;
+        attempt.job_id = -1;
+        assert!(!attempt.is_valid());
+    }
+}

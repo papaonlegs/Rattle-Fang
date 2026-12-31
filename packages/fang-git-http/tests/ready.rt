@@ -1,0 +1,188 @@
+#![dialect(Rust)]
+
+// Controlled loopback test server. Keys are synthetic fixture labels.
+mod lookup;
+
+use fang::{ReadyHttpConfig, Request, RequestError, Response, Router, RouterBuilder, ServerConfig, run_ready_http1};
+use fang_auth::{BasicProfile, GIT_BASIC_BYTES, with_basic};
+use fang_git_http::{Access, CONTROL_BYTES, Denial, Limits};
+use fang_git_http::ready::{Push, Repositories, Task, mount};
+use fang_https_openssl::HttpsServer;
+use fang_resilience::{OwnedPermit, PermitPool};
+use fang_workers::{Executor, ExecutorConfig, JobContext};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+fn key(req: &Request) -> Result<u64, Denial> {
+    let mut scratch = [0; GIT_BASIC_BYTES];
+    let result = with_basic(req, BasicProfile::Git, &mut scratch, |role, label| {
+        if label != b"fixture" { return Err(Denial::Unauthorized); }
+        match role {
+            b"reader" => Ok(1),
+            b"writer" => Ok(2),
+            b"outage" => Err(Denial::Unavailable),
+            _ => Err(Denial::Unauthorized),
+        }
+    });
+    assert!(scratch.iter().all(|b| *b == 0));
+    result.map_err(|_| Denial::Unauthorized)?
+}
+
+struct Demo {
+    checks: AtomicUsize,
+    revoked: AtomicBool,
+    next: AtomicUsize,
+    reports: AtomicUsize,
+    fail: AtomicBool,
+    remaining: AtomicUsize,
+    events: Mutex<String>,
+}
+
+impl Repositories<usize> for Demo {
+    fn authorize(&self, key: u64, owner: &str, project: &str, access: Access)
+        -> Result<(String, String), Denial> {
+        if owner != "team" || project != "demo" { return Err(Denial::NotFound); }
+        let actor = match key {
+            1 if matches!(access, Access::Read) => "reader",
+            1 => return Err(Denial::Forbidden),
+            2 => {
+                if matches!(access, Access::Write) { self.checks.fetch_add(1, Ordering::SeqCst); }
+                if self.revoked.load(Ordering::Acquire) { return Err(Denial::Unauthorized); }
+                "writer"
+            }
+            _ => return Err(Denial::Unauthorized),
+        };
+        Ok(("storage.git".to_string(), actor.to_string()))
+    }
+
+    fn begin_push(&self, repository: &str, actor: &str) -> Result<Push<usize>, Denial> {
+        assert_eq!(repository, "storage.git");
+        assert_eq!(actor, "writer");
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        self.events.lock().unwrap().push_str(&format!("begin {} writer\n", id));
+        if self.remaining.load(Ordering::Acquire) != 0 {
+            self.remaining.fetch_sub(1, Ordering::AcqRel);
+            let start = Instant::try_now().map_err(|_| Denial::Unavailable)?;
+            let end = start.checked_add(Duration::from_secs(5)).ok_or(Denial::Unavailable)?;
+            while self.remaining.load(Ordering::Acquire) != 0 {
+                if Instant::try_now().map_err(|_| Denial::Unavailable)? >= end {
+                    return Err(Denial::Unavailable);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(Push { context: id, committer_name: "writer".to_string(),
+            committer_email: format!("push-{}@example.invalid", id),
+            check_objects: true, auto_gc: false })
+    }
+
+    fn report(&self, id: usize, _: &[u8]) -> Result<(), RequestError> {
+        self.events.lock().unwrap().push_str(&format!("end {} writer\n", id));
+        self.reports.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::Acquire) { return Err("unavailable"); }
+        Ok(())
+    }
+}
+
+fn announce(port: u16) -> io::Result<()> {
+    println!("{}", port);
+    io::stdout().flush()
+}
+
+fn main() -> io::Result<()> {
+    let mut args: Vec<String> = std::env::args().collect();
+    if args.last().map_or(false, |arg| arg == "--lookup") {
+        args.pop();
+        return lookup::run(&args);
+    }
+    let demo = Arc::new(Demo { checks: AtomicUsize::new(0), revoked: AtomicBool::new(false),
+        next: AtomicUsize::new(1), reports: AtomicUsize::new(0), fail: AtomicBool::new(false),
+        remaining: AtomicUsize::new(0), events: Mutex::new(String::new()) });
+    let backend = demo.clone();
+    let config = ExecutorConfig { workers: 2, max_queued: 2, max_cost: 2 };
+    let workers = Executor::new(config, move |job: (Task, OwnedPermit), _: &JobContext<'_>| {
+        let (task, permit) = job;
+        task.run(&*backend);
+        drop(permit);
+    }).map_err(|_| io::ErrorKind::Other)?;
+    let submitter = workers.submitter();
+    let permits = PermitPool::new(2).unwrap();
+    let shared = permits.clone();
+    let mut builder = RouterBuilder::new(&[]);
+    let timeout = Duration::from_secs(20);
+    let limits = Limits { max_active: 2, max_push_bytes: 16777216, max_download_bytes: 16777216, timeout };
+    mount(&mut builder, &args[1], limits, "Git review", key, true, move |task| {
+        let Some(permit) = shared.try_acquire() else { return false; };
+        submitter.try_submit((task, permit), 1, Duration::from_secs(65)).is_ok()
+    }).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/heartbeat", |_, _| Response::text("ok"), &[]).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/active", move |_, _| {
+        Response::text(&permits.active().to_string())
+    }, &[]).unwrap();
+    let control = demo.clone();
+    builder.add_pattern_with_context(b"POST", b"/revoke", move |_, _| {
+        control.revoked.store(true, Ordering::Release);
+        Ok(Response::no_content())
+    }, &[]).unwrap();
+    let control = demo.clone();
+    builder.add_pattern_with_context(b"POST", b"/fail-report", move |_, _| {
+        control.fail.store(true, Ordering::Release);
+        Ok(Response::no_content())
+    }, &[]).unwrap();
+    let control = demo.clone();
+    builder.add_pattern_with_context(b"POST", b"/barrier", move |_, _| {
+        control.remaining.store(2, Ordering::Release);
+        Ok(Response::no_content())
+    }, &[]).unwrap();
+    let control = demo.clone();
+    builder.add_pattern_with_context(b"GET", b"/health", move |_, _| {
+        Response::text(&control.reports.load(Ordering::Acquire).to_string())
+    }, &[]).unwrap();
+    let control = demo.clone();
+    builder.add_pattern_with_context(b"GET", b"/checks", move |_, _| {
+        Response::text(&control.checks.load(Ordering::Acquire).to_string())
+    }, &[]).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/events", move |_, _| {
+        Response::text(demo.events.lock().unwrap().as_str())
+    }, &[]).unwrap();
+    let router = builder.build().unwrap();
+    // EOF on a separate pipe stops the driver even with a blocked Git child.
+    // No HTTP reply needs to race listener shutdown.
+    let stop = AtomicBool::new(false);
+    let result = std::thread::scope(|scope| {
+        let controller = scope.spawn(|| {
+            let mut command = [0; 1];
+            let _ = io::stdin().read_exact(&mut command);
+            stop.store(true, Ordering::Release);
+        });
+        let result = serve(&args, &router, &stop, timeout);
+        controller.join().unwrap();
+        result
+    });
+    workers.shutdown();
+    result
+}
+
+fn serve(args: &[String], router: &Router, stop: &AtomicBool, timeout: Duration) -> io::Result<()> {
+    let address = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+    let handshake = Duration::from_secs(5);
+    let config = ServerConfig { response_body_limit: CONTROL_BYTES,
+        idle_timeout: Duration::from_secs(1), write_timeout: timeout, ..ServerConfig::default() };
+    if args.len() == 4 {
+        let cert = std::fs::read(args[2].as_str())?;
+        let key = std::fs::read(args[3].as_str())?;
+        let server = HttpsServer::bind(address, config, 16, handshake, &cert, &key)?;
+        announce(server.local_addr()?.port())?;
+        server.run_ready(router, stop, None)
+    } else {
+        assert_eq!(args.len(), 2);
+        let listener = TcpListener::bind(address)?;
+        announce(listener.local_addr()?.port())?;
+        let ready = ReadyHttpConfig { connections: 16, max_requests: 20,
+            handshake_timeout: handshake, completion: None };
+        run_ready_http1(&listener, router, stop, &config, ready, |stream| Ok(stream))
+    }
+}

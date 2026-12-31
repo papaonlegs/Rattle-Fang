@@ -1,0 +1,224 @@
+//! A demand-driven handoff. Only a separate, bounded application worker
+//! waits on child I/O or a condition variable. No child enters the router.
+use crate::{FAILED, MAX_CHUNK_BYTES, ProcessStream};
+use fang::{ApplicationError, BinaryProgress, BinarySignal, RequestError};
+use std::mem;
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
+enum Slot {
+    Idle,
+    Requested(Vec<u8>),
+    Reading,
+    Data(Vec<u8>),
+    Complete,
+    Failed,
+}
+
+struct Link {
+    signal: BinarySignal,
+    slot: Mutex<Slot>,
+    demand: Condvar,
+    retired: AtomicBool,
+}
+
+/// Readiness end. Dropping it asks the worker to stop. No descriptor,
+/// process, worker handle or permit is owned by this endpoint.
+pub struct ProcessOutput {
+    link: Arc<Link>,
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+/// One worker's half of a process response. Dropping without a successful
+/// pump wakes the receiver with an error, never a successful EOF.
+pub struct ProcessProducer {
+    link: Arc<Link>,
+    complete: bool,
+}
+
+/// Create one private link per admitted transfer. Pass the original
+/// BinarySignal from that transfer's factory. No threads are started.
+pub fn process_output(signal: BinarySignal) -> (ProcessOutput, ProcessProducer) {
+    let link = Arc::new(Link {
+        signal, slot: Mutex::new(Slot::Idle), demand: Condvar::new(), retired: AtomicBool::new(false),
+    });
+    let output = ProcessOutput { link: link.clone(), bytes: Vec::new(), offset: 0 };
+    (output, ProcessProducer { link, complete: false })
+}
+
+fn live(signal: &BinarySignal) -> bool { !signal.is_closed() && !signal.is_cancelled() }
+
+impl Drop for ProcessOutput {
+    fn drop(&mut self) {
+        self.link.retired.store(true, Ordering::Release);
+        self.link.demand.notify_one();
+    }
+}
+
+impl ProcessOutput {
+    /// Delegate BinaryStream::produce here. Use chunked framing, even when
+    /// the child protocol declares an exact byte count. Exit can still fail.
+    pub fn produce(&mut self, out: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        if out.is_empty() || !live(&self.link.signal) { return Err(ApplicationError::Internal); }
+        if self.offset == self.bytes.len() {
+            // The producer can hold the slot immediately before sleeping
+            // for demand. Re-arm our poll on contention so neither side
+            // has to wait for the other to publish the next event.
+            let mut slot = match self.link.slot.try_lock() {
+                Ok(slot) => slot,
+                Err(TryLockError::WouldBlock) => {
+                    if !matches!(self.link.signal.notify(), Ok(true)) {
+                        return Err(ApplicationError::Internal);
+                    }
+                    return Ok(BinaryProgress::Pending);
+                }
+                Err(_) => return Err(ApplicationError::Internal),
+            };
+            match &*slot {
+                Slot::Complete => return Ok(BinaryProgress::Bytes(0)),
+                Slot::Failed => return Err(ApplicationError::Internal),
+                Slot::Requested(_) | Slot::Reading => return Ok(BinaryProgress::Pending),
+                Slot::Idle => {
+                    *slot = Slot::Requested(mem::take(&mut self.bytes));
+                    self.offset = 0;
+                    drop(slot);
+                    self.link.demand.notify_one();
+                    return Ok(BinaryProgress::Pending);
+                }
+                Slot::Data(_) => {}
+            }
+            let Slot::Data(bytes) = mem::replace(&mut *slot, Slot::Idle) else {
+                return Err(ApplicationError::Internal);
+            };
+            self.bytes = bytes;
+            self.offset = 0;
+        }
+        let count = out.len().min(self.bytes.len() - self.offset);
+        if count == 0 { return Err(ApplicationError::Internal); }
+        out[..count].copy_from_slice(&self.bytes[self.offset..self.offset + count]);
+        self.offset += count;
+        Ok(BinaryProgress::Bytes(count))
+    }
+}
+
+impl Drop for ProcessProducer {
+    fn drop(&mut self) {
+        if !self.complete {
+            if let Ok(mut slot) = self.link.slot.lock() { *slot = Slot::Failed; }
+            let _ = self.link.signal.notify();
+        }
+    }
+}
+
+impl ProcessProducer {
+    fn check(&self) -> Result<(), RequestError> {
+        if self.link.retired.load(Ordering::Acquire) || !live(&self.link.signal) {
+            return Err(FAILED);
+        }
+        Ok(())
+    }
+
+    fn next<P: Send + 'static>(&self, stream: &ProcessStream<P>) -> Result<Vec<u8>, RequestError> {
+        let mut slot = self.link.slot.lock().map_err(|_| FAILED)?;
+        loop {
+            self.check()?;
+            let ms = stream.budget()?;
+            if matches!(&*slot, Slot::Requested(_)) {
+                let Slot::Requested(bytes) = mem::replace(&mut *slot, Slot::Reading) else {
+                    return Err(FAILED);
+                };
+                return Ok(bytes);
+            }
+            let delay = Duration::from_millis(ms as u64);
+            let (next, _) = self.link.demand.wait_timeout(slot, delay).map_err(|_| FAILED)?;
+            slot = next;
+        }
+    }
+
+    fn publish(&self, value: Slot) -> Result<(), RequestError> {
+        self.check()?;
+        *self.link.slot.lock().map_err(|_| FAILED)? = value;
+        if !matches!(self.link.signal.notify(), Ok(true)) { return Err(FAILED); }
+        Ok(())
+    }
+}
+
+impl<P: Send + 'static> ProcessStream<P> {
+    /// Worker-side CGI or protocol preflight. A failure invalidates this
+    /// stream. Preserve any excess payload and pass it to pump exactly once.
+    pub fn read_ready(&mut self, signal: &BinarySignal, bytes: &mut [u8]) -> Result<usize, RequestError> {
+        self.preflight(bytes, || live(signal))
+    }
+
+    /// Worker-side control reply. Return bytes only after EOF and a successful
+    /// exit. This separate buffered path takes no preflight reads and refuses
+    /// a configured max_bytes above 16 MiB.
+    pub fn capture_ready(mut self, signal: &BinarySignal) -> Result<Vec<u8>, RequestError> {
+        if self.max_bytes > MAX_CAPTURE_BYTES || self.preflight_left != Some(MAX_CHUNK_BYTES) {
+            return Err(FAILED);
+        }
+        let check = || if live(signal) { Ok(()) } else { Err(FAILED) };
+        check()?;
+        self.budget()?;
+        let mut result = Vec::with_capacity(self.max_bytes.min(self.chunk_bytes));
+        let mut bytes = vec![0u8; self.chunk_bytes];
+        loop {
+            check()?;
+            let remaining = self.max_bytes - result.len();
+            let cap = self.chunk_bytes.min(remaining + 1);
+            let Some(n) = self.read_once(&mut bytes[..cap])? else { continue; };
+            if n == 0 { break; }
+            if n > remaining { return Err(FAILED); }
+            if result.len() + n > result.capacity() {
+                let target = self.max_bytes.min(result.capacity() * 2);
+                result.reserve_exact(target - result.len());
+            }
+            result.extend_from_slice(&bytes[..n]);
+        }
+        drop(self.stdout.take());
+        self.wait_for_success(check)?;
+        Ok(result)
+    }
+
+    /// Run only on a worker that may wait for process and socket progress.
+    /// The one slot starts empty. A new read requires a pull after all bytes
+    /// of the previous chunk were handed to the driver.
+    pub fn pump(mut self, mut producer: ProcessProducer, initial: Vec<u8>, expected: Option<usize>)
+        -> Result<(), RequestError> {
+        let limit = self.output_limit(&initial, expected)?;
+        let mut remaining = limit - initial.len();
+        for part in initial.chunks(self.chunk_bytes) {
+            let mut buffer = producer.next(&self)?;
+            buffer.clear();
+            if buffer.capacity() == 0 { buffer.reserve_exact(self.chunk_bytes); }
+            buffer.extend_from_slice(part);
+            producer.publish(Slot::Data(buffer))?;
+        }
+        drop(initial);
+        loop {
+            let mut buffer = producer.next(&self)?;
+            let cap = self.chunk_bytes.min(remaining.saturating_add(1));
+            buffer.resize(cap, 0);
+            let n = loop {
+                producer.check()?;
+                if let Some(n) = self.read_once(buffer.as_mut_slice())? { break n; }
+            };
+            if n == 0 { break; }
+            if n > remaining { return Err(FAILED); }
+            remaining -= n;
+            buffer.truncate(n);
+            producer.publish(Slot::Data(buffer))?;
+        }
+        drop(self.stdout.take());
+        if expected.is_some() && remaining != 0 { return Err(FAILED); }
+        self.wait_for_success(|| producer.check())?;
+        drop(self);
+        producer.publish(Slot::Complete)?;
+        producer.complete = true;
+        Ok(())
+    }
+}

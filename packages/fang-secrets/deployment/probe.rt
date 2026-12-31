@@ -1,0 +1,50 @@
+#![dialect(Rust)]
+
+// Exercise only the public startup surface, using synthetic binary input.
+// Never put a value, pathname or unfiltered error on either output stream.
+use fang_secrets::{Error, Length, Newline, Secret};
+
+const FIXTURE: &[u8] = b"\x00fang\xff\r\n\n";
+
+fn reject(path: &str) {
+    match Secret::read_private(path, Length::Exact(FIXTURE.len()), Newline::Preserve) {
+        Err(Error::Read) => println!("REFUSED Read"),
+        _ => panic!("unexpected loader outcome"),
+    }
+}
+
+fn preserve(path: &str) {
+    let binary = Secret::read_private(path, Length::Exact(FIXTURE.len()), Newline::Preserve)
+        .expect("private fixture refused");
+    assert!(binary.bytes() == FIXTURE);
+    drop(binary);
+    let stripped = Secret::read_private(path, Length::Exact(FIXTURE.len() - 1), Newline::StripOneLf)
+        .expect("newline policy failed");
+    assert!(stripped.bytes() == &FIXTURE[..FIXTURE.len() - 1]);
+    drop(stripped);
+    assert!(matches!(Secret::read_private(path, Length::Exact(FIXTURE.len() + 1), Newline::Preserve),
+        Err(Error::Length)));
+    println!("PRESERVED StripOneLf Length");
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    assert_eq!(args.len(), 3);
+    let compose = args[1] == "compose";
+    let dir = if compose { String::from("/run/secrets") } else {
+        assert!(args[1] == "service" || args[1] == "dynamic");
+        let value = std::env::var("CREDENTIALS_DIRECTORY").expect("service credential required");
+        assert!(value.starts_with("/run/credentials/fang-secret-"));
+        value
+    };
+    let path = format!("{}/probe", dir);
+    if args[2] == "allow" {
+        preserve(path.as_str());
+    } else {
+        assert!(!compose && args[2] == "deny");
+        reject(path.as_str());
+    }
+    if compose { reject("/run/secrets/exposed"); }
+    reject(dir.as_str());
+    println!("COMPLETE");
+}

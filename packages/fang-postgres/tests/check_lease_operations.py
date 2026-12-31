@@ -36,6 +36,14 @@ LIFETIME = "a borrowed value doesn't live long enough"
 # not the type checker's separate PrivateField pattern diagnostic.
 PRIVATE = "`SessionLease<LoopbackTransport>` has no visible field `connection`"
 
+SETTLED = """    let mut lease = pool.checkout(TIMEOUT)?;
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let report = lease.settle_transaction(fang_postgres::TransactionMode::ReadCommittedReadOnly, TIMEOUT, &stop, |tx| {
+        assert_eq!(tx.select("SELECT 8", &[])?.rows.len(), 1);
+        Ok(fang_postgres::Settlement::<i32, ()>::Commit(8))
+    });
+"""
+
 # Exact compiler diagnostic strings are taken from the pinned borrowck and
 # typeck message implementations, and the actual external named-field
 # witness. No syntax/parser/"some error" acceptance.
@@ -81,6 +89,13 @@ OWNERSHIP = [
         callback = || read(&mut lease);
     }
     let _result = callback()?;"""),
+    ("settled-equivalent", None, SETTLED + """    assert_eq!(report.outcome, fang_postgres::TransactionOutcome::Committed(8));
+    report.cleanup?;
+    lease = pool.checkout(TIMEOUT)?;
+    let _result = read(&mut lease)?;"""),
+    # A settlement consumes the lease, whether it returned or retired the slot.
+    ("use-after-settlement", MOVED, SETTLED + """    report.cleanup?;
+    let _result = read(&mut lease)?;"""),
 ]
 
 

@@ -1,0 +1,6 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "consumer",
+    deps = ["@fang_files//:fang_files", "@rattle//library/std"],
+)

@@ -758,6 +758,406 @@
       "reexport": "crate::app::App",
       "scope": "experimental_pre_1_core"
     },
+    "fang::BinaryAdmission::Accept|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Accept",
+      "details": {
+        "index": 0,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::pool::ready::binary::BinaryAdmission",
+      "path": "fang::BinaryAdmission::Accept",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryAdmission::Pending|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Pending",
+      "details": {
+        "index": 1,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::pool::ready::binary::BinaryAdmission",
+      "path": "fang::BinaryAdmission::Pending",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryAdmission::Refuse|variant": {
+      "attributes": [],
+      "bindings": {
+        "Response": "crate::protocol::Response"
+      },
+      "declaration": "Refuse ( Response )",
+      "details": {
+        "index": 2,
+        "shape": "tuple"
+      },
+      "kind": "variant",
+      "origin": "crate::pool::ready::binary::BinaryAdmission",
+      "path": "fang::BinaryAdmission::Refuse",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryAdmission|enum": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub enum BinaryAdmission",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::pool::ready::binary::BinaryAdmission",
+      "path": "fang::BinaryAdmission",
+      "reexport": "crate::pool::ready::BinaryAdmission",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryHeaders::add_header|method|impl BinaryHeaders": {
+      "attributes": [],
+      "bindings": {
+        "BinaryHeaders": "crate::protocol::binary_headers::BinaryHeaders",
+        "RequestError": "crate::routing::RequestError"
+      },
+      "declaration": "impl BinaryHeaders ; pub fn add_header ( & mut self , name : & [ u8 ] , value : & [ u8 ] ) -> Result < ( ) , RequestError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl BinaryHeaders"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::binary_headers::BinaryHeaders",
+      "path": "fang::BinaryHeaders::add_header",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryHeaders::content_type|method|impl BinaryHeaders": {
+      "attributes": [],
+      "bindings": {
+        "BinaryHeaders": "crate::protocol::binary_headers::BinaryHeaders",
+        "RequestError": "crate::routing::RequestError"
+      },
+      "declaration": "impl BinaryHeaders ; pub fn content_type ( & mut self , value : & [ u8 ] ) -> Result < ( ) , RequestError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl BinaryHeaders"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::binary_headers::BinaryHeaders",
+      "path": "fang::BinaryHeaders::content_type",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryHeaders|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct BinaryHeaders",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::protocol::binary_headers::BinaryHeaders",
+      "path": "fang::BinaryHeaders",
+      "reexport": "crate::protocol::BinaryHeaders",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryProgress::Bytes|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Bytes ( usize )",
+      "details": {
+        "index": 0,
+        "shape": "tuple"
+      },
+      "kind": "variant",
+      "origin": "crate::pool::ready::binary::BinaryProgress",
+      "path": "fang::BinaryProgress::Bytes",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryProgress::Pending|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Pending",
+      "details": {
+        "index": 1,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::pool::ready::binary::BinaryProgress",
+      "path": "fang::BinaryProgress::Pending",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryProgress|enum": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub enum BinaryProgress",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::pool::ready::binary::BinaryProgress",
+      "path": "fang::BinaryProgress",
+      "reexport": "crate::pool::ready::BinaryProgress",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryReply::Buffered|variant": {
+      "attributes": [],
+      "bindings": {
+        "Response": "crate::protocol::Response"
+      },
+      "declaration": "Buffered ( Response )",
+      "details": {
+        "index": 1,
+        "shape": "tuple"
+      },
+      "kind": "variant",
+      "origin": "crate::pool::ready::binary::BinaryReply",
+      "path": "fang::BinaryReply::Buffered",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryReply::Pending|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Pending",
+      "details": {
+        "index": 0,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::pool::ready::binary::BinaryReply",
+      "path": "fang::BinaryReply::Pending",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryReply::Stream|variant": {
+      "attributes": [],
+      "bindings": {
+        "Status": "crate::protocol::Status",
+        "StreamOptions": "crate::stream::StreamOptions"
+      },
+      "declaration": "Stream ( Status , StreamOptions )",
+      "details": {
+        "index": 2,
+        "shape": "tuple"
+      },
+      "kind": "variant",
+      "origin": "crate::pool::ready::binary::BinaryReply",
+      "path": "fang::BinaryReply::Stream",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryReply|enum": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub enum BinaryReply",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::pool::ready::binary::BinaryReply",
+      "path": "fang::BinaryReply",
+      "reexport": "crate::pool::ready::BinaryReply",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinarySignal::cancel|method|impl BinarySignal": {
+      "attributes": [],
+      "bindings": {
+        "BinarySignal": "crate::pool::ready::binary::BinarySignal",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl BinarySignal ; pub fn cancel ( & self ) -> io :: Result < bool >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl BinarySignal"
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::binary::BinarySignal",
+      "path": "fang::BinarySignal::cancel",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinarySignal::is_cancelled|method|impl BinarySignal": {
+      "attributes": [],
+      "bindings": {
+        "BinarySignal": "crate::pool::ready::binary::BinarySignal"
+      },
+      "declaration": "impl BinarySignal ; pub fn is_cancelled ( & self ) -> bool",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl BinarySignal"
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::binary::BinarySignal",
+      "path": "fang::BinarySignal::is_cancelled",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinarySignal::is_closed|method|impl BinarySignal": {
+      "attributes": [],
+      "bindings": {
+        "BinarySignal": "crate::pool::ready::binary::BinarySignal"
+      },
+      "declaration": "impl BinarySignal ; pub fn is_closed ( & self ) -> bool",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl BinarySignal"
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::binary::BinarySignal",
+      "path": "fang::BinarySignal::is_closed",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinarySignal::notify|method|impl BinarySignal": {
+      "attributes": [],
+      "bindings": {
+        "BinarySignal": "crate::pool::ready::binary::BinarySignal",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl BinarySignal ; pub fn notify ( & self ) -> io :: Result < bool >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl BinarySignal"
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::binary::BinarySignal",
+      "path": "fang::BinarySignal::notify",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinarySignal|struct": {
+      "attributes": [
+        "derive ( Clone )"
+      ],
+      "bindings": {},
+      "declaration": "pub struct BinarySignal",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::pool::ready::binary::BinarySignal",
+      "path": "fang::BinarySignal",
+      "reexport": "crate::pool::ready::BinarySignal",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryStream::admit_request|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryAdmission": "crate::pool::ready::binary::BinaryAdmission",
+        "Request": "crate::protocol::Request"
+      },
+      "declaration": "fn admit_request ( & mut self , _ : & Request ) -> Result < BinaryAdmission , ApplicationError >",
+      "details": {
+        "provided": true
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "fang::BinaryStream::admit_request",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryStream::admit|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryAdmission": "crate::pool::ready::binary::BinaryAdmission"
+      },
+      "declaration": "fn admit ( & mut self ) -> Result < BinaryAdmission , ApplicationError >",
+      "details": {
+        "provided": true
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "fang::BinaryStream::admit",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryStream::consume|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryProgress": "crate::pool::ready::binary::BinaryProgress"
+      },
+      "declaration": "fn consume ( & mut self , data : & [ u8 ] ) -> Result < BinaryProgress , ApplicationError >",
+      "details": {
+        "provided": false
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "fang::BinaryStream::consume",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryStream::headers|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryHeaders": "crate::protocol::binary_headers::BinaryHeaders"
+      },
+      "declaration": "fn headers ( & mut self , _ : & mut BinaryHeaders ) -> Result < ( ) , ApplicationError >",
+      "details": {
+        "provided": true
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "fang::BinaryStream::headers",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryStream::produce|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryProgress": "crate::pool::ready::binary::BinaryProgress"
+      },
+      "declaration": "fn produce ( & mut self , output : & mut [ u8 ] ) -> Result < BinaryProgress , ApplicationError >",
+      "details": {
+        "provided": false
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "fang::BinaryStream::produce",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryStream::reply_request|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryReply": "crate::pool::ready::binary::BinaryReply",
+        "Request": "crate::protocol::Request"
+      },
+      "declaration": "fn reply_request ( & mut self , _ : & Request ) -> Result < BinaryReply , ApplicationError >",
+      "details": {
+        "provided": true
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "fang::BinaryStream::reply_request",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryStream::reply|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryReply": "crate::pool::ready::binary::BinaryReply"
+      },
+      "declaration": "fn reply ( & mut self ) -> Result < BinaryReply , ApplicationError >",
+      "details": {
+        "provided": false
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "fang::BinaryStream::reply",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryStream::work_timeout|method": {
+      "attributes": [],
+      "bindings": {
+        "Duration": "std::time::Duration"
+      },
+      "declaration": "fn work_timeout ( & self ) -> Option < Duration >",
+      "details": {
+        "provided": true
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "fang::BinaryStream::work_timeout",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::BinaryStream|trait": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub trait BinaryStream",
+      "details": {},
+      "kind": "trait",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "fang::BinaryStream",
+      "reexport": "crate::pool::ready::BinaryStream",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::BodyError::Interrupted|variant": {
       "attributes": [],
       "bindings": {},
@@ -1002,6 +1402,97 @@
       "path": "fang::BufferedHttpTransport",
       "scope": "experimental_transport"
     },
+    "fang::ByteRange::Full|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Full",
+      "details": {
+        "index": 0,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::protocol::ranges::ByteRange",
+      "path": "fang::ByteRange::Full",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ByteRange::Partial|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Partial { start : u64 , bytes : u64 }",
+      "details": {
+        "index": 1,
+        "shape": "named"
+      },
+      "kind": "variant",
+      "origin": "crate::protocol::ranges::ByteRange",
+      "path": "fang::ByteRange::Partial",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ByteRange::Unsatisfiable|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Unsatisfiable",
+      "details": {
+        "index": 2,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::protocol::ranges::ByteRange",
+      "path": "fang::ByteRange::Unsatisfiable",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ByteRange|enum": {
+      "attributes": [
+        "derive ( Clone , Copy , Debug , PartialEq , Eq )"
+      ],
+      "bindings": {},
+      "declaration": "pub enum ByteRange",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::protocol::ranges::ByteRange",
+      "path": "fang::ByteRange",
+      "reexport": "crate::protocol::ByteRange",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionChallenge::Bearer|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Bearer",
+      "details": {
+        "index": 0,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::protocol::CompletionChallenge",
+      "path": "fang::CompletionChallenge::Bearer",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionChallenge::Token|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Token",
+      "details": {
+        "index": 1,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::protocol::CompletionChallenge",
+      "path": "fang::CompletionChallenge::Token",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionChallenge|enum": {
+      "attributes": [
+        "derive ( Clone , Copy )"
+      ],
+      "bindings": {},
+      "declaration": "pub enum CompletionChallenge",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::protocol::CompletionChallenge",
+      "path": "fang::CompletionChallenge",
+      "reexport": "crate::protocol::CompletionChallenge",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::CompletionConfig.extra_count|field": {
       "attributes": [],
       "bindings": {},
@@ -1130,6 +1621,21 @@
       "path": "fang::CompletionSender::retry_after",
       "scope": "experimental_pre_1_core"
     },
+    "fang::CompletionSender::see_other|method|impl CompletionSender": {
+      "attributes": [],
+      "bindings": {
+        "CompletionSender": "crate::pool::completion::CompletionSender"
+      },
+      "declaration": "impl CompletionSender ; pub fn see_other ( & mut self , location : & [ u8 ] ) -> bool",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl CompletionSender"
+      },
+      "kind": "method",
+      "origin": "crate::pool::completion::CompletionSender",
+      "path": "fang::CompletionSender::see_other",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::CompletionSender::set_body_owned|method|impl CompletionSender": {
       "attributes": [],
       "bindings": {
@@ -1143,6 +1649,22 @@
       "kind": "method",
       "origin": "crate::pool::completion::CompletionSender",
       "path": "fang::CompletionSender::set_body_owned",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionSender::set_cookie|method|impl CompletionSender": {
+      "attributes": [],
+      "bindings": {
+        "CompletionSender": "crate::pool::completion::CompletionSender",
+        "RequestError": "crate::routing::RequestError"
+      },
+      "declaration": "impl CompletionSender ; pub fn set_cookie ( & mut self , name : & [ u8 ] , value : & [ u8 ] ) -> Result < ( ) , RequestError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl CompletionSender"
+      },
+      "kind": "method",
+      "origin": "crate::pool::completion::CompletionSender",
+      "path": "fang::CompletionSender::set_cookie",
       "scope": "experimental_pre_1_core"
     },
     "fang::CompletionSender::set_status|method|impl CompletionSender": {
@@ -1564,6 +2086,265 @@
       "origin": "crate::routing::ErrorPolicy",
       "path": "fang::ErrorPolicy",
       "reexport": "crate::routing::ErrorPolicy",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventError::Busy|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Busy",
+      "details": {
+        "index": 0,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::sse::EventError",
+      "path": "fang::EventError::Busy",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventError::Closed|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Closed",
+      "details": {
+        "index": 3,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::sse::EventError",
+      "path": "fang::EventError::Closed",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventError::Full|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Full",
+      "details": {
+        "index": 1,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::sse::EventError",
+      "path": "fang::EventError::Full",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventError::TooLarge|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "TooLarge",
+      "details": {
+        "index": 2,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::sse::EventError",
+      "path": "fang::EventError::TooLarge",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventError|enum": {
+      "attributes": [
+        "derive ( Clone , Copy , PartialEq , Eq , Debug )"
+      ],
+      "bindings": {},
+      "declaration": "pub enum EventError",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::sse::EventError",
+      "path": "fang::EventError",
+      "reexport": "crate::sse::EventError",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventId::new|method|impl < 'a > EventId < 'a >": {
+      "attributes": [],
+      "bindings": {
+        "EventId": "crate::sse::EventId"
+      },
+      "declaration": "impl < 'a > EventId < 'a > ; pub fn new ( id : & 'a str ) -> Option < Self >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl < 'a > EventId < 'a >"
+      },
+      "kind": "method",
+      "origin": "crate::sse::EventId",
+      "path": "fang::EventId::new",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventId|struct": {
+      "attributes": [
+        "derive ( Clone , Copy , PartialEq , Eq , Debug )"
+      ],
+      "bindings": {},
+      "declaration": "pub struct EventId < 'a >",
+      "details": {
+        "has_private_fields": true,
+        "shape": "tuple"
+      },
+      "kind": "struct",
+      "origin": "crate::sse::EventId",
+      "path": "fang::EventId",
+      "reexport": "crate::sse::EventId",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventLimits.event_bytes|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub event_bytes : usize",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::sse::EventLimits",
+      "path": "fang::EventLimits.event_bytes",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventLimits.idle|field": {
+      "attributes": [],
+      "bindings": {
+        "Duration": "std::time::Duration"
+      },
+      "declaration": "pub idle : Duration",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::sse::EventLimits",
+      "path": "fang::EventLimits.idle",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventLimits.lifetime|field": {
+      "attributes": [],
+      "bindings": {
+        "Duration": "std::time::Duration"
+      },
+      "declaration": "pub lifetime : Duration",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::sse::EventLimits",
+      "path": "fang::EventLimits.lifetime",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventLimits.pending|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub pending : usize",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::sse::EventLimits",
+      "path": "fang::EventLimits.pending",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventLimits|struct": {
+      "attributes": [
+        "derive ( Clone , Copy )"
+      ],
+      "bindings": {},
+      "declaration": "pub struct EventLimits",
+      "details": {
+        "has_private_fields": false,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::sse::EventLimits",
+      "path": "fang::EventLimits",
+      "reexport": "crate::sse::EventLimits",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventSender::cancel|method|impl EventSender": {
+      "attributes": [],
+      "bindings": {
+        "EventSender": "crate::sse::EventSender"
+      },
+      "declaration": "impl EventSender ; pub fn cancel ( self )",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl EventSender"
+      },
+      "kind": "method",
+      "origin": "crate::sse::EventSender",
+      "path": "fang::EventSender::cancel",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventSender::is_closed|method|impl EventSender": {
+      "attributes": [],
+      "bindings": {
+        "EventSender": "crate::sse::EventSender"
+      },
+      "declaration": "impl EventSender ; pub fn is_closed ( & self ) -> bool",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl EventSender"
+      },
+      "kind": "method",
+      "origin": "crate::sse::EventSender",
+      "path": "fang::EventSender::is_closed",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventSender::send_data|method|impl EventSender": {
+      "attributes": [],
+      "bindings": {
+        "EventError": "crate::sse::EventError",
+        "EventSender": "crate::sse::EventSender"
+      },
+      "declaration": "impl EventSender ; pub fn send_data ( & mut self , text : & str ) -> Result < ( ) , EventError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl EventSender"
+      },
+      "kind": "method",
+      "origin": "crate::sse::EventSender",
+      "path": "fang::EventSender::send_data",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventSender::send_event|method|impl EventSender": {
+      "attributes": [],
+      "bindings": {
+        "EventError": "crate::sse::EventError",
+        "EventId": "crate::sse::EventId",
+        "EventSender": "crate::sse::EventSender"
+      },
+      "declaration": "impl EventSender ; pub fn send_event ( & mut self , id : EventId < '_ > , text : & str ) -> Result < ( ) , EventError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl EventSender"
+      },
+      "kind": "method",
+      "origin": "crate::sse::EventSender",
+      "path": "fang::EventSender::send_event",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventSender|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct EventSender",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::sse::EventSender",
+      "path": "fang::EventSender",
+      "reexport": "crate::sse::EventSender",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventSender|trait_impl|impl Drop for EventSender": {
+      "attributes": [],
+      "bindings": {
+        "EventSender": "crate::sse::EventSender"
+      },
+      "declaration": "impl Drop for EventSender",
+      "details": {},
+      "kind": "trait_impl",
+      "origin": "crate::sse::EventSender",
+      "path": "fang::EventSender",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::EventSender|trait_impl|impl Drop for EventSender::drop|method": {
+      "attributes": [],
+      "bindings": {
+        "EventSender": "crate::sse::EventSender"
+      },
+      "declaration": "impl Drop for EventSender ; fn drop ( & mut self )",
+      "details": {
+        "impl_header": "impl Drop for EventSender"
+      },
+      "kind": "trait_method",
+      "origin": "crate::sse::EventSender",
+      "path": "fang::EventSender::drop",
       "scope": "experimental_pre_1_core"
     },
     "fang::Http2Config.connections|field": {
@@ -2400,6 +3181,23 @@
       "path": "fang::JsonBuffer::object",
       "scope": "experimental_pre_1_core"
     },
+    "fang::JsonBuffer::quoted|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonError": "crate::json::JsonError",
+        "JsonQuoted": "crate::json_record::JsonQuoted"
+      },
+      "declaration": "impl JsonBuffer ; pub fn quoted ( mut self , key : Option < & str > , value : & JsonQuoted ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::quoted",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::JsonBuffer::reuse|method|impl JsonBuffer": {
       "attributes": [],
       "bindings": {
@@ -2414,6 +3212,23 @@
       "kind": "method",
       "origin": "crate::json_record::JsonBuffer",
       "path": "fang::JsonBuffer::reuse",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonBuffer::string_ref|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonError": "crate::json::JsonError",
+        "JsonStringRef": "crate::json::JsonStringRef"
+      },
+      "declaration": "impl JsonBuffer ; pub fn string_ref ( mut self , key : Option < & str > , text : & JsonStringRef < '_ > ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::string_ref",
       "scope": "experimental_pre_1_core"
     },
     "fang::JsonBuffer::string|method|impl JsonBuffer": {
@@ -2446,6 +3261,23 @@
       "kind": "method",
       "origin": "crate::json_record::JsonBuffer",
       "path": "fang::JsonBuffer::with_capacity",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonBuffer::write_array|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonError": "crate::json::JsonError",
+        "JsonLimits": "crate::json::JsonLimits"
+      },
+      "declaration": "impl JsonBuffer ; pub fn write_array < F : FnMut ( JsonBuffer , usize ) -> Result < JsonBuffer , JsonError > > ( limits : JsonLimits , capacity : usize , rows : usize , mut append : F , ) -> Result < Vec < u8 > , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::write_array",
       "scope": "experimental_pre_1_core"
     },
     "fang::JsonBuffer|struct": {
@@ -2616,6 +3448,47 @@
       "origin": "crate::json::JsonFieldError",
       "path": "fang::JsonFieldError",
       "reexport": "crate::json::JsonFieldError",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonIndexError::Document|variant": {
+      "attributes": [],
+      "bindings": {
+        "JsonError": "crate::json::JsonError"
+      },
+      "declaration": "Document ( JsonError )",
+      "details": {
+        "index": 0,
+        "shape": "tuple"
+      },
+      "kind": "variant",
+      "origin": "crate::json_tree::JsonIndexError",
+      "path": "fang::JsonIndexError::Document",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonIndexError::IndexFull|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "IndexFull",
+      "details": {
+        "index": 1,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::json_tree::JsonIndexError",
+      "path": "fang::JsonIndexError::IndexFull",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonIndexError|enum": {
+      "attributes": [
+        "derive ( Debug )"
+      ],
+      "bindings": {},
+      "declaration": "pub enum JsonIndexError",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::json_tree::JsonIndexError",
+      "path": "fang::JsonIndexError",
+      "reexport": "crate::json_tree::JsonIndexError",
       "scope": "experimental_pre_1_core"
     },
     "fang::JsonIntegerError::Lookup|variant": {
@@ -2872,6 +3745,37 @@
       "reexport": "crate::json_record::JsonObject",
       "scope": "experimental_pre_1_core"
     },
+    "fang::JsonQuoted::new|method|impl JsonQuoted": {
+      "attributes": [],
+      "bindings": {
+        "JsonError": "crate::json::JsonError",
+        "JsonLimits": "crate::json::JsonLimits",
+        "JsonQuoted": "crate::json_record::JsonQuoted"
+      },
+      "declaration": "impl JsonQuoted ; pub fn new ( bytes : & [ u8 ] , limits : JsonLimits ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonQuoted"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonQuoted",
+      "path": "fang::JsonQuoted::new",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonQuoted|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct JsonQuoted",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::json_record::JsonQuoted",
+      "path": "fang::JsonQuoted",
+      "reexport": "crate::json_record::JsonQuoted",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::JsonRecordError::Document|variant": {
       "attributes": [],
       "bindings": {},
@@ -3017,6 +3921,52 @@
       "origin": "crate::json_record::JsonRecordError",
       "path": "fang::JsonRecordError",
       "reexport": "crate::json_record::JsonRecordError",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonStringRef::is_plain_ascii|method|impl < 'a > JsonStringRef < 'a >": {
+      "attributes": [],
+      "bindings": {
+        "JsonStringRef": "crate::json::JsonStringRef"
+      },
+      "declaration": "impl < 'a > JsonStringRef < 'a > ; pub fn is_plain_ascii ( & self ) -> bool",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl < 'a > JsonStringRef < 'a >"
+      },
+      "kind": "method",
+      "origin": "crate::json::JsonStringRef",
+      "path": "fang::JsonStringRef::is_plain_ascii",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonStringRef::new|method|impl < 'a > JsonStringRef < 'a >": {
+      "attributes": [],
+      "bindings": {
+        "JsonError": "crate::json::JsonError",
+        "JsonLimits": "crate::json::JsonLimits",
+        "JsonStringRef": "crate::json::JsonStringRef"
+      },
+      "declaration": "impl < 'a > JsonStringRef < 'a > ; pub fn new ( bytes : & 'a [ u8 ] , limits : JsonLimits ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl < 'a > JsonStringRef < 'a >"
+      },
+      "kind": "method",
+      "origin": "crate::json::JsonStringRef",
+      "path": "fang::JsonStringRef::new",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonStringRef|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct JsonStringRef < 'a >",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::json::JsonStringRef",
+      "path": "fang::JsonStringRef",
+      "reexport": "crate::json::JsonStringRef",
       "scope": "experimental_pre_1_core"
     },
     "fang::JsonText::as_bytes|method|impl < 'a > JsonText < 'a >": {
@@ -3208,6 +4158,22 @@
       "path": "fang::JsonValue::boolean",
       "scope": "experimental_pre_1_core"
     },
+    "fang::JsonValue::borrow_string|method|impl < 'a > JsonValue < 'a >": {
+      "attributes": [],
+      "bindings": {
+        "InputError": "crate::input_error::InputError",
+        "JsonValue": "crate::json_tree::JsonValue"
+      },
+      "declaration": "impl < 'a > JsonValue < 'a > ; pub fn borrow_string ( & self ) -> Result < Option < & 'a [ u8 ] > , InputError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl < 'a > JsonValue < 'a >"
+      },
+      "kind": "method",
+      "origin": "crate::json_tree::JsonValue",
+      "path": "fang::JsonValue::borrow_string",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::JsonValue::field|method|impl < 'a > JsonValue < 'a >": {
       "attributes": [],
       "bindings": {
@@ -3270,6 +4236,22 @@
       "kind": "method",
       "origin": "crate::json_tree::JsonValue",
       "path": "fang::JsonValue::items",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonValue::member_count|method|impl < 'a > JsonValue < 'a >": {
+      "attributes": [],
+      "bindings": {
+        "InputError": "crate::input_error::InputError",
+        "JsonValue": "crate::json_tree::JsonValue"
+      },
+      "declaration": "impl < 'a > JsonValue < 'a > ; pub fn member_count ( & self ) -> Result < usize , InputError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl < 'a > JsonValue < 'a >"
+      },
+      "kind": "method",
+      "origin": "crate::json_tree::JsonValue",
+      "path": "fang::JsonValue::member_count",
       "scope": "experimental_pre_1_core"
     },
     "fang::JsonValue::nullable|method|impl < 'a > JsonValue < 'a >": {
@@ -3651,6 +4633,56 @@
       "reexport": "crate::protocol::MultipartError",
       "scope": "experimental_pre_1_core"
     },
+    "fang::MultipartEvent::Begin|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Begin { name : & 'a [ u8 ] , filename : Option < & 'a [ u8 ] > , content_type : Option < & 'a [ u8 ] > , headers : & 'a [ u8 ] , }",
+      "details": {
+        "index": 0,
+        "shape": "named"
+      },
+      "kind": "variant",
+      "origin": "crate::protocol::multipart::stream::MultipartEvent",
+      "path": "fang::MultipartEvent::Begin",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::MultipartEvent::Data|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Data ( & 'a [ u8 ] )",
+      "details": {
+        "index": 1,
+        "shape": "tuple"
+      },
+      "kind": "variant",
+      "origin": "crate::protocol::multipart::stream::MultipartEvent",
+      "path": "fang::MultipartEvent::Data",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::MultipartEvent::End|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "End",
+      "details": {
+        "index": 2,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::protocol::multipart::stream::MultipartEvent",
+      "path": "fang::MultipartEvent::End",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::MultipartEvent|enum": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub enum MultipartEvent < 'a >",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::protocol::multipart::stream::MultipartEvent",
+      "path": "fang::MultipartEvent",
+      "reexport": "crate::protocol::MultipartEvent",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::MultipartLimits.field_bytes|field": {
       "attributes": [],
       "bindings": {},
@@ -3795,6 +4827,109 @@
       "reexport": "crate::protocol::MultipartPart",
       "scope": "experimental_pre_1_core"
     },
+    "fang::MultipartStream::finish|method|impl MultipartStream": {
+      "attributes": [],
+      "bindings": {
+        "MultipartError": "crate::protocol::multipart::MultipartError",
+        "MultipartStream": "crate::protocol::multipart::stream::MultipartStream"
+      },
+      "declaration": "impl MultipartStream ; pub fn finish ( self ) -> Result < ( ) , MultipartError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl MultipartStream"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::multipart::stream::MultipartStream",
+      "path": "fang::MultipartStream::finish",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::MultipartStream::has_final_crlf|method|impl MultipartStream": {
+      "attributes": [],
+      "bindings": {
+        "MultipartStream": "crate::protocol::multipart::stream::MultipartStream"
+      },
+      "declaration": "impl MultipartStream ; pub fn has_final_crlf ( & self ) -> bool",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl MultipartStream"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::multipart::stream::MultipartStream",
+      "path": "fang::MultipartStream::has_final_crlf",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::MultipartStream::push|method|impl MultipartStream": {
+      "attributes": [],
+      "bindings": {
+        "MultipartEvent": "crate::protocol::multipart::stream::MultipartEvent",
+        "MultipartStream": "crate::protocol::multipart::stream::MultipartStream",
+        "MultipartStreamError": "crate::protocol::multipart::stream::MultipartStreamError"
+      },
+      "declaration": "impl MultipartStream ; pub fn push < E , F : FnMut ( MultipartEvent < '_ > ) -> Result < ( ) , E > > ( & mut self , input : & [ u8 ] , sink : & mut F ) -> Result < ( ) , MultipartStreamError < E > >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl MultipartStream"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::multipart::stream::MultipartStream",
+      "path": "fang::MultipartStream::push",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::MultipartStreamError::Input|variant": {
+      "attributes": [],
+      "bindings": {
+        "MultipartError": "crate::protocol::multipart::MultipartError"
+      },
+      "declaration": "Input ( MultipartError )",
+      "details": {
+        "index": 0,
+        "shape": "tuple"
+      },
+      "kind": "variant",
+      "origin": "crate::protocol::multipart::stream::MultipartStreamError",
+      "path": "fang::MultipartStreamError::Input",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::MultipartStreamError::Sink|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Sink ( E )",
+      "details": {
+        "index": 1,
+        "shape": "tuple"
+      },
+      "kind": "variant",
+      "origin": "crate::protocol::multipart::stream::MultipartStreamError",
+      "path": "fang::MultipartStreamError::Sink",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::MultipartStreamError|enum": {
+      "attributes": [
+        "derive ( Debug )"
+      ],
+      "bindings": {},
+      "declaration": "pub enum MultipartStreamError < E >",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::protocol::multipart::stream::MultipartStreamError",
+      "path": "fang::MultipartStreamError",
+      "reexport": "crate::protocol::MultipartStreamError",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::MultipartStream|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct MultipartStream",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::protocol::multipart::stream::MultipartStream",
+      "path": "fang::MultipartStream",
+      "reexport": "crate::protocol::MultipartStream",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::QueryIntegerError::Empty|variant": {
       "attributes": [],
       "bindings": {},
@@ -3871,6 +5006,320 @@
       "origin": "crate::protocol::QueryIntegerError",
       "path": "fang::QueryIntegerError",
       "reexport": "crate::protocol::QueryIntegerError",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyEvents::new|method|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > ReadyEvents < F >": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinarySignal": "crate::pool::ready::binary::BinarySignal",
+        "EventLimits": "crate::sse::EventLimits",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents",
+        "Request": "crate::protocol::Request"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > ReadyEvents < F > ; pub fn new ( request : & Request , signal : BinarySignal , limits : EventLimits , open : F ) -> Result < Self , ApplicationError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > ReadyEvents < F >"
+      },
+      "kind": "method",
+      "origin": "crate::sse::ReadyEvents",
+      "path": "fang::ReadyEvents::new",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyEvents|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct ReadyEvents < F >",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::sse::ReadyEvents",
+      "path": "fang::ReadyEvents",
+      "reexport": "crate::sse::ReadyEvents",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >",
+      "details": {},
+      "kind": "trait_impl",
+      "origin": "crate::sse::ReadyEvents",
+      "path": "fang::ReadyEvents",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::consume|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryProgress": "crate::pool::ready::binary::BinaryProgress",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn consume ( & mut self , _ : & [ u8 ] ) -> Result < BinaryProgress , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::sse::ReadyEvents",
+      "path": "fang::ReadyEvents::consume",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::headers|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryHeaders": "crate::protocol::binary_headers::BinaryHeaders",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn headers ( & mut self , headers : & mut BinaryHeaders ) -> Result < ( ) , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::sse::ReadyEvents",
+      "path": "fang::ReadyEvents::headers",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::produce|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryProgress": "crate::pool::ready::binary::BinaryProgress",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn produce ( & mut self , output : & mut [ u8 ] ) -> Result < BinaryProgress , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::sse::ReadyEvents",
+      "path": "fang::ReadyEvents::produce",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::reply|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryReply": "crate::pool::ready::binary::BinaryReply",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn reply ( & mut self ) -> Result < BinaryReply , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::sse::ReadyEvents",
+      "path": "fang::ReadyEvents::reply",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyHttpConfig.completion|field": {
+      "attributes": [],
+      "bindings": {
+        "CompletionConfig": "crate::server::CompletionConfig"
+      },
+      "declaration": "pub completion : Option < CompletionConfig >",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::pool::ready::ReadyHttpConfig",
+      "path": "fang::ReadyHttpConfig.completion",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyHttpConfig.connections|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub connections : usize",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::pool::ready::ReadyHttpConfig",
+      "path": "fang::ReadyHttpConfig.connections",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyHttpConfig.handshake_timeout|field": {
+      "attributes": [],
+      "bindings": {
+        "Duration": "std::time::Duration"
+      },
+      "declaration": "pub handshake_timeout : Duration",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::pool::ready::ReadyHttpConfig",
+      "path": "fang::ReadyHttpConfig.handshake_timeout",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyHttpConfig.max_requests|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub max_requests : usize",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::pool::ready::ReadyHttpConfig",
+      "path": "fang::ReadyHttpConfig.max_requests",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyHttpConfig|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct ReadyHttpConfig",
+      "details": {
+        "has_private_fields": false,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::pool::ready::ReadyHttpConfig",
+      "path": "fang::ReadyHttpConfig",
+      "reexport": "crate::pool::ready::ReadyHttpConfig",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyHttpTransport::socket|method": {
+      "attributes": [],
+      "bindings": {
+        "TcpStream": "std::net::TcpStream"
+      },
+      "declaration": "fn socket ( & self ) -> & TcpStream",
+      "details": {
+        "provided": false
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::ReadyHttpTransport",
+      "path": "fang::ReadyHttpTransport::socket",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyHttpTransport::try_handshake|method": {
+      "attributes": [],
+      "bindings": {
+        "ReadyStep": "crate::pool::ready::ReadyStep",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "fn try_handshake ( & mut self ) -> io :: Result < ReadyStep >",
+      "details": {
+        "provided": false
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::ReadyHttpTransport",
+      "path": "fang::ReadyHttpTransport::try_handshake",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyHttpTransport::try_read|method": {
+      "attributes": [],
+      "bindings": {
+        "ReadyStep": "crate::pool::ready::ReadyStep",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "fn try_read ( & mut self , data : & mut [ u8 ] ) -> io :: Result < ReadyStep >",
+      "details": {
+        "provided": false
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::ReadyHttpTransport",
+      "path": "fang::ReadyHttpTransport::try_read",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyHttpTransport::try_shutdown|method": {
+      "attributes": [],
+      "bindings": {
+        "ReadyStep": "crate::pool::ready::ReadyStep",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "fn try_shutdown ( & mut self ) -> io :: Result < ReadyStep >",
+      "details": {
+        "provided": false
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::ReadyHttpTransport",
+      "path": "fang::ReadyHttpTransport::try_shutdown",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyHttpTransport::try_write|method": {
+      "attributes": [],
+      "bindings": {
+        "ReadyStep": "crate::pool::ready::ReadyStep",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "fn try_write ( & mut self , data : & [ u8 ] ) -> io :: Result < ReadyStep >",
+      "details": {
+        "provided": false
+      },
+      "kind": "method",
+      "origin": "crate::pool::ready::ReadyHttpTransport",
+      "path": "fang::ReadyHttpTransport::try_write",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyHttpTransport|trait": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub trait ReadyHttpTransport",
+      "details": {},
+      "kind": "trait",
+      "origin": "crate::pool::ready::ReadyHttpTransport",
+      "path": "fang::ReadyHttpTransport",
+      "reexport": "crate::pool::ready::ReadyHttpTransport",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyStep::Complete|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Complete ( usize )",
+      "details": {
+        "index": 0,
+        "shape": "tuple"
+      },
+      "kind": "variant",
+      "origin": "crate::pool::ready::ReadyStep",
+      "path": "fang::ReadyStep::Complete",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyStep::Read|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Read",
+      "details": {
+        "index": 1,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::pool::ready::ReadyStep",
+      "path": "fang::ReadyStep::Read",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyStep::Write|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Write",
+      "details": {
+        "index": 2,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::pool::ready::ReadyStep",
+      "path": "fang::ReadyStep::Write",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::ReadyStep|enum": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub enum ReadyStep",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::pool::ready::ReadyStep",
+      "path": "fang::ReadyStep",
+      "reexport": "crate::pool::ready::ReadyStep",
       "scope": "experimental_pre_1_core"
     },
     "fang::Redirect::Found|variant": {
@@ -4081,6 +5530,22 @@
       "path": "fang::Request::body",
       "scope": "experimental_pre_1_core"
     },
+    "fang::Request::byte_range|method|impl Request": {
+      "attributes": [],
+      "bindings": {
+        "ByteRange": "crate::protocol::ranges::ByteRange",
+        "Request": "crate::protocol::Request"
+      },
+      "declaration": "impl Request ; pub fn byte_range ( & self , length : u64 , strong_etag : & [ u8 ] ) -> ByteRange",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Request"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Request",
+      "path": "fang::Request::byte_range",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::Request::client_ip|method|impl Request": {
       "attributes": [],
       "bindings": {
@@ -4162,6 +5627,21 @@
       "path": "fang::Request::form_values",
       "scope": "experimental_pre_1_core"
     },
+    "fang::Request::has_header|method|impl Request": {
+      "attributes": [],
+      "bindings": {
+        "Request": "crate::protocol::Request"
+      },
+      "declaration": "impl Request ; pub fn has_header ( & self , name : & [ u8 ] ) -> bool",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Request"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Request",
+      "path": "fang::Request::has_header",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::Request::header_values|method|impl Request": {
       "attributes": [],
       "bindings": {
@@ -4175,6 +5655,21 @@
       "kind": "method",
       "origin": "crate::protocol::Request",
       "path": "fang::Request::header_values",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Request::header|method|impl Request": {
+      "attributes": [],
+      "bindings": {
+        "Request": "crate::protocol::Request"
+      },
+      "declaration": "impl Request ; pub fn header ( & self , name : & [ u8 ] ) -> Option < & [ u8 ] >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Request"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Request",
+      "path": "fang::Request::header",
       "scope": "experimental_pre_1_core"
     },
     "fang::Request::http2_context|method|impl Request": {
@@ -4207,6 +5702,24 @@
       "origin": "crate::protocol::Request",
       "path": "fang::Request::http2_headers",
       "scope": "experimental_transport"
+    },
+    "fang::Request::indexed_json|method|impl Request": {
+      "attributes": [],
+      "bindings": {
+        "JsonIndexError": "crate::json_tree::JsonIndexError",
+        "JsonLimits": "crate::json::JsonLimits",
+        "JsonTree": "crate::json_tree::JsonTree",
+        "Request": "crate::protocol::Request"
+      },
+      "declaration": "impl Request ; pub fn indexed_json ( & self , limits : JsonLimits ) -> Result < JsonTree < '_ > , JsonIndexError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Request"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Request",
+      "path": "fang::Request::indexed_json",
+      "scope": "experimental_pre_1_core"
     },
     "fang::Request::interruption|method|impl Request": {
       "attributes": [],
@@ -4329,6 +5842,22 @@
       "path": "fang::Request::json",
       "scope": "experimental_pre_1_core"
     },
+    "fang::Request::matches_if_none_match|method|impl Request": {
+      "attributes": [],
+      "bindings": {
+        "Request": "crate::protocol::Request",
+        "RequestError": "crate::routing::RequestError"
+      },
+      "declaration": "impl Request ; pub fn matches_if_none_match ( & self , entity_tag : & [ u8 ] ) -> Result < bool , RequestError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Request"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Request",
+      "path": "fang::Request::matches_if_none_match",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::Request::method|method|impl Request": {
       "attributes": [],
       "bindings": {
@@ -4342,6 +5871,24 @@
       "kind": "method",
       "origin": "crate::protocol::Request",
       "path": "fang::Request::method",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Request::multipart_stream|method|impl Request": {
+      "attributes": [],
+      "bindings": {
+        "MultipartError": "crate::protocol::multipart::MultipartError",
+        "MultipartLimits": "crate::protocol::multipart::MultipartLimits",
+        "MultipartStream": "crate::protocol::multipart::stream::MultipartStream",
+        "Request": "crate::protocol::Request"
+      },
+      "declaration": "impl Request ; pub fn multipart_stream ( & self , limits : & MultipartLimits ) -> Result < MultipartStream , MultipartError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Request"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Request",
+      "path": "fang::Request::multipart_stream",
       "scope": "experimental_pre_1_core"
     },
     "fang::Request::multipart|method|impl Request": {
@@ -4502,6 +6049,22 @@
       "kind": "method",
       "origin": "crate::protocol::Request",
       "path": "fang::Request::target",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Request::unique_header|method|impl Request": {
+      "attributes": [],
+      "bindings": {
+        "Request": "crate::protocol::Request",
+        "RequestError": "crate::routing::RequestError"
+      },
+      "declaration": "impl Request ; pub fn unique_header ( & self , name : & [ u8 ] ) -> Result < Option < & [ u8 ] > , RequestError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Request"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Request",
+      "path": "fang::Request::unique_header",
       "scope": "experimental_pre_1_core"
     },
     "fang::RequestError|type": {
@@ -4951,6 +6514,22 @@
       "path": "fang::Response::defer_readable",
       "scope": "experimental_pre_1_core"
     },
+    "fang::Response::head_length|method|impl Response": {
+      "attributes": [],
+      "bindings": {
+        "RequestError": "crate::routing::RequestError",
+        "Response": "crate::protocol::Response"
+      },
+      "declaration": "impl Response ; pub fn head_length ( & mut self , bytes : usize ) -> Result < ( ) , RequestError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Response"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Response",
+      "path": "fang::Response::head_length",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::Response::html|method|impl Response": {
       "attributes": [],
       "bindings": {
@@ -5139,7 +6718,7 @@
         "Response": "crate::protocol::Response",
         "crate::StreamWriter": "crate::stream::StreamWriter"
       },
-      "declaration": "impl Response ; pub fn sse < F > ( producer : F ) -> Self where F : Fn ( & mut crate :: StreamWriter ) -> Result < ( ) , RequestError > + Send + Sync + 'static",
+      "declaration": "impl Response ; pub fn sse < F > ( producer : F ) -> Self where F : FnOnce ( & mut crate :: StreamWriter ) -> Result < ( ) , RequestError > + Send + Sync + 'static",
       "details": {
         "impl_attributes": [],
         "impl_header": "impl Response"
@@ -5149,6 +6728,25 @@
       "path": "fang::Response::sse",
       "scope": "experimental_pre_1_core"
     },
+    "fang::Response::stream_with|method|impl Response": {
+      "attributes": [],
+      "bindings": {
+        "RequestError": "crate::routing::RequestError",
+        "Response": "crate::protocol::Response",
+        "Status": "crate::protocol::Status",
+        "crate::StreamOptions": "crate::stream::StreamOptions",
+        "crate::StreamWriter": "crate::stream::StreamWriter"
+      },
+      "declaration": "impl Response ; pub fn stream_with < F > ( status : Status , options : crate :: StreamOptions , producer : F ) -> Result < Self , RequestError > where F : FnOnce ( & mut crate :: StreamWriter ) -> Result < ( ) , RequestError > + Send + Sync + 'static",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Response"
+      },
+      "kind": "method",
+      "origin": "crate::protocol::Response",
+      "path": "fang::Response::stream_with",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::Response::stream|method|impl Response": {
       "attributes": [],
       "bindings": {
@@ -5156,7 +6754,7 @@
         "Response": "crate::protocol::Response",
         "crate::StreamWriter": "crate::stream::StreamWriter"
       },
-      "declaration": "impl Response ; pub fn stream < F > ( producer : F ) -> Self where F : Fn ( & mut crate :: StreamWriter ) -> Result < ( ) , RequestError > + Send + Sync + 'static",
+      "declaration": "impl Response ; pub fn stream < F > ( producer : F ) -> Self where F : FnOnce ( & mut crate :: StreamWriter ) -> Result < ( ) , RequestError > + Send + Sync + 'static",
       "details": {
         "impl_attributes": [],
         "impl_header": "impl Response"
@@ -5404,6 +7002,73 @@
       "kind": "method",
       "origin": "crate::routing::RouterBuilder",
       "path": "fang::RouterBuilder::add_group_pattern",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RouterBuilder::add_pattern_with_binary|method|impl RouterBuilder": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinarySignal": "crate::pool::ready::binary::BinarySignal",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "BodyLimits": "crate::body_reader::BodyLimits",
+        "ContextLayer": "crate::routing::ContextLayer",
+        "Request": "crate::protocol::Request",
+        "RequestError": "crate::routing::RequestError",
+        "RequestValues": "crate::context::RequestValues",
+        "RouterBuilder": "crate::routing::RouterBuilder"
+      },
+      "declaration": "impl RouterBuilder ; pub fn add_pattern_with_binary < F , S > ( & mut self , method : & [ u8 ] , pattern : & [ u8 ] , limits : BodyLimits , handler : F , layers : & [ ContextLayer ] ) -> Result < ( ) , RequestError > where F : Fn ( & Request , & mut RequestValues , BinarySignal ) -> Result < S , ApplicationError > + Send + Sync + 'static , S : BinaryStream + 'static",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl RouterBuilder"
+      },
+      "kind": "method",
+      "origin": "crate::routing::RouterBuilder",
+      "path": "fang::RouterBuilder::add_pattern_with_binary",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RouterBuilder::add_pattern_with_completion_challenge|method|impl RouterBuilder": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "CompletionChallenge": "crate::protocol::CompletionChallenge",
+        "CompletionSender": "crate::pool::completion::CompletionSender",
+        "ContextLayer": "crate::routing::ContextLayer",
+        "Request": "crate::protocol::Request",
+        "RequestError": "crate::routing::RequestError",
+        "RequestValues": "crate::context::RequestValues",
+        "RouterBuilder": "crate::routing::RouterBuilder"
+      },
+      "declaration": "impl RouterBuilder ; pub fn add_pattern_with_completion_challenge < F > ( & mut self , method : & [ u8 ] , pattern : & [ u8 ] , body_cap : usize , challenge : CompletionChallenge , handler : F , layers : & [ ContextLayer ] ) -> Result < ( ) , RequestError > where F : Fn ( & Request , & mut RequestValues , CompletionSender ) -> Result < ( ) , ApplicationError > + Send + Sync + 'static",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl RouterBuilder"
+      },
+      "kind": "method",
+      "origin": "crate::routing::RouterBuilder",
+      "path": "fang::RouterBuilder::add_pattern_with_completion_challenge",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RouterBuilder::add_pattern_with_completion_policy|method|impl RouterBuilder": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "CompletionChallenge": "crate::protocol::CompletionChallenge",
+        "CompletionSender": "crate::pool::completion::CompletionSender",
+        "ContextLayer": "crate::routing::ContextLayer",
+        "Request": "crate::protocol::Request",
+        "RequestError": "crate::routing::RequestError",
+        "RequestValues": "crate::context::RequestValues",
+        "RouterBuilder": "crate::routing::RouterBuilder"
+      },
+      "declaration": "impl RouterBuilder ; pub fn add_pattern_with_completion_policy < F > ( & mut self , method : & [ u8 ] , pattern : & [ u8 ] , body_cap : usize , challenge : CompletionChallenge , fields : & [ ( & [ u8 ] , & [ u8 ] ) ] , handler : F , layers : & [ ContextLayer ] ) -> Result < ( ) , RequestError > where F : Fn ( & Request , & mut RequestValues , CompletionSender ) -> Result < ( ) , ApplicationError > + Send + Sync + 'static",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl RouterBuilder"
+      },
+      "kind": "method",
+      "origin": "crate::routing::RouterBuilder",
+      "path": "fang::RouterBuilder::add_pattern_with_completion_policy",
       "scope": "experimental_pre_1_core"
     },
     "fang::RouterBuilder::add_pattern_with_completion|method|impl RouterBuilder": {
@@ -6512,7 +8177,7 @@
       "bindings": {},
       "declaration": "BadGateway",
       "details": {
-        "index": 18,
+        "index": 19,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6525,7 +8190,7 @@
       "bindings": {},
       "declaration": "BadRequest",
       "details": {
-        "index": 6,
+        "index": 7,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6538,7 +8203,7 @@
       "bindings": {},
       "declaration": "Conflict",
       "details": {
-        "index": 11,
+        "index": 12,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6564,7 +8229,7 @@
       "bindings": {},
       "declaration": "Forbidden",
       "details": {
-        "index": 8,
+        "index": 9,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6577,7 +8242,7 @@
       "bindings": {},
       "declaration": "Gone",
       "details": {
-        "index": 12,
+        "index": 13,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6590,7 +8255,7 @@
       "bindings": {},
       "declaration": "InternalServerError",
       "details": {
-        "index": 17,
+        "index": 18,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6616,7 +8281,7 @@
       "bindings": {},
       "declaration": "NotAcceptable",
       "details": {
-        "index": 10,
+        "index": 11,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6629,7 +8294,7 @@
       "bindings": {},
       "declaration": "NotFound",
       "details": {
-        "index": 9,
+        "index": 10,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6642,7 +8307,7 @@
       "bindings": {},
       "declaration": "NotModified",
       "details": {
-        "index": 5,
+        "index": 6,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6670,7 +8335,7 @@
       },
       "declaration": "Other ( StatusCode )",
       "details": {
-        "index": 20,
+        "index": 21,
         "shape": "tuple"
       },
       "kind": "variant",
@@ -6678,12 +8343,25 @@
       "path": "fang::Status::Other",
       "scope": "experimental_pre_1_core"
     },
+    "fang::Status::PartialContent|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "PartialContent",
+      "details": {
+        "index": 5,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::protocol::Status",
+      "path": "fang::Status::PartialContent",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::Status::PreconditionFailed|variant": {
       "attributes": [],
       "bindings": {},
       "declaration": "PreconditionFailed",
       "details": {
-        "index": 13,
+        "index": 14,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6709,7 +8387,7 @@
       "bindings": {},
       "declaration": "ServiceUnavailable",
       "details": {
-        "index": 19,
+        "index": 20,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6722,7 +8400,7 @@
       "bindings": {},
       "declaration": "TooManyRequests",
       "details": {
-        "index": 16,
+        "index": 17,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6735,7 +8413,7 @@
       "bindings": {},
       "declaration": "Unauthorized",
       "details": {
-        "index": 7,
+        "index": 8,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6748,7 +8426,7 @@
       "bindings": {},
       "declaration": "UnprocessableContent",
       "details": {
-        "index": 15,
+        "index": 16,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6761,7 +8439,7 @@
       "bindings": {},
       "declaration": "UnsupportedMediaType",
       "details": {
-        "index": 14,
+        "index": 15,
         "shape": "unit"
       },
       "kind": "variant",
@@ -6807,6 +8485,69 @@
       "origin": "crate::protocol::Status",
       "path": "fang::Status",
       "reexport": "crate::protocol::Status",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::StreamOptions.cancel|field": {
+      "attributes": [],
+      "bindings": {
+        "Arc": "std::sync::Arc",
+        "AtomicBool": "std::sync::atomic::AtomicBool"
+      },
+      "declaration": "pub cancel : Option < Arc < AtomicBool > >",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::stream::StreamOptions",
+      "path": "fang::StreamOptions.cancel",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::StreamOptions.content_length|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub content_length : Option < usize >",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::stream::StreamOptions",
+      "path": "fang::StreamOptions.content_length",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::StreamOptions.idle_timeout|field": {
+      "attributes": [],
+      "bindings": {
+        "Duration": "std::time::Duration"
+      },
+      "declaration": "pub idle_timeout : Option < Duration >",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::stream::StreamOptions",
+      "path": "fang::StreamOptions.idle_timeout",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::StreamOptions.total_timeout|field": {
+      "attributes": [],
+      "bindings": {
+        "Duration": "std::time::Duration"
+      },
+      "declaration": "pub total_timeout : Option < Duration >",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::stream::StreamOptions",
+      "path": "fang::StreamOptions.total_timeout",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::StreamOptions|struct": {
+      "attributes": [
+        "derive ( Clone , Default )"
+      ],
+      "bindings": {},
+      "declaration": "pub struct StreamOptions",
+      "details": {
+        "has_private_fields": false,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::stream::StreamOptions",
+      "path": "fang::StreamOptions",
+      "reexport": "crate::stream::StreamOptions",
       "scope": "experimental_pre_1_core"
     },
     "fang::StreamWriter::flush|method|impl < 'a > StreamWriter < 'a >": {
@@ -7410,6 +9151,26 @@
       "reexport": "crate::json::quote_json_string",
       "scope": "experimental_pre_1_core"
     },
+    "fang::run_ready_http1|fn": {
+      "attributes": [],
+      "bindings": {
+        "AtomicBool": "std::sync::atomic::AtomicBool",
+        "ReadyHttpConfig": "crate::pool::ready::ReadyHttpConfig",
+        "ReadyHttpTransport": "crate::pool::ready::ReadyHttpTransport",
+        "Router": "crate::routing::Router",
+        "ServerConfig": "crate::server::ServerConfig",
+        "TcpListener": "std::net::TcpListener",
+        "TcpStream": "std::net::TcpStream",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "pub fn run_ready_http1 < T : ReadyHttpTransport , F : Fn ( TcpStream ) -> io :: Result < T > > ( listener : & TcpListener , router : & Router , stop : & AtomicBool , config : & ServerConfig , limits : ReadyHttpConfig , open : F ) -> io :: Result < ( ) >",
+      "details": {},
+      "kind": "fn",
+      "origin": "crate::pool::ready::run_ready_http1",
+      "path": "fang::run_ready_http1",
+      "reexport": "crate::pool::ready::run_ready_http1",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::serve_buffered_http1_repeated|fn": {
       "attributes": [],
       "bindings": {
@@ -7536,6 +9297,93 @@
       "path": "fang::testing",
       "scope": "experimental_testing"
     },
+    "trait_impl::fang::BinaryStream for sse::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >",
+      "details": {},
+      "kind": "trait_impl",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "trait_impl::fang::BinaryStream for sse::ReadyEvents",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::BinaryStream for sse::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::consume|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryProgress": "crate::pool::ready::binary::BinaryProgress",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn consume ( & mut self , _ : & [ u8 ] ) -> Result < BinaryProgress , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "trait_impl::fang::BinaryStream for sse::ReadyEvents::consume",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::BinaryStream for sse::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::headers|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryHeaders": "crate::protocol::binary_headers::BinaryHeaders",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn headers ( & mut self , headers : & mut BinaryHeaders ) -> Result < ( ) , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "trait_impl::fang::BinaryStream for sse::ReadyEvents::headers",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::BinaryStream for sse::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::produce|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryProgress": "crate::pool::ready::binary::BinaryProgress",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn produce ( & mut self , output : & mut [ u8 ] ) -> Result < BinaryProgress , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "trait_impl::fang::BinaryStream for sse::ReadyEvents::produce",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::BinaryStream for sse::ReadyEvents|trait_impl|impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >::reply|method": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "BinaryReply": "crate::pool::ready::binary::BinaryReply",
+        "BinaryStream": "crate::pool::ready::binary::BinaryStream",
+        "EventSender": "crate::sse::EventSender",
+        "ReadyEvents": "crate::sse::ReadyEvents"
+      },
+      "declaration": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F > ; fn reply ( & mut self ) -> Result < BinaryReply , ApplicationError >",
+      "details": {
+        "impl_header": "impl < F : FnOnce ( EventSender ) -> Result < ( ) , ApplicationError > > BinaryStream for ReadyEvents < F >"
+      },
+      "kind": "trait_method",
+      "origin": "crate::pool::ready::binary::BinaryStream",
+      "path": "trait_impl::fang::BinaryStream for sse::ReadyEvents::reply",
+      "scope": "reachable_trait_implementation"
+    },
     "trait_impl::fang::BufferedHttpTransport for std::net::TcpStream|trait_impl|impl BufferedHttpTransport for TcpStream": {
       "attributes": [],
       "bindings": {
@@ -7581,6 +9429,102 @@
       "kind": "trait_method",
       "origin": "crate::BufferedHttpTransport",
       "path": "trait_impl::fang::BufferedHttpTransport for std::net::TcpStream::write_with_timeout",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::ReadyHttpTransport for std::net::TcpStream|trait_impl|impl ReadyHttpTransport for TcpStream": {
+      "attributes": [],
+      "bindings": {
+        "ReadyHttpTransport": "crate::pool::ready::ReadyHttpTransport",
+        "TcpStream": "std::net::TcpStream"
+      },
+      "declaration": "impl ReadyHttpTransport for TcpStream",
+      "details": {},
+      "kind": "trait_impl",
+      "origin": "crate::pool::ready::ReadyHttpTransport",
+      "path": "trait_impl::fang::ReadyHttpTransport for std::net::TcpStream",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::ReadyHttpTransport for std::net::TcpStream|trait_impl|impl ReadyHttpTransport for TcpStream::socket|method": {
+      "attributes": [],
+      "bindings": {
+        "ReadyHttpTransport": "crate::pool::ready::ReadyHttpTransport",
+        "TcpStream": "std::net::TcpStream"
+      },
+      "declaration": "impl ReadyHttpTransport for TcpStream ; fn socket ( & self ) -> & TcpStream",
+      "details": {
+        "impl_header": "impl ReadyHttpTransport for TcpStream"
+      },
+      "kind": "trait_method",
+      "origin": "crate::pool::ready::ReadyHttpTransport",
+      "path": "trait_impl::fang::ReadyHttpTransport for std::net::TcpStream::socket",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::ReadyHttpTransport for std::net::TcpStream|trait_impl|impl ReadyHttpTransport for TcpStream::try_handshake|method": {
+      "attributes": [],
+      "bindings": {
+        "ReadyHttpTransport": "crate::pool::ready::ReadyHttpTransport",
+        "ReadyStep": "crate::pool::ready::ReadyStep",
+        "TcpStream": "std::net::TcpStream",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl ReadyHttpTransport for TcpStream ; fn try_handshake ( & mut self ) -> io :: Result < ReadyStep >",
+      "details": {
+        "impl_header": "impl ReadyHttpTransport for TcpStream"
+      },
+      "kind": "trait_method",
+      "origin": "crate::pool::ready::ReadyHttpTransport",
+      "path": "trait_impl::fang::ReadyHttpTransport for std::net::TcpStream::try_handshake",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::ReadyHttpTransport for std::net::TcpStream|trait_impl|impl ReadyHttpTransport for TcpStream::try_read|method": {
+      "attributes": [],
+      "bindings": {
+        "ReadyHttpTransport": "crate::pool::ready::ReadyHttpTransport",
+        "ReadyStep": "crate::pool::ready::ReadyStep",
+        "TcpStream": "std::net::TcpStream",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl ReadyHttpTransport for TcpStream ; fn try_read ( & mut self , data : & mut [ u8 ] ) -> io :: Result < ReadyStep >",
+      "details": {
+        "impl_header": "impl ReadyHttpTransport for TcpStream"
+      },
+      "kind": "trait_method",
+      "origin": "crate::pool::ready::ReadyHttpTransport",
+      "path": "trait_impl::fang::ReadyHttpTransport for std::net::TcpStream::try_read",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::ReadyHttpTransport for std::net::TcpStream|trait_impl|impl ReadyHttpTransport for TcpStream::try_shutdown|method": {
+      "attributes": [],
+      "bindings": {
+        "ReadyHttpTransport": "crate::pool::ready::ReadyHttpTransport",
+        "ReadyStep": "crate::pool::ready::ReadyStep",
+        "TcpStream": "std::net::TcpStream",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl ReadyHttpTransport for TcpStream ; fn try_shutdown ( & mut self ) -> io :: Result < ReadyStep >",
+      "details": {
+        "impl_header": "impl ReadyHttpTransport for TcpStream"
+      },
+      "kind": "trait_method",
+      "origin": "crate::pool::ready::ReadyHttpTransport",
+      "path": "trait_impl::fang::ReadyHttpTransport for std::net::TcpStream::try_shutdown",
+      "scope": "reachable_trait_implementation"
+    },
+    "trait_impl::fang::ReadyHttpTransport for std::net::TcpStream|trait_impl|impl ReadyHttpTransport for TcpStream::try_write|method": {
+      "attributes": [],
+      "bindings": {
+        "ReadyHttpTransport": "crate::pool::ready::ReadyHttpTransport",
+        "ReadyStep": "crate::pool::ready::ReadyStep",
+        "TcpStream": "std::net::TcpStream",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl ReadyHttpTransport for TcpStream ; fn try_write ( & mut self , data : & [ u8 ] ) -> io :: Result < ReadyStep >",
+      "details": {
+        "impl_header": "impl ReadyHttpTransport for TcpStream"
+      },
+      "kind": "trait_method",
+      "origin": "crate::pool::ready::ReadyHttpTransport",
+      "path": "trait_impl::fang::ReadyHttpTransport for std::net::TcpStream::try_write",
       "scope": "reachable_trait_implementation"
     }
   },

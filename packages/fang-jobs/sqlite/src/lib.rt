@@ -1,0 +1,223 @@
+#![dialect(Rust)]
+
+//! SQLite transitions for one durable queue. Every function borrows the
+//! application's BEGIN IMMEDIATE transaction. Publish results only after commit.
+
+use fang_jobs::{Attempt, Config, Lease, Outcome, State, Status, MAX_ATTEMPTS, MAX_PAYLOAD_BYTES};
+use fang_sqlite::{Transaction, Value};
+use fang_sqlite::Value::Integer;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    ConfigMismatch,
+    Full,
+    Conflict,
+    InvalidData,
+    Storage(fang_sqlite::Error),
+}
+
+impl From<fang_sqlite::Error> for Error {
+    fn from(error: fang_sqlite::Error) -> Self {
+        Error::Storage(error)
+    }
+}
+
+fn scalar(rows: &[Vec<Value>]) -> Result<i64, Error> {
+    if let [row] = rows {
+        if let [Integer(value)] = row.as_slice() { return Ok(*value); }
+    }
+    Err(Error::InvalidData)
+}
+
+fn changed(tx: &mut Transaction<'_>) -> Result<(), Error> {
+    match scalar(&tx.query("SELECT changes()", &[])?)? {
+        1 => Ok(()),
+        0 => Err(Error::Conflict),
+        _ => Err(Error::InvalidData),
+    }
+}
+
+/// Install once per database, or reopen with exactly the same policy.
+/// Returns the number of leases recovered at startup.
+pub fn install(tx: &mut Transaction<'_>, config: Config) -> Result<i64, Error> {
+    if !config.is_valid() { return Err(Error::Invalid); }
+    tx.execute("CREATE TABLE IF NOT EXISTS fang_jobs_policy(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        capacity INTEGER NOT NULL, lease_seconds INTEGER NOT NULL,
+        max_attempts INTEGER NOT NULL) STRICT", &[])?;
+    let policy = [
+        Integer(config.capacity), Integer(config.lease_seconds), Integer(config.max_attempts),
+    ];
+    tx.execute("INSERT INTO fang_jobs_policy(singleton,capacity,lease_seconds,max_attempts)
+        VALUES(1,?,?,?) ON CONFLICT(singleton) DO NOTHING", &policy)?;
+    let matches = tx.query("SELECT 1 FROM fang_jobs_policy
+        WHERE capacity=? AND lease_seconds=? AND max_attempts=?", &policy)?;
+    if matches.is_empty() { return Err(Error::ConfigMismatch); }
+
+    // AUTOINCREMENT prevents an old committed attempt identifying a new job
+    // after the application has removed the last row in the queue.
+    tx.execute("CREATE TABLE IF NOT EXISTS fang_jobs(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        payload BLOB NOT NULL,
+        state TEXT NOT NULL DEFAULT 'queued'
+            CHECK(state IN ('queued','leased','succeeded','failed','cancelled')),
+        attempt INTEGER NOT NULL DEFAULT 0 CHECK(attempt>=0),
+        worker INTEGER, deadline INTEGER,
+        CHECK((state='leased' AND worker IS NOT NULL AND deadline IS NOT NULL)
+           OR (state<>'leased' AND worker IS NULL AND deadline IS NULL))) STRICT", &[])?;
+    tx.execute("CREATE INDEX IF NOT EXISTS fang_jobs_ready ON fang_jobs(state,id)", &[])?;
+    tx.execute("CREATE INDEX IF NOT EXISTS fang_jobs_expiry ON fang_jobs(state,deadline)", &[])?;
+    recover(tx)
+}
+
+/// Charge one retained slot. A full queue never evicts an existing job.
+pub fn enqueue(tx: &mut Transaction<'_>, payload: &[u8]) -> Result<i64, Error> {
+    if payload.len() > MAX_PAYLOAD_BYTES { return Err(Error::Invalid); }
+    tx.execute("INSERT INTO fang_jobs(payload)
+        SELECT ? FROM fang_jobs_policy WHERE (SELECT count(*) FROM fang_jobs)<capacity",
+        &[Value::Blob(payload.to_vec())])?;
+    match scalar(&tx.query("SELECT changes()", &[])?)? {
+        0 => Err(Error::Full),
+        1 => scalar(&tx.query("SELECT last_insert_rowid()", &[])?),
+        _ => Err(Error::InvalidData),
+    }
+}
+
+/// A lost worker spends its attempt. Only an expired, still-leased row changes.
+pub fn recover(tx: &mut Transaction<'_>) -> Result<i64, Error> {
+    tx.execute("UPDATE fang_jobs SET worker=NULL,deadline=NULL,
+        state=CASE WHEN attempt<(SELECT max_attempts FROM fang_jobs_policy)
+            THEN 'queued' ELSE 'failed' END
+        WHERE state='leased' AND deadline<=unixepoch()", &[])?;
+    scalar(&tx.query("SELECT changes()", &[])?)
+}
+
+fn deadline(tx: &mut Transaction<'_>, id: i64) -> Result<i64, Error> {
+    scalar(&tx.query("SELECT deadline FROM fang_jobs WHERE id=?", &[Integer(id)])?)
+}
+
+/// Select the smallest ready ID while the caller owns SQLite's write reservation.
+pub fn claim(tx: &mut Transaction<'_>, worker_id: i64) -> Result<Option<Lease>, Error> {
+    if worker_id <= 0 { return Err(Error::Invalid); }
+    recover(tx)?;
+    let rows = tx.query("SELECT id,attempt,payload FROM fang_jobs
+        WHERE state='queued' ORDER BY id LIMIT 1", &[])?;
+    lease_selected(tx, worker_id, &rows)
+}
+
+/// Run recover before the application's ordered selection, in this transaction.
+/// The expected attempt is the count observed before leasing (zero for a new job).
+/// A missing, cancelled, already leased or retried candidate returns no lease.
+pub fn claim_by_id(
+    tx: &mut Transaction<'_>, worker_id: i64, id: i64, expected_attempt: i64,
+) -> Result<Option<Lease>, Error> {
+    if worker_id <= 0 || id <= 0 || expected_attempt < 0 || expected_attempt > MAX_ATTEMPTS {
+        return Err(Error::Invalid);
+    }
+    let rows = tx.query("SELECT id,attempt,payload FROM fang_jobs
+        WHERE id=? AND state='queued' AND attempt=?
+        AND attempt<(SELECT max_attempts FROM fang_jobs_policy)",
+        &[Integer(id), Integer(expected_attempt)])?;
+    lease_selected(tx, worker_id, &rows)
+}
+
+fn lease_selected(
+    tx: &mut Transaction<'_>, worker_id: i64, rows: &[Vec<Value>],
+) -> Result<Option<Lease>, Error> {
+    if rows.is_empty() { return Ok(None); }
+    let [row] = rows else { return Err(Error::InvalidData); };
+    let [Integer(id), Integer(previous), Value::Blob(payload)] = row.as_slice() else {
+        return Err(Error::InvalidData);
+    };
+    let number = previous.checked_add(1).ok_or(Error::InvalidData)?;
+    let attempt = Attempt { job_id: *id, number, worker_id };
+    if !attempt.is_valid() || payload.len() > MAX_PAYLOAD_BYTES { return Err(Error::InvalidData); }
+    tx.execute("UPDATE fang_jobs SET state='leased',attempt=?,worker=?,
+        deadline=unixepoch()+(SELECT lease_seconds FROM fang_jobs_policy)
+        WHERE id=? AND state='queued' AND attempt=?
+        AND attempt<(SELECT max_attempts FROM fang_jobs_policy)",
+        &[Integer(number), Integer(worker_id), Integer(*id), Integer(*previous)])?;
+    changed(tx)?;
+    Ok(Some(Lease {
+        attempt, expires_at_seconds: deadline(tx, *id)?, payload: payload.clone(),
+    }))
+}
+
+/// A heartbeat resets the lease from SQLite's current second. At the deadline
+/// the previous attempt is already invalid, even before a recovery sweep.
+pub fn renew(tx: &mut Transaction<'_>, attempt: Attempt) -> Result<i64, Error> {
+    if !attempt.is_valid() { return Err(Error::Invalid); }
+    tx.execute("UPDATE fang_jobs
+        SET deadline=unixepoch()+(SELECT lease_seconds FROM fang_jobs_policy)
+        WHERE id=? AND attempt=? AND worker=? AND state='leased' AND deadline>unixepoch()",
+        &[Integer(attempt.job_id), Integer(attempt.number), Integer(attempt.worker_id)])?;
+    changed(tx)?;
+    deadline(tx, attempt.job_id)
+}
+
+/// A second result for the same attempt is a conflict, even if it agrees.
+pub fn complete(tx: &mut Transaction<'_>, attempt: Attempt, outcome: Outcome) -> Result<(), Error> {
+    if !attempt.is_valid() { return Err(Error::Invalid); }
+    let state = match outcome {
+        Outcome::Succeeded => "succeeded",
+        Outcome::Failed => "failed",
+    };
+    tx.execute("UPDATE fang_jobs SET state=?,worker=NULL,deadline=NULL
+        WHERE id=? AND attempt=? AND worker=? AND state='leased' AND deadline>unixepoch()",
+        &[Value::Text(String::from(state)), Integer(attempt.job_id), Integer(attempt.number),
+          Integer(attempt.worker_id)])?;
+    changed(tx)
+}
+
+/// Application decision. Pass the observed failed attempt number so a delayed
+/// retry request cannot also retry a later failure.
+pub fn retry(tx: &mut Transaction<'_>, id: i64, failed_attempt: i64) -> Result<(), Error> {
+    if id <= 0 || failed_attempt <= 0 || failed_attempt > MAX_ATTEMPTS {
+        return Err(Error::Invalid);
+    }
+    tx.execute("UPDATE fang_jobs SET state='queued'
+        WHERE id=? AND state='failed' AND attempt=?
+        AND attempt<(SELECT max_attempts FROM fang_jobs_policy)",
+        &[Integer(id), Integer(failed_attempt)])?;
+    changed(tx)
+}
+
+/// Revoke a job even if a claim won the write reservation first.
+pub fn cancel(tx: &mut Transaction<'_>, id: i64) -> Result<(), Error> {
+    if id <= 0 { return Err(Error::Invalid); }
+    tx.execute("UPDATE fang_jobs SET state='cancelled',worker=NULL,deadline=NULL
+        WHERE id=? AND state IN ('queued','leased')", &[Integer(id)])?;
+    changed(tx)
+}
+
+pub fn status(tx: &mut Transaction<'_>, id: i64) -> Result<Option<Status>, Error> {
+    if id <= 0 { return Err(Error::Invalid); }
+    recover(tx)?;
+    let rows = tx.query("SELECT state,attempt FROM fang_jobs WHERE id=?", &[Integer(id)])?;
+    if rows.is_empty() { return Ok(None); }
+    let [row] = rows.as_slice() else { return Err(Error::InvalidData); };
+    let [Value::Text(name), Integer(attempts)] = row.as_slice() else {
+        return Err(Error::InvalidData);
+    };
+    let state = match name.as_str() {
+        "queued" => State::Queued,
+        "leased" => State::Leased,
+        "succeeded" => State::Succeeded,
+        "failed" => State::Failed,
+        "cancelled" => State::Cancelled,
+        _ => return Err(Error::InvalidData),
+    };
+    Ok(Some(Status { state, attempts: *attempts }))
+}
+
+/// Explicitly abandon retention and any remaining retry option for a terminal job.
+pub fn forget(tx: &mut Transaction<'_>, id: i64) -> Result<(), Error> {
+    if id <= 0 { return Err(Error::Invalid); }
+    tx.execute("DELETE FROM fang_jobs WHERE id=? AND state IN ('succeeded','failed','cancelled')",
+        &[Integer(id)])?;
+    changed(tx)
+}

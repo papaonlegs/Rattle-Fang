@@ -510,23 +510,34 @@ def pinned(command, env, cpus):
     return ["taskset", "-c", ",".join(map(str, cpus)), *command], dict(env, GOMAXPROCS=str(len(cpus)))
 
 
-def rated_connections(clients, per_client, batch):
-    """The first connection of each worker is shorter by a different amount (see the client)."""
-    total = 0
-    for worker in range(clients):
-        first = min(per_client, batch - worker * batch // clients)
-        total += 1 + math.ceil((per_client - first) / batch)
-    return total
+def first_batch(worker, clients, batch, rated, legacy=False):
+    """Interleave reconnects across workers. The frozen startup pair groups them instead."""
+    if not rated:
+        return batch
+    cycle = clients if legacy else min(clients, batch)
+    return batch - worker * batch // cycle % batch
+
+
+def client_connections(clients, per_client, batch, rated, legacy=False):
+    """Return connection counts in worker order, including a partial final connection."""
+    return [1 + math.ceil(max(0, per_client - first_batch(worker, clients, batch, rated, legacy)) / batch)
+            for worker in range(clients)]
+
+
+def rated_connections(clients, per_client, batch, legacy=False):
+    return sum(client_connections(clients, per_client, batch, True, legacy))
 
 
 HEARTBEAT_NS = 100_000  # The interval in the client.
 HEARTBEAT_FIELDS = ("heartbeat_ns", "heartbeat_expirations", "heartbeat_error")
+KERNEL_FIELDS = ("wire_ns", "receive_ns", "clock_drift_ns", "event_loops")
+MAX_CLOCK_DRIFT_NS = 50_000
 RATED_PARTS = ("blocked_ns", "late_ns", "dial_ns")
 MIXED_PARTS = ("fast_latency_ns", "wait_latency_ns")
 SLOWEST_PERCENT_RULE = "ceil(count / 100) requests, ties to the earlier request"
 
 
-def check_client_result(raw, clients, per_client, batch, expected_connections, *, mixed, rated):
+def check_client_result(raw, clients, per_client, batch, expected_connections, *, mixed, rated, legacy=False):
     """Reject output that the client cannot produce, before it is sorted. A failed request is valid output.
 
     Each client stops at its first error, so there is at most one error per client, and only a client with an
@@ -550,8 +561,18 @@ def check_client_result(raw, clients, per_client, batch, expected_connections, *
     if failed > clients or not (clients - failed) * per_client <= successes <= clients * per_client - failed:
         raise ValueError(f"invalid client result: {successes} successes and {failed} errors "
                          f"from {clients} clients with {per_client} requests each")
-    # Only the last connection of a client with an error can be without a success.
-    if not math.ceil(successes / batch) <= connections <= min(expected_connections, successes + failed):
+    # The clients without an error made all their requests, over the connections that these need. The others share the
+    # remaining successes. A connection carries at most `batch` of them. A client connects again only after a full
+    # connection: `first` successes or more on its first one, `batch` on each later one. Its last can have none.
+    # Interleaved initial lengths wrap, so the cheapest and costliest subsets are not prefixes and suffixes.
+    needed = sorted(client_connections(clients, per_client, batch, rated, legacy))
+    completed = clients - failed
+    others = successes - completed * per_client
+    first = min(first_batch(worker, clients, batch, rated, legacy) for worker in range(clients))
+    again = min(failed, others // first)
+    again += (others - again * first) // batch
+    if not (sum(needed[:completed]) + math.ceil(others / batch) <= connections
+            <= min(expected_connections, sum(needed[failed:]) + failed + again)):
         raise ValueError(f"invalid client result: {connections} connections for {successes} successes and {failed} errors")
     # The client leaves out empty lists.
     fast, waiting = (integers(name, raw.get(name, []), 1, elapsed) for name in MIXED_PARTS)
@@ -569,8 +590,15 @@ def check_client_result(raw, clients, per_client, batch, expected_connections, *
     connects = sum(dial > 0 for dial in parts[2])
     if rated and not failed and connects != connections - (clients if batch > 1 else 0):
         raise ValueError(f"invalid client result: {connects} timed connects for {connections} connections")
-    if "heartbeat_error" in raw and (not isinstance(raw["heartbeat_error"], str) or not raw["heartbeat_error"]):
-        raise ValueError("invalid client result: heartbeat_error")
+    if rated and not failed and not legacy:
+        # A previous schedule gave the same total at high concurrency but grouped its reconnects.
+        dials = parts[2]
+        for worker in range(clients):
+            start = worker * per_client
+            first = first_batch(worker, clients, batch, rated) if batch > 1 else 0
+            # The total above excludes any extra dials outside these positions.
+            if any(not dials[start + index] for index in range(first, per_client, batch)):
+                raise ValueError("invalid client result: timed connects do not follow the interleaved schedule")
 
 
 def slowest_percent(latencies):
@@ -578,7 +606,22 @@ def slowest_percent(latencies):
     return sorted(range(len(latencies)), key=latencies.__getitem__, reverse=True)[:math.ceil(len(latencies) / 100)]
 
 
-def rate_metrics(raw, offered, client_cpus, heartbeat=True):
+def check_kernel_timings(raw, exchange, loops):
+    """Check the two disjoint parts of the exchange observed via the receive timestamp."""
+    if type(raw.get("event_loops")) is not int or raw["event_loops"] != loops:
+        raise ValueError("unexpected client event loop count")
+    if type(raw.get("clock_drift_ns")) is not int or not 0 <= raw["clock_drift_ns"] <= MAX_CLOCK_DRIFT_NS:
+        raise ValueError("missing or excessive client clock drift")
+    for name in ("wire_ns", "receive_ns"):
+        values = raw.get(name)
+        if (not isinstance(values, list) or len(values) != len(exchange)
+                or any(type(value) is not int or value < 0 for value in values)):
+            raise ValueError(f"invalid client timing: {name}")
+    if any(wire + receive > elapsed for wire, receive, elapsed in zip(raw["wire_ns"], raw["receive_ns"], exchange)):
+        raise ValueError("kernel timings exceed the exchange")
+
+
+def rate_metrics(raw, offered, client_cpus, heartbeat=True, *, clients=None):
     """Split the latency since the due time, and tell whether the request generator limits the sample.
 
     Only a comparison that pins a client from before the heartbeat sets `heartbeat` to False.
@@ -591,10 +634,13 @@ def rate_metrics(raw, offered, client_cpus, heartbeat=True):
     if not heartbeat:
         if any(name in raw for name in HEARTBEAT_FIELDS):
             raise ValueError("a client without a heartbeat reported one")
-    elif (any(type(value) is not int or value <= 0 for value in beat.values()) or beat["heartbeat_ns"] != HEARTBEAT_NS
-            or 2 * HEARTBEAT_NS * beat["heartbeat_expirations"] < raw["elapsed_ns"]):
+        if any(name in raw for name in KERNEL_FIELDS):
+            raise ValueError("unexpected kernel timings in a historical sample")
+    elif any(type(value) is not int or not 0 < value < 2**64 for value in beat.values()):  # The expirations are a uint64.
+        raise ValueError("the heartbeat of the request generator is missing or invalid")
+    elif beat["heartbeat_ns"] != HEARTBEAT_NS or 2 * HEARTBEAT_NS * beat["heartbeat_expirations"] < raw["elapsed_ns"]:
         raise ValueError(f"the heartbeat of the request generator did not cover the schedule: {beat}")
-    if type(raw.get("cpu_ns")) is not int or raw["cpu_ns"] <= 0:
+    if type(raw.get("cpu_ns")) is not int or not 0 < raw["cpu_ns"] < 2**63:  # An int64.
         raise ValueError("the CPU time of the request generator is unavailable")
     exchange = [latency - sum(others) for latency, *others in zip(raw["latency_ns"], *parts)]
     named = dict(zip(("blocked", "late", "connect", "exchange"), (*parts, exchange)))
@@ -602,6 +648,14 @@ def rate_metrics(raw, offered, client_cpus, heartbeat=True):
     def at(ordered, percent):
         return ordered[math.ceil(count * percent / 100) - 1] / 1e6
 
+    phases = {}
+    if heartbeat:
+        check_kernel_timings(raw, exchange, min(client_cpus, clients) if clients is not None else client_cpus)
+        phases.update(event_loops=raw["event_loops"], clock_drift_ns=raw["clock_drift_ns"])
+        for name in ("wire", "receive"):
+            ordered = sorted(raw[f"{name}_ns"])
+            phases[f"{name}_p50_ms"] = at(ordered, 50)
+            phases[f"{name}_p99_ms"] = at(ordered, 99)
     late, exchanges = sorted(raw["late_ns"]), sorted(exchange)
     slowest = slowest_percent(raw["latency_ns"])
     whole = sum(raw["latency_ns"][index] for index in slowest)
@@ -613,7 +667,7 @@ def rate_metrics(raw, offered, client_cpus, heartbeat=True):
                 slowest_percent_rule=SLOWEST_PERCENT_RULE, late_p50_ms=at(late, 50), late_p99_ms=at(late, 99),
                 exchange_p50_ms=at(exchanges, 50), exchange_p99_ms=at(exchanges, 99),
                 connects=sum(connect > 0 for connect in raw["dial_ns"]), slowest_percent_share=tail, client_limits=limits,
-                **beat)
+                **beat, **phases)
 
 
 def check_open_phase_result(raw, mode):
@@ -647,6 +701,8 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         command.extend(["-stagger", f"{diagnostic['stagger_ms']}ms"])
         if "rate" in diagnostic:
             command.extend(["-rate", str(diagnostic["rate"])])
+        if diagnostic.get("spin"):
+            command.append("-spin")
         if diagnostic.get("open_phase"):
             options = diagnostic["open_phase"]
             command.extend(["-open", options["open"], "-reconnect", options["reconnect"]])
@@ -677,19 +733,21 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         check_open_phase_result(raw, diagnostic["open_phase"])
     expected = clients * per_client
     rated = bool(diagnostic and "rate" in diagnostic)
-    expected_connections = (rated_connections(clients, per_client, batch) if rated
+    legacy = rated and not diagnostic.get("client_heartbeat", True)
+    expected_connections = (rated_connections(clients, per_client, batch, legacy) if rated
                             else clients * math.ceil(per_client / batch))
     # The phase client can also report connection errors outside request attempts.
     # Its shifted reconnects can carry more than batch requests on a single socket.
     if not (diagnostic and diagnostic.get("open_phase")):
-        check_client_result(raw, clients, per_client, batch, expected_connections, mixed=workload == "mixed", rated=rated)
+        check_client_result(raw, clients, per_client, batch, expected_connections, mixed=workload == "mixed",
+                            rated=rated, legacy=legacy)
     times = sorted(raw["latency_ns"])
     correct = (
         completed.returncode == 0 and not raw["errors"]
         and len(times) == expected and raw["connections"] == expected_connections
         and raw["elapsed_ns"] > 0
         and "heartbeat_error" not in raw
-        and (rated or not any(name in raw for name in HEARTBEAT_FIELDS))  # Readiness, warm-up and unpaced samples have none.
+        and (rated or not any(name in raw for name in HEARTBEAT_FIELDS + KERNEL_FIELDS))
     )
     mixed_times = None
     if workload == "mixed":
@@ -699,6 +757,12 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         correct = correct and len(fast) == expected_fast and len(waiting) == expected - expected_fast
         mixed_times = {kind: {"successes": len(values), "p99_ms": values[math.ceil(len(values)*0.99)-1]/1e6 if values else None}
                        for kind, values in (("fast", fast), ("waiting", waiting))}
+    load = None
+    if rated and correct:
+        try:
+            load = rate_metrics(raw, diagnostic["rate"], len(cpus), not legacy, clients=clients)
+        except ValueError as error:  # The requests are valid, so keep their counts.
+            load, correct = unavailable(str(error)), False
     result = {
         "status": "passed" if correct else "failed",
         "expected_requests": expected,
@@ -724,11 +788,13 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         result["unattempted"] += raw["preopen_errors"] + raw.get("close_errors", 0)
         result["dial_attempts"] = raw["dial_attempts"]
     if "heartbeat_error" in raw:
-        result["heartbeat_error"] = raw["heartbeat_error"]  # Not a request, so not part of the counts above.
+        # Not a request, so not part of the counts above.
+        error = raw["heartbeat_error"]
+        result["heartbeat_error"] = error if isinstance(error, str) and error else unavailable("invalid heartbeat_error")
     if mixed_times is not None:
         result["mixed_latency"] = mixed_times
-    if rated and correct:
-        result["load"] = rate_metrics(raw, diagnostic["rate"], len(cpus), diagnostic.get("client_heartbeat", True))
+    if load is not None:
+        result["load"] = load
     if diagnostic:
         result.update(
             max_latency_ms=max(times) / 1e6 if times else None,
@@ -769,6 +835,7 @@ def server_command(binary, diagnostic):
             command.append(f"--wait-ms={diagnostic['wait_ms']}")
         if diagnostic.get("mixed"):
             command.append("--mixed")
+        command.extend(diagnostic.get("server_options", ()))
     return command
 
 
@@ -869,7 +936,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     report["memory"]["quiet"] = process_memory(
                         server.pid, logs, "quiet", repetition == 1, attribute_stacks=True)
                 if report["measurement"]["status"] != "passed":
-                    raise RuntimeError("measured workload failed")
+                    raise RuntimeError(report["measurement"].get("load", {}).get("reason", "measured workload failed"))
                 if diagnostic and diagnostic.get("adaptive_profile"):
                     report["memory"]["after"] = process_memory(server.pid, logs, "after")
                     report["first_peak_rss_bytes"] = report["server_peak_rss_bytes"]
@@ -1032,19 +1099,17 @@ def compare(workload, mode, clients, samples, target):
     }
 
 
-def metadata(cpus, binaries, output):
+CLIENT_VERSION_PREFIX = "fang-http-client 1 linux epoll "
+
+
+def metadata(cpus, binaries, output, *, historical_go_client=False):
     fang_only = "gin" not in binaries
-    go_executables = [binaries["client"]] if fang_only else [binaries["gin"], binaries["client"]]
-    with (output / "go-build-info.log").open("w") as log:
-        subprocess.run(["go", "version", "-m", *go_executables], stdout=log, check=True)
     cpu_info = Path("/proc/cpuinfo").read_text().splitlines()
     quota = Path("/sys/fs/cgroup/cpu.max")
     result = {
         "fang_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "rattle_commit": os.environ["RATTLE_COMMIT"],
         "bazel_version": subprocess.check_output(["bazel", "--version"], text=True).strip(),
-        "go_version": subprocess.check_output(["go", "version"], text=True).strip(),
-        "go_build_info": "go-build-info.log",
         "python_version": platform.python_version(),
         "runner": "ubuntu-24.04",
         "runner_image": os.getenv("ImageVersion"),
@@ -1055,12 +1120,26 @@ def metadata(cpus, binaries, output):
         "cpu_affinity": cpus,
         "root_cgroup_cpu_max": quota.read_text().strip() if quota.is_file() else None,
         "open_file_limit": resource.getrlimit(resource.RLIMIT_NOFILE)[0],
-        "go_max_procs": len(cpus),
         "fang_optimization": "rattle_binary o3 = True",
         "fang_workers": 64,
         "fang_queue_capacity": 1024,
         "fang_server_connection_request_cap": 100,
     }
+    if not historical_go_client:
+        version = subprocess.check_output([binaries["client"], "--version"], text=True).strip()
+        if not version.startswith(CLIENT_VERSION_PREFIX) or "\n" in version:
+            raise ValueError("unexpected HTTP client version")
+        (output / "client-build-info.log").write_text(version + "\n")
+        result.update(client_version=version, client_build_info="client-build-info.log", client_cpu_count=len(cpus))
+    # Only the frozen JSON diagnostics still build their original client in the pinned source tree.
+    go_executables = [binaries["client"]] if historical_go_client else []
+    if not fang_only:
+        go_executables.append(binaries["gin"])
+    if go_executables:
+        with (output / "go-build-info.log").open("w") as log:
+            subprocess.run(["go", "version", "-m", *go_executables], stdout=log, check=True)
+        result.update(go_version=subprocess.check_output(["go", "version"], text=True).strip(),
+                      go_build_info="go-build-info.log", go_max_procs=len(cpus))
     if not fang_only:
         result.update(gin_version="v1.12.0", gin_commit="73726dc606796a025971fe451f0aa6f1b9b847f6",
                       axum_version="0.8.9", rustc_version=subprocess.check_output(
@@ -1697,7 +1776,9 @@ def rate_cells(samples):
                 **{name: spread([row["measurement"]["latency_ms"][name] for row in passed])
                    for name in ("p50", "p95", "p99", "p99.9")},
                 **{name: spread([load[name] for load in loads])
-                   for name in ("achieved_ratio", "client_cpu_share", "late_p50_ms", "late_p99_ms", "exchange_p50_ms", "exchange_p99_ms")},
+                   for name in ("achieved_ratio", "client_cpu_share", "late_p50_ms", "late_p99_ms",
+                                "exchange_p50_ms", "exchange_p99_ms", "wire_p50_ms", "wire_p99_ms",
+                                "receive_p50_ms", "receive_p99_ms")},
                 "late_share_of_slowest_percent": spread([load["slowest_percent_share"]["late"] for load in loads]),
                 **{name: spread([row[name] for row in resources])
                    for name in ("server_cpu_us_per_request", "client_cpu_us_per_request", "server_peak_rss_mib")},
@@ -1720,7 +1801,9 @@ def rate_summary(report):
         f"Fang `{report['metadata']['fang_commit']}` · {report['metadata']['cpu_model']} · keep-alive with up to {RATE_BATCH} "
         f"requests per connection · {RATE_REQUESTS:,} requests per sample", "",
         "The rate is a share of the throughput that the slowest server reaches in the same placement. Latency counts from the "
-        "time that a request is due. The exchange counts from the send. Values are medians, with the range in parentheses.", "",
+        "time that a request is due. Exchange excludes blocking, late dispatch and connect time. Wire runs from send to "
+        "the final kernel receive timestamp. Receive includes client wake-up, read and validation. "
+        "Values are medians, with the range in parentheses. Percentiles of the parts do not add up.", "",
         f"**Limited** counts the samples in which the request generator is the limit: it uses at least {CLIENT_CPU_LIMIT:.0%} of its "
         f"CPUs (`client-cpu`), or its own late sends make up at least {LATE_TAIL_LIMIT:.0%} of the latency of the slowest 1% "
         "(`late-sends`). Do not read these cells as a difference between servers. **Missed** counts the samples below "
@@ -1730,8 +1813,8 @@ def rate_summary(report):
         lines.append(f"- `{placement}`: server CPUs {cpus['server']}, client CPUs {cpus['client']}")
     lines += [
         "", "| Placement | Clients | Load | Offered req/s | Server | Passed | P50 ms | P95 ms | P99 ms | P99.9 ms | Exchange P99 ms "
-        "| Late P99 ms | Client CPU | Server CPU µs/req | Peak MiB | Errors | Missed | Limited |",
-        "| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| Wire P99 ms | Receive P99 ms | Late P99 ms | Client CPU | Server CPU µs/req | Peak MiB | Errors | Missed | Limited |",
+        "| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for cell in report["comparisons"]:
         values = cell["values"]
@@ -1742,7 +1825,8 @@ def rate_summary(report):
             cell["placement"], str(cell["clients"]), f"{cell['offered_share']}%", f"{cell['offered_rps']:,}",
             ROUTINE_TARGETS.get(cell["framework"], "Fang"), f"{cell['passed']}/{cell['samples']}",
             show(values["p50"], 3), show(values["p95"], 2), show(values["p99"], 2, True), show(values["p99.9"], 2),
-            show(values["exchange_p99_ms"], 2), show(values["late_p99_ms"], 2), percent(values["client_cpu_share"]),
+            show(values["exchange_p99_ms"], 3), show(values["wire_p99_ms"], 3), show(values["receive_p99_ms"], 3),
+            show(values["late_p99_ms"], 3), percent(values["client_cpu_share"]),
             show(values["server_cpu_us_per_request"], 1), show(values["server_peak_rss_mib"], 1),
             str(cell["errors"]), str(cell["rate_missed"]), limited)) + " |")
     lines += ["", "See `rate-results.json` for the calibration and all values, and the per-sample logs for the time of each request."]
@@ -1836,7 +1920,10 @@ def main():
     if args.matrix == "rate":
         places = placements(cpus)
         arms = names[:-1]
-        report["metadata"].update(binaries=binary_identity(binaries), keratine_commit=KERATINE_COMMIT, placements=places)
+        # The generator has a different CPU budget in each placement.
+        report["metadata"].pop("client_cpu_count", None)
+        report["metadata"].update(binaries=binary_identity(binaries), keratine_commit=KERATINE_COMMIT,
+                                  placements=places, final_connection="close-at-limit-only")
 
         def run_rate_sample(framework, workload, clients, mode, repetition, diagnostic):
             return sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic)

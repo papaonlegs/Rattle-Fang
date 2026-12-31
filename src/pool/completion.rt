@@ -32,6 +32,13 @@ impl Cell {
 
     fn charge(&self) -> &CompletionCharge { self.charge.as_ref().expect("completion charge") }
 
+    // Call with the actual state locked. Never reconstitute a state from
+    // producer-supplied flags or an event descriptor.
+    fn may_advance(&self, state: &State, publishing: bool) -> bool {
+        self.charge().may_advance(self.cancelled.load(Ordering::Acquire), publishing,
+            matches!(state, State::Pending), matches!(state, State::Ready(_)))
+    }
+
     // Cancellation does not wait on the producer or state lock. If a
     // short state transaction is in progress, that owner or the final
     // Arc drops any stored payload. The last-owner refund may acquire
@@ -153,13 +160,29 @@ impl CompletionSender {
     }
 
     /// Set the final named status exactly once, before appending data.
-    /// Other(status) is not accepted. 401 automatically gets a Bearer challenge.
+    /// Other(status) is not accepted. A 401 gets the route's fixed challenge.
     pub fn set_status(&mut self, status: Status) -> bool {
         if self.is_cancelled() || self.response.is_some() { return false; }
         let Some(policy) = &self.policy else { return false; };
         let Some(response) = Response::completion_start(status, policy) else { return false; };
         self.response = Some(response);
         true
+    }
+
+    /// Select a 303 response with a validated local destination instead of set_status.
+    pub fn see_other(&mut self, location: &[u8]) -> bool {
+        if self.is_cancelled() || self.response.is_some() { return false; }
+        let Some(policy) = &self.policy else { return false; };
+        let Some(response) = Response::completion_redirect(policy, location) else { return false; };
+        self.response = Some(response);
+        true
+    }
+
+    /// Use the same cookie grammar and fixed security attributes as Response.
+    pub fn set_cookie(&mut self, name: &[u8], value: &[u8]) -> Result<(), RequestError> {
+        if self.is_cancelled() { return Err("completion cancelled"); }
+        let policy = self.policy.as_ref().ok_or("completion unavailable")?;
+        self.response.as_mut().ok_or("completion status missing")?.completion_cookie(policy, name, value)
     }
 
     /// Append only initialized bytes admitted under the exact body cap.
@@ -224,7 +247,7 @@ impl CompletionSender {
         let Some(cell) = self.cell.take() else { return Ok(false); };
         let published = match cell.state.lock() {
             Ok(mut state) => {
-                if cell.cancelled.load(Ordering::Acquire) || !matches!(&*state, State::Pending) {
+                if !cell.may_advance(&*state, true) {
                     false
                 } else {
                     *state = State::Ready(response.take().expect("completion response"));
@@ -278,7 +301,7 @@ impl Receiver {
             };
             // Only a matching source event can call this method. A
             // Pending/Cancelled/Taken report cannot create a response.
-            if cell.cancelled.load(Ordering::Acquire) || !matches!(&*state, State::Ready(_)) {
+            if !cell.may_advance(&*state, false) {
                 None
             } else {
                 let State::Ready(body) = mem::replace(&mut *state, State::Taken) else {
@@ -695,6 +718,103 @@ mod tests {
             assert!(pool.readiness.remove(source).is_err());
             assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
             drop(cell);
+            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
+        }
+    }
+
+    #[test]
+    fn protected_completion_redirect_and_challenge_are_single_use() {
+        let issuer = ExtraBudget::with_completion_limits(2, 16518, 3).unwrap();
+        let open = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        for case in 0..3 {
+            let mut fields = CompletionFields::new();
+            fields.challenge = crate::CompletionChallenge::Token;
+            let charge = issuer.reserve_completion(3, &open, &stop).unwrap();
+            let (mut sender, mut receiver) = pair_with_policy(charge, fields).unwrap();
+            assert!(sender.set_cookie(b"id", b"x").is_err());
+            assert!(!sender.see_other(b"//remote"));
+            assert!(!sender.see_other(b"/\r\nX: y"));
+            if case == 0 {
+                assert!(sender.set_status(Status::Unauthorized));
+                assert!(sender.add_header(b"WWW-Authenticate", b"Basic").is_err());
+            } else {
+                assert!(sender.see_other(b"/local"));
+                assert!(sender.add_header(b"Set-Cookie", b"id=2").is_err());
+                assert!(sender.add_header(b"Location", b"/other").is_err());
+                assert!(sender.set_cookie(b"id", b"x;y").is_err());
+                sender.set_cookie(b"id", b"abc").unwrap();
+                assert!(sender.set_cookie(b"id", b"x").is_err());
+            }
+            assert!(!sender.see_other(b"/again"));
+            assert!(!sender.set_status(Status::Ok));
+            if case == 2 {
+                receiver.cancel();
+                assert!(sender.set_cookie(b"other", b"x").is_err());
+                assert!(!sender.publish().unwrap());
+                continue;
+            }
+            assert!(sender.publish().unwrap());
+            let Receive::Ready(body) = receiver.take_after_event().unwrap() else { panic!("expected response"); };
+            let wire = body.into_wire(Version::V11, false, false).unwrap();
+            let expected: &[u8] = if case == 0 {
+                b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Token\r\nContent-Length: 0\r\n\r\n"
+            } else {
+                b"HTTP/1.1 303 See Other\r\nConnection: close\r\nLocation: /local\r\nSet-Cookie: id=abc; Path=/; Secure; HttpOnly; SameSite=Lax\r\nContent-Length: 0\r\n\r\n"
+            };
+            assert_eq!(wire.bytes(), expected);
+        }
+
+        // Isolate each ceiling. Count actual wire fields, including the
+        // selected challenge and the policy appended only at publication.
+        for count_limit in [true, false] {
+            let issuer = ExtraBudget::with_completion_limits(1, 16518, 3).unwrap();
+            let fields = CompletionFields::registered(crate::CompletionChallenge::Token,
+                &[(b"X-Route", b"fixed")]).unwrap();
+            let charge = issuer.reserve_completion(3, &open, &stop).unwrap();
+            let (mut sender, mut receiver) = pair_with_policy(charge, fields).unwrap();
+            assert!(sender.set_status(Status::Unauthorized));
+            let mut metadata = b"WWW-Authenticate: Token\r\n".to_vec();
+            let policy = b"X-Route: fixed\r\n";
+            let prefix = b"Set-Cookie: id=";
+            let suffix = b"; Path=/; Secure; HttpOnly; SameSite=Lax\r\n";
+            if count_limit {
+                // 29 ordinary fields, one challenge, one policy and one cookie.
+                for n in 0..29 {
+                    let mut name = b"X-".to_vec();
+                    name.extend_from_slice(n.to_string().as_bytes());
+                    sender.add_header(&name, b"v").unwrap();
+                    metadata.extend_from_slice(&name);
+                    metadata.extend_from_slice(b": v\r\n");
+                }
+            }
+            let room = 8192 - metadata.len() - policy.len() - prefix.len() - suffix.len();
+            let value = if count_limit { b"x".to_vec() } else { vec![b'x'; room] };
+            if !count_limit {
+                assert!(sender.set_cookie(b"id", &vec![b'x'; room + 1]).is_err());
+            }
+            sender.set_cookie(b"id", &value).unwrap();
+            assert!(sender.set_cookie(b"other", b"x").is_err());
+            assert!(sender.add_header(b"X-Extra", b"v").is_err());
+            metadata.extend_from_slice(prefix);
+            metadata.extend_from_slice(&value);
+            metadata.extend_from_slice(suffix);
+            metadata.extend_from_slice(policy);
+            if count_limit {
+                assert_eq!(metadata.iter().filter(|b| **b == b'\n').count(), 32);
+                assert!(metadata.len() < 8192);
+            } else {
+                assert_eq!(metadata.len(), 8192);
+            }
+            assert!(sender.publish().unwrap());
+            let Receive::Ready(body) = receiver.take_after_event().unwrap() else { panic!("expected response"); };
+            let wire = body.into_wire(Version::V11, false, false).unwrap();
+            let mut expected = b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n".to_vec();
+            expected.extend_from_slice(&metadata);
+            expected.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+            assert_eq!(wire.bytes(), expected.as_slice());
+            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16518, 1, false));
+            drop(wire);
             assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
         }
     }

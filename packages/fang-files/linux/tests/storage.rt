@@ -1,0 +1,58 @@
+#![dialect(Rust)]
+
+//! Fresh private directory per run. The independent wrapper checks its contents.
+use fang_files::{Download, Error, Request, Uploads, Window};
+use fang_files_linux::Root;
+use std::thread;
+
+fn main() {
+    let path = std::env::args().nth(1).unwrap();
+    let root = Root::open(&path).unwrap();
+    assert!(matches!(Root::open("../root"), Err(Error::Invalid)));
+    let pool = Uploads::new(1, 8).unwrap();
+    assert!(matches!(root.begin(&pool, 0, None, ()), Err(Error::Invalid)));
+    assert!(matches!(root.begin(&pool, 1, Some(9), ()), Err(Error::Limit)));
+    let interrupted = root.begin(&pool, 1, None, ()).unwrap().append(b"one").unwrap();
+    assert!(matches!(root.begin(&pool, 2, None, ()), Err(Error::Busy)));
+    assert!(root.snapshot(1).is_err());
+    drop(interrupted);
+    let too_large = root.begin(&pool, 1, None, ()).unwrap().append(b"1234").unwrap();
+    assert!(matches!(too_large.append(b"56789"), Err(Error::Limit)));
+    let short = root.begin(&pool, 1, Some(5), ()).unwrap().append(b"one").unwrap();
+    assert!(matches!(short.finish(), Err(Error::Incomplete)));
+    let unapproved = root.begin(&pool, 1, None, ()).unwrap().append(b"part").unwrap().finish().unwrap();
+    unapproved.discard();
+    assert_eq!(pool.active(), 0);
+    assert!(root.snapshot(1).is_err());
+
+    let ready = root.begin(&pool, 1, Some(6), ()).unwrap()
+        .append(b"abc").unwrap().append(b"def").unwrap().finish().unwrap();
+    assert!(root.snapshot(1).is_err());
+    ready.commit().unwrap();
+    let pending = root.begin(&pool, 1, None, ()).unwrap().append(b"other").unwrap().finish().unwrap();
+    assert_eq!(pending.commit(), Err(Error::Storage));
+    assert_eq!(pool.active(), 0);
+
+    let mut bytes = [0; 8];
+    let mut download = Download::new(root.snapshot(1).unwrap(), Request::Get,
+        Some(Window { start: 2, bytes: 3 }), 3).unwrap();
+    assert_eq!(download.read(&mut bytes), Ok(3));
+    assert_eq!(&bytes[..3], b"cde");
+    let mut head = Download::new(root.snapshot(1).unwrap(), Request::Head, None, 6).unwrap();
+    assert_eq!(head.content_length(), Some(6));
+    assert_eq!(head.read(&mut bytes), Ok(0));
+    for _ in 0..128 {
+        let mut partial = Download::new(root.snapshot(1).unwrap(), Request::Get, None, 6).unwrap();
+        assert_eq!(partial.read(&mut bytes[..1]), Ok(1));
+        // Simulate cancellation without reading the remaining bytes.
+    }
+    let pool = Uploads::new(2, 8).unwrap();
+    let first = root.begin(&pool, 2, None, ()).unwrap().append(b"left").unwrap().finish().unwrap();
+    let second = root.begin(&pool, 2, None, ()).unwrap().append(b"right").unwrap().finish().unwrap();
+    thread::scope(|scope| {
+        let peer = scope.spawn(move || first.commit());
+        let local = second.commit();
+        assert!(peer.join().unwrap().is_ok() != local.is_ok());
+    });
+    assert_eq!(pool.active(), 0);
+}

@@ -184,7 +184,7 @@ def main():
     binaries = {arm: args.bin_dir / name for arm, name in REVISIONS.items()}
     binaries.update(control=binaries["base"], client=args.bin_dir / "client",
                     phase_client=args.bin_dir / "phase_client")
-    meta = run.metadata(cpus, binaries, args.output)
+    meta = run.metadata(cpus, binaries, args.output, historical_go_client=True)
     meta["harness_commit"] = meta.pop("fang_commit")
     del meta["go_max_procs"]
     for location in places.values():

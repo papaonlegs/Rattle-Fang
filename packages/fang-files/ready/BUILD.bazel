@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_files_ready",
+    deps = [
+        "@fang//:fang",
+        "@fang_files//:fang_files",
+        "@fang_resilience//:fang_resilience",
+        "@fang_workers//:fang_workers",
+        "@rattle//library/std",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(name = "ready_test", crate = ":fang_files_ready", fallback = False)

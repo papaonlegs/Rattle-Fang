@@ -1,0 +1,27 @@
+use fang_secrets::{Length, Secret};
+use fang_tls_openssl::cleanse;
+
+struct Local([u8; 96]);
+
+impl Drop for Local {
+    fn drop(&mut self) { cleanse(&mut self.0); }
+}
+
+pub fn exercise(owned: bool, rounds: usize) -> u64 {
+    let mut value = [42u8; 96];
+    let mut sum = 0u64;
+    for i in 0..rounds {
+        let index = i % value.len();
+        value[index] = (i % 251) as u8;
+        let byte = if owned {
+            let buffer = Secret::copy_from(&value, Length::Exact(96)).unwrap();
+            buffer.bytes()[index]
+        } else {
+            let mut buffer = Local([0; 96]);
+            buffer.0.copy_from_slice(&value);
+            buffer.0[index]
+        };
+        sum += byte as u64;
+    }
+    sum
+}

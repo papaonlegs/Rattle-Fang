@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+
+use super::{wire, Error, Meter, Resource, Temporality, MAX_RESPONSE_BYTES, MAX_WINDOWS};
+use std::time::Duration;
+
+const RESOURCE: Resource = Resource { service: "fixture", version: "1.2" };
+
+#[test]
+fn delta_boundaries_and_full_queue_preserve_pending_observations() {
+    let mut meter = Meter::new(RESOURCE, Temporality::Delta, 10, 1).unwrap();
+    for us in [0, 1000, 1001, 10000, 10001, 100000, 100001, 1000000, 1000001] {
+        meter.observe(us).unwrap();
+    }
+    assert_eq!(meter.collect(10), Err(Error::Time));
+    meter.collect(20).unwrap();
+    let first = meter.queue.pop_front().unwrap();
+    assert_eq!(first.values.buckets, [2, 2, 2, 2, 1]);
+    assert_eq!(first.values.count, 9);
+    meter.queue.push_back(first);
+    meter.observe(12).unwrap();
+    assert_eq!(meter.close(30), Err(Error::Full));
+    assert_eq!(meter.counts().collections_full, 1);
+    meter.queue.pop_front();
+    meter.close(40).unwrap();
+    let second = meter.queue.pop_front().unwrap();
+    assert_eq!((second.start_ns, second.end_ns), (20, 40));
+    assert_eq!((second.values.count, second.values.sum_us), (1, 12));
+    assert_eq!(meter.observe(1), Err(Error::Closed));
+    assert_eq!(meter.counts().observations_rejected, 1);
+}
+
+#[test]
+fn cumulative_keeps_origin_and_overflow_is_atomic() {
+    let mut meter = Meter::new(RESOURCE, Temporality::Cumulative, 10, 2).unwrap();
+    meter.observe(12).unwrap();
+    meter.collect(20).unwrap();
+    meter.observe(45).unwrap();
+    assert_eq!(meter.collect(19), Err(Error::Time));
+    meter.collect(30).unwrap();
+    let first = meter.queue.pop_front().unwrap();
+    let last = meter.queue.pop_front().unwrap();
+    assert_eq!(first.values.count, 1);
+    assert_eq!((last.start_ns, last.end_ns), (10, 30));
+    assert_eq!((last.values.count, last.values.sum_us), (2, 57));
+    assert_eq!(meter.observe(u64::MAX), Err(Error::Overflow));
+    assert_eq!(meter.values.count, 2);
+    assert_eq!(meter.values.sum_us, 57);
+    assert_eq!(meter.values.buckets, [2, 0, 0, 0, 0]);
+    meter.values.count = i64::MAX as u64;
+    assert_eq!(meter.observe(0), Err(Error::Overflow));
+    assert_eq!(meter.counts().observations_rejected, 2);
+}
+
+#[test]
+fn invalid_configuration_and_collector_replies() {
+    let bad = Resource { service: "http://host/?id", version: "1.2" };
+    assert!(Meter::new(bad, Temporality::Delta, 1, 1).is_err());
+    assert!(Meter::new(RESOURCE, Temporality::Delta, 0, 1).is_err());
+    assert!(Meter::new(RESOURCE, Temporality::Delta, 1, 0).is_err());
+    assert!(Meter::new(RESOURCE, Temporality::Delta, 1, MAX_WINDOWS + 1).is_err());
+    assert_eq!(wire::rejected(&[], 2), Ok(0));
+    assert_eq!(wire::rejected(&[10, 2, 8, 1], 2), Ok(1));
+    assert_eq!(wire::rejected(&[10, 3, 18, 1, 65], 2), Ok(0));
+    assert!(wire::rejected(&[10, 2, 8, 3], 2).is_err());
+    assert!(wire::rejected(&[10, 1], 2).is_err());
+    assert!(wire::rejected(&[10, 0, 10, 0], 2).is_err());
+    assert!(wire::rejected(&[10, 3, 18, 1, 255], 2).is_err());
+    assert!(wire::rejected(&vec![0; MAX_RESPONSE_BYTES + 1], 2).is_err());
+}
+
+#[test]
+fn transport_failures_and_partial_success_do_not_replay() {
+    let mut meter = Meter::new(RESOURCE, Temporality::Delta, 1, 4).unwrap();
+    for end in 2..=5 { meter.collect(end).unwrap(); }
+    let timeout = Duration::from_secs(5);
+    assert_eq!(meter.export(0, timeout, |_, _| Ok(Vec::new())), Err(Error::Configuration));
+    assert_eq!(meter.export(1, Duration::ZERO, |_, _| Ok(Vec::new())), Err(Error::Configuration));
+    assert_eq!(meter.queued(), 4);
+    assert_eq!(meter.export(1, timeout, |_, _| Err(Error::Transport)), Err(Error::Transport));
+    assert_eq!(meter.export(1, timeout, |_, _| Err(Error::Timeout)), Err(Error::Timeout));
+    assert_eq!(meter.export(1, timeout, |_, _| Ok(vec![10, 3])), Err(Error::Response));
+    assert_eq!(meter.export(1, timeout, |body, limit| {
+        assert!(!body.is_empty());
+        assert_eq!(limit, timeout);
+        Ok(vec![10, 2, 8, 1])
+    }), Ok(1));
+    assert_eq!(meter.export(1, timeout, |_, _| Err(Error::Transport)), Ok(0));
+    assert_eq!(meter.counts().points_accepted, 1);
+    assert_eq!(meter.counts().points_dropped, 7);
+    assert_eq!(meter.counts().failed_batches, 3);
+}

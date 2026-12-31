@@ -1,0 +1,77 @@
+#![dialect(Rust)]
+
+//! A bounded raw body and a strict single-file multipart/form-data profile.
+//! The caller decides whether to commit only after parsing reaches body EOF.
+use fang::{ApplicationError, BodyReader, MultipartEvent, MultipartLimits, MultipartStreamError, Request};
+use fang_files::{Error, SingleFile, Staged, Uploads};
+use fang_files_linux::{Draft, Root};
+
+const BUFFER: usize = 8192;
+
+fn failure(error: Error) -> ApplicationError {
+    match error {
+        Error::Busy => ApplicationError::ServiceUnavailable,
+        Error::Limit | Error::Incomplete | Error::Invalid => ApplicationError::BadRequest,
+        _ => ApplicationError::Internal,
+    }
+}
+
+fn receive(request: &Request, body: &mut BodyReader, out: &mut [u8]) -> Result<usize, ApplicationError> {
+    if request.interruption().is_some() { return Err(ApplicationError::ServiceUnavailable); }
+    body.read(out).map_err(|_| ApplicationError::BadRequest)
+}
+
+fn finish<'a>(request: &Request, item: fang_files::Upload<Draft<'a>, ()>)
+    -> Result<Staged<Draft<'a>>, ApplicationError> {
+    let staged = item.finish().map_err(failure)?;
+    if request.interruption().is_some() { return Err(ApplicationError::ServiceUnavailable); }
+    Ok(staged)
+}
+
+/// The application sets both the route's wire budget and the Uploads payload cap.
+pub fn stage_body<'a>(root: &'a Root, uploads: &Uploads, id: u64, request: &Request, body: &mut BodyReader)
+    -> Result<Staged<Draft<'a>>, ApplicationError> {
+    let mut item = root.begin(uploads, id, None, ()).map_err(failure)?;
+    let mut block = [0; BUFFER];
+    loop {
+        let n = receive(request, body, &mut block)?;
+        if n == 0 { return finish(request, item); }
+        item = item.append(&block[..n]).map_err(failure)?;
+    }
+}
+
+/// Admit exactly one file field and its final CRLF. Any extra part, malformed
+/// closing boundary, epilogue or read failure drops the anonymous inode.
+pub fn stage_part<'a>(root: &'a Root, uploads: &Uploads, id: u64, request: &Request, body: &mut BodyReader)
+    -> Result<Staged<Draft<'a>>, ApplicationError> {
+    let Ok(Some(field)) = request.unique_header(b"Content-Type") else { return Err(ApplicationError::BadRequest); };
+    let profile = SingleFile::new(field).map_err(failure)?;
+    let limits = MultipartLimits { fields: 0, files: 1, field_bytes: 0,
+        file_bytes: crate::MAX_STREAM_BYTES, total_bytes: crate::MAX_STREAM_BYTES };
+    let mut parser = request.multipart_stream(&limits).map_err(|_| ApplicationError::BadRequest)?;
+    let mut item = Some(root.begin(uploads, id, None, ()).map_err(failure)?);
+    let mut received = false;
+    let mut block = [0; BUFFER];
+    loop {
+        let n = receive(request, body, &mut block)?;
+        if n == 0 { break; }
+        parser.push(&block[..n], &mut |event: MultipartEvent<'_>| {
+            if request.interruption().is_some() { return Err(ApplicationError::ServiceUnavailable); }
+            match event {
+                MultipartEvent::Begin { headers, .. } => profile.check(headers).map_err(failure)?,
+                MultipartEvent::Data(bytes) => {
+                    let current = item.take().ok_or(ApplicationError::Internal)?;
+                    item = Some(current.append(bytes).map_err(failure)?);
+                }
+                MultipartEvent::End => received = true,
+            }
+            Ok(())
+        }).map_err(|error| match error {
+            MultipartStreamError::Input(_) => ApplicationError::BadRequest,
+            MultipartStreamError::Sink(reason) => reason,
+        })?;
+    }
+    if !received || !parser.has_final_crlf() { return Err(ApplicationError::BadRequest); }
+    parser.finish().map_err(|_| ApplicationError::BadRequest)?;
+    finish(request, item.ok_or(ApplicationError::Internal)?)
+}

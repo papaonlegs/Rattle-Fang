@@ -1,0 +1,32 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "provider",
+    srcs = ["provider.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"],
+    linkopts = ["-pthread"],
+    deps = ["@fang_openssl_backend//:openssl"],
+)
+
+rattle_library(
+    name = "fang_sha256",
+    deps = ["@fang_tls_openssl//:fang_tls_openssl", "@rattle//library/std"],
+    cc_deps = [":provider"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "sha256_test",
+    crate = ":fang_sha256",
+    cc_deps = [],
+    axioms = [
+        "fang_sha256::ffi::fang_digest_begin",
+        "fang_sha256::ffi::fang_digest_update",
+        "fang_sha256::ffi::fang_digest_finish",
+        "fang_sha256::ffi::fang_digest_cancel",
+        "fang_tls_openssl::ffi::*",
+    ],
+    foreign_stack = 524288,
+    fallback = False,
+)

@@ -6,6 +6,7 @@ pub mod LineBytes
 pub mod HeadLines
 pub mod Html
 pub mod InputErrors
+pub mod JsonStrings
 pub mod Mime
 pub mod RecordErrors
 pub mod TextInput
@@ -31,6 +32,7 @@ pub use Rattle.fang.specs.LineBytes as line_bytes
 pub use Rattle.fang.specs.HeadLines as head_lines
 pub use Rattle.fang.specs.Html as html
 pub use Rattle.fang.specs.InputErrors as input_errors
+pub use Rattle.fang.specs.JsonStrings as json_strings
 pub use Rattle.fang.specs.Mime as mime
 pub use Rattle.fang.specs.RecordErrors as record_errors
 pub use Rattle.fang.specs.TextInput as text_input

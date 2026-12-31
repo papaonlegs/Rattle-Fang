@@ -49,10 +49,6 @@ jobs:
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - name: Reuse checked standard library proofs
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
-        with:
-          go-version-file: benchmarks/gin/go.mod
-          cache: false
       - name: Build and verify the same proof-enabled O3 diagnostic fixture
         working-directory: benchmarks
         run: |
@@ -62,10 +58,7 @@ jobs:
             --sandbox_default_allow_network=false //request_log:server
           install -m 755 bazel-bin/request_log/server "$RUNNER_TEMP/request-log-bin/server"
       - name: Test and build the canonical request generator
-        run: |
-          test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
-          go test benchmarks/client/main.go benchmarks/client/main_test.go
-          go build -trimpath -o "$RUNNER_TEMP/request-log-bin/client" benchmarks/client/main.go
+        run: bash benchmarks/client/build.sh "$RUNNER_TEMP/request-log-bin/client"
       - name: Create an isolated loopback namespace
         run: |
           sudo ip netns add request-log

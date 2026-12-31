@@ -1,0 +1,107 @@
+//! Finish receiving the whole body before starting a mutating backend.
+use fang::{BodyReader, Request, Status};
+use rattle_process::{Fd, Stdio, fd};
+use std::fs::{File, OpenOptions, symlink_metadata};
+use std::io::{self, Seek, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+const PIPE_BYTES: usize = 4096;
+// Linux x86-64 O_TMPFILE includes O_DIRECTORY. The inode never has a name.
+const O_TMPFILE: i32 = 0o20200000;
+
+pub(super) fn private_root(path: &str) -> bool {
+    if !path.starts_with('/') || path.len() > 3800 || path.as_bytes().iter().any(|b| *b < 32 || *b == 127) {
+        return false;
+    }
+    let mut previous = 1;
+    for end in 1..=path.len() {
+        if end != path.len() && path.as_bytes()[end] != b'/' { continue; }
+        if matches!(&path[previous..end], "" | "." | "..") { return false; }
+        let Ok(meta) = symlink_metadata(&path[..end]) else { return false; };
+        if !meta.is_dir() || meta.is_symlink() { return false; }
+        if end == path.len() && meta.permissions().mode() & 0o077 != 0 { return false; }
+        previous = end + 1;
+    }
+    true
+}
+
+enum Source { Empty, Pipe(Fd), File(File) }
+
+pub(super) struct Input {
+    source: Source,
+    pub(super) len: usize,
+    pub(super) probe: bool,
+}
+
+impl Input {
+    pub(super) fn empty() -> Self { Self { source: Source::Empty, len: 0, probe: true } }
+
+    pub(super) fn stdin(&self) -> Stdio {
+        match &self.source {
+            Source::Empty => Stdio::Null,
+            Source::Pipe(read) => Stdio::Fd(read.raw()),
+            Source::File(file) => Stdio::Fd(file.as_raw_fd()),
+        }
+    }
+}
+
+fn storage_error(_: io::Error) -> Status {
+    Status::from_code(507).unwrap_or(Status::ServiceUnavailable)
+}
+
+pub(super) fn read(req: &Request, reader: &mut BodyReader, root: &str, max: usize)
+    -> Result<Input, Status> {
+    let mut block = vec![0u8; 65536];
+    let mut stage = Stage::new();
+    loop {
+        if req.interruption().is_some() { return Err(Status::ServiceUnavailable); }
+        let n = reader.read(&mut block).map_err(|_| Status::BadRequest)?;
+        if n == 0 { break; }
+        if n > block.len() { return Err(Status::BadRequest); }
+        stage.append(root, &block[..n], max)?;
+    }
+    stage.finish()
+}
+
+pub(super) struct Stage {
+    prefix: Vec<u8>,
+    staging: Option<File>,
+    len: usize,
+}
+
+impl Stage {
+    pub(super) fn new() -> Self {
+        Self { prefix: Vec::with_capacity(PIPE_BYTES), staging: None, len: 0 }
+    }
+
+    pub(super) fn append(&mut self, root: &str, data: &[u8], max: usize) -> Result<(), Status> {
+        if self.len > max || data.len() > max - self.len { return Err(Status::BadRequest); }
+        self.len += data.len();
+        if self.len <= PIPE_BYTES {
+            self.prefix.extend_from_slice(data);
+            return Ok(());
+        }
+        if self.staging.is_none() {
+            let mut file = OpenOptions::new().read(true).write(true).mode(0o600)
+                .custom_flags(O_TMPFILE).open(root).map_err(storage_error)?;
+            file.write_all(&self.prefix).map_err(storage_error)?;
+            self.staging = Some(file);
+        }
+        self.staging.as_mut().ok_or(Status::ServiceUnavailable)?.write_all(data).map_err(storage_error)
+    }
+
+    pub(super) fn finish(self) -> Result<Input, Status> {
+        let Self { prefix, staging, len } = self;
+        if let Some(mut file) = staging {
+            file.rewind().map_err(storage_error)?;
+            return Ok(Input { source: Source::File(file), len, probe: false });
+        }
+        if len == 0 { return Ok(Input::empty()); }
+        // A single write of at most PIPE_BUF fits a fresh Linux pipe.
+        let (read, write) = fd::pipe().map_err(|_| Status::ServiceUnavailable)?;
+        write.write_all(&prefix).map_err(|_| Status::ServiceUnavailable)?;
+        drop(write);
+        Ok(Input { source: Source::Pipe(read), len, probe: prefix.as_slice() == b"0000" })
+    }
+}

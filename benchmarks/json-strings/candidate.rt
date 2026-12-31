@@ -1,0 +1,8 @@
+
+/// Borrow plain text and decode the rest, as an application that accepts both does.
+fn borrowed(value: &fang::JsonValue<'_>) -> usize {
+    match value.borrow_string().unwrap() {
+        Some(text) => text.len(),
+        None => value.string().unwrap().len(),
+    }
+}

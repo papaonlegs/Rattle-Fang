@@ -1,0 +1,198 @@
+//! Print first pages for comparison with plain Git commands. Compare each
+//! page with the strict operation under the same limits.
+
+use rattle_git::{Error, GraphCommit, InspectionLimits, MAX_GRAPH_TIPS, MAX_LIST_BYTES, MAX_REFS,
+    MAX_SNAPSHOT_ROWS, MAX_VISIBLE_REFS, Page, Repository, TagSummary, Target};
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn check_strict(strict: Result<Vec<GraphCommit>, Error>, page: &Result<Page<GraphCommit>, Error>) {
+    match page {
+        Ok(page) if page.has_more => assert_eq!(strict, Err(Error::Limit)),
+        Ok(page) => assert_eq!(strict, Ok(page.rows.clone())),
+        Err(error) => assert_eq!(strict, Err(*error)),
+    }
+}
+
+fn show<T>(page: Result<Page<T>, Error>, record: fn(&T) -> String) {
+    match page {
+        Ok(page) => {
+            let mut output = if page.has_more { "more\n" } else { "last\n" }.to_string();
+            for row in &page.rows { output.push_str(&record(row)); }
+            io::stdout().write_all(output.as_bytes()).unwrap();
+        }
+        Err(error) => println!("{:?}", error),
+    }
+}
+
+fn commit(row: &GraphCommit) -> String {
+    let commit = &row.commit;
+    format!("{}\0{}\0{}\0{}\0{}\n", commit.oid, row.parents.join(" "), commit.timestamp, commit.author,
+        commit.subject)
+}
+
+fn summary(tag: &TagSummary) -> String {
+    let created = match tag.created {
+        Some(seconds) => format!("{}", seconds),
+        None => String::new(),
+    };
+    let target = tag.commit.as_deref().unwrap_or("");
+    format!("{}\0{}\0{}\0{}\0{}\n", tag.name, tag.oid, target, created, tag.subject)
+}
+
+// Labels on other objects than commits have no place in the graph.
+fn tips(repo: &Repository<'_>, visible: fn(Target<'_>) -> bool) -> Vec<String> {
+    let mut tips = Vec::new();
+    let mut branches = repo.branch_pages().unwrap();
+    while branches.remaining() != 0 {
+        for branch in branches.next_page(MAX_REFS).unwrap() {
+            if visible(Target::Branch(&branch.name)) { tips.push(branch.oid.clone()); }
+        }
+    }
+    let tags = repo.newest_tags(InspectionLimits { rows: MAX_SNAPSHOT_ROWS, bytes: MAX_LIST_BYTES }).unwrap();
+    assert!(!tags.has_more);
+    for tag in tags.rows {
+        if !visible(Target::Tag(&tag.name)) { continue; }
+        if let Some(id) = tag.commit { tips.push(id); }
+    }
+    tips
+}
+
+fn graph(repo: &Repository<'_>, tips: &[&str], limits: InspectionLimits) {
+    let page = repo.topological_page(tips, limits);
+    let strict = repo.topological(tips, limits);
+    if tips.len() > MAX_VISIBLE_REFS {
+        assert_eq!(strict, Err(Error::Limit));
+    } else {
+        check_strict(strict, &page);
+    }
+    show(page, commit);
+}
+
+fn blame(repo: &Repository<'_>, tip: &str, path: &str, limits: InspectionLimits) {
+    let strict = repo.blame(tip, path, None, limits);
+    match repo.blame_with_summary(tip, path, None, limits) {
+        Ok(entries) => {
+            for (entry, line) in entries.iter().zip(strict.unwrap()) {
+                assert_eq!(entry.line, line);
+                println!("{} {} {}\0{}\0{}\0{}", line.oid, line.original_line, line.line, line.author,
+                    entry.summary, line.text);
+            }
+        }
+        Err(error) => {
+            assert_eq!(strict, Err(error));
+            println!("{:?}", error);
+        }
+    }
+}
+
+fn boundaries(repo: &Repository<'_>, tip: &str, tag: &str) {
+    let limits = InspectionLimits { rows: 1, bytes: MAX_LIST_BYTES };
+    let empty = repo.topological_page(&[], limits).unwrap();
+    assert!(empty.rows.is_empty() && !empty.has_more);
+    let last = repo.topological_page(&vec![tip; MAX_GRAPH_TIPS], limits).unwrap();
+    assert_eq!(last.rows[0].commit.oid.as_str(), tip);
+    assert_eq!(repo.topological_page(&vec![tip; MAX_GRAPH_TIPS + 1], limits), Err(Error::Limit));
+    let upper = tip.to_uppercase();
+    assert_eq!(repo.topological_page(&[&upper], limits).unwrap(), last);
+    let missing = "f".repeat(tip.len());
+    assert_eq!(repo.topological_page(&[tip, &missing], limits), Err(Error::Git));
+    assert_eq!(repo.topological_page(&[tip, tag], limits), Err(Error::InvalidInput));
+    let wrong = if tip.len() == 64 { tip[..40].to_string() } else { "b".repeat(64) };
+    for bad in ["main", "--all", "", wrong.as_str()] {
+        assert_eq!(repo.topological_page(&[tip, bad], limits), Err(Error::InvalidInput));
+        assert_eq!(repo.file_history_page(bad, "new", limits), Err(Error::InvalidInput));
+        assert_eq!(repo.line_history_page(bad, "new", 1, 1, limits), Err(Error::InvalidInput));
+        assert_eq!(repo.blame_with_summary(bad, "new", None, limits), Err(Error::InvalidInput));
+    }
+    assert_eq!(repo.file_history_page(tip, "../new", limits), Err(Error::InvalidInput));
+    assert_eq!(repo.line_history_page(tip, "new", 0, 1, limits), Err(Error::InvalidInput));
+    assert_eq!(repo.line_history_page(tip, "absent", 1, 1, limits), Err(Error::Git));
+    assert_eq!(repo.blame_with_summary(tip, "new", Some((2, 1)), limits), Err(Error::InvalidInput));
+    let picked = repo.blame_with_summary(tip, "new", Some((2, 2)), limits).unwrap();
+    assert_eq!(picked[0].line.line, 2);
+    for (rows, bytes, error) in [
+        (0, 1, Error::InvalidInput), (1, 0, Error::InvalidInput),
+        (MAX_SNAPSHOT_ROWS + 1, 1, Error::Limit), (1, MAX_LIST_BYTES + 1, Error::Limit),
+    ] {
+        let limits = InspectionLimits { rows, bytes };
+        assert_eq!(repo.topological_page(&[tip], limits), Err(error));
+        assert_eq!(repo.file_history_page(tip, "new", limits), Err(error));
+        assert_eq!(repo.line_history_page(tip, "new", 1, 1, limits), Err(error));
+        assert_eq!(repo.newest_tags(limits), Err(error));
+        assert_eq!(repo.blame_with_summary(tip, "new", None, limits), Err(error));
+    }
+}
+
+fn operation(repo: &Repository<'_>, name: &str, tip: &str) -> Result<(), Error> {
+    let limits = InspectionLimits { rows: 1, bytes: MAX_LIST_BYTES };
+    match name {
+        "graph" => repo.topological_page(&[tip], limits).map(|_| ()),
+        "file" => repo.file_history_page(tip, "new", limits).map(|_| ()),
+        "line" => repo.line_history_page(tip, "new", 1, 1, limits).map(|_| ()),
+        "tags" => repo.newest_tags(limits).map(|_| ()),
+        "blame" => repo.blame_with_summary(tip, "new", Some((1, 1)), limits).map(|_| ()),
+        _ => panic!("unknown operation"),
+    }
+}
+
+/// The driver blocks Git after the handoff and creates flag to request the stop.
+pub fn cancel(path: &str, name: &str, tip: &str, flag: &str) {
+    let stop = AtomicBool::new(false);
+    let repo = Repository::open_with_stop(path, Some(&stop)).unwrap();
+    assert_eq!(operation(&repo, name, tip), Ok(()));
+    assert_eq!(super::release(tip), b'y');
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            while std::fs::symlink_metadata(flag).is_err() { thread::sleep(Duration::from_millis(5)); }
+            stop.store(true, Ordering::Release);
+        });
+        assert_eq!(operation(&repo, name, tip), Err(Error::Cancelled));
+        waiter.join().unwrap();
+    });
+    assert_eq!(operation(&repo, name, tip), Err(Error::Cancelled));
+}
+
+pub fn run(repo: &Repository<'_>, args: &[String]) {
+    let mode = args[0].as_str();
+    if mode == "boundaries" {
+        boundaries(repo, &args[1], &args[2]);
+        return;
+    }
+    let rows = args[1].parse::<usize>().unwrap();
+    let bytes = args[2].parse::<usize>().unwrap();
+    let limits = InspectionLimits { rows, bytes };
+    match mode {
+        "graph" => {
+            let mut tips = Vec::new();
+            for tip in &args[3..] { tips.push(tip.as_str()); }
+            graph(repo, &tips, limits);
+        }
+        "visible" => {
+            let ids = match args.get(3) {
+                Some(_) => tips(repo, |target| matches!(target, Target::Branch(_))),
+                None => tips(repo, |_| true),
+            };
+            let mut tips = Vec::new();
+            for id in &ids { tips.push(id.as_str()); }
+            graph(repo, &tips, limits);
+        }
+        "file" => {
+            let page = repo.file_history_page(&args[3], &args[4], limits);
+            check_strict(repo.file_history(&args[3], &args[4], limits), &page);
+            show(page, commit);
+        }
+        "line" => {
+            let first = args[5].parse::<usize>().unwrap();
+            let last = args[6].parse::<usize>().unwrap();
+            let page = repo.line_history_page(&args[3], &args[4], first, last, limits);
+            check_strict(repo.line_history(&args[3], &args[4], first, last, limits), &page);
+            show(page, commit);
+        }
+        "tags" => show(repo.newest_tags(limits), summary),
+        "blame" => blame(repo, &args[3], &args[4], limits),
+        _ => panic!("unknown page"),
+    }
+}

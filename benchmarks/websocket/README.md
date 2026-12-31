@@ -62,6 +62,25 @@ The checks find accidental damage and mixed runs. They do not authenticate the f
 
 ## Verified matched result
 
+[Run 52897295773, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/52897295773) tested [`4e37139`](https://github.com/hvckfy/Rattle-Fang/commit/4e371394ab3582acd62da8ee1139a198ca081cab) in [#783](https://github.com/hvckfy/Rattle-Fang/pull/783). The merged revision `82df164` has the same source tree. All 54 samples passed on an AMD EPYC 9V74. See the [job summary and logs](https://github.com/hvckfy/Rattle-Fang/actions/runs/52897295773/job/163763393470) for 64, 256 and 1,024 sessions.
+
+The [structured report](https://github.com/hvckfy/Rattle-Fang/actions/runs/52897295773/artifacts/18302865219) records 10,862,208 successful operations, zero operation errors and 24,192 going-away frames for 24,192 sessions. All 18 excess upgrades returned HTTP 503. All 54 maximum-size echoes succeeded. Oversized messages led to 36 closes with code 1009 and 18 abrupt disconnects. The harness accepts both outcomes for this probe.
+
+At **1,024 sessions**, each value is the median of three fresh process pairs. P99 is the median of three sample percentiles. RSS covers the server process. The HTTP probes run while WebSocket sessions are idle.
+
+| CPU budget | Framework | Idle RSS MiB | Text RSS MiB | Text ops/s | Text P99 ms | Binary ops/s | Ping ops/s | Mixed HTTP req/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared | Fang | 4.695 | 5.379 | 185,999 | 10.780 | 183,788 | 195,932 | 30,492 |
+| Shared | Gin | 39.949 | 63.145 | 118,076 | 23.813 | 120,784 | 129,040 | 23,111 |
+| Shared | Axum | 10.547 | 10.848 | 179,259 | 13.649 | 181,998 | 184,464 | 25,799 |
+| Split 2+2 | Fang | 5.262 | 5.508 | 140,103 | 11.151 | 142,216 | 144,841 | 23,937 |
+| Split 2+2 | Gin | 39.535 | 60.539 | 77,420 | 24.674 | 81,809 | 91,051 | 25,076 |
+| Split 2+2 | Axum | 10.516 | 10.707 | 141,089 | 10.561 | 144,203 | 146,992 | 25,247 |
+
+Fang had the lowest idle and text RSS in both placements. With four shared CPUs it also handled the most text, binary and ping operations per second. With two CPUs each, Axum led all three rates. The load client reached at least 90% of its CPU budget in every split text, binary and ping sample for both Fang and Axum. Client CPU may therefore limit the measured rates.
+
+## Earlier comparison at b169b66
+
 The [exact hosted run 51144486384](https://github.com/hvckfy/Rattle-Fang/actions/runs/51144486384) at `b169b664d99164169e118a891f80530bea594563` passed on Ubuntu 24.04, AMD EPYC 9V74, CPUs 0–3. Every arm observed Send-Q 4,096. All 54 samples passed: 10,862,208 validated measured operations, zero operation errors, 24,192/24,192 going-away shutdown frames and 18/18 excess upgrades refused with HTTP 503. All maximal-size messages echoed and all oversized messages were rejected. See the [complete structured results and comparison](https://github.com/hvckfy/Rattle-Fang/actions/runs/51144486384/artifacts/17582839844) and [resolved dependencies](https://github.com/hvckfy/Rattle-Fang/actions/runs/51144486384/artifacts/17583963907).
 
 At 1,024 sessions, median of three samples per arm; RSS is process memory, not system or kernel socket memory.

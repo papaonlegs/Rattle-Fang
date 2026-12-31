@@ -1,0 +1,19 @@
+#![dialect(Rust)]
+
+//! Compare storage for already decoded synthetic bytes. No file or network IO.
+mod storage;
+use std::time::Instant;
+
+fn main() {
+    let arm = std::env::args().nth(1).unwrap();
+    let rounds = std::env::args().nth(2).unwrap().parse::<usize>().unwrap();
+    assert!(rounds == 1000000);
+    let owned = match arm.as_str() {
+        "owned" => true,
+        "local" => false,
+        _ => panic!("unknown storage"),
+    };
+    let start = Instant::now();
+    let sum = storage::exercise(owned, rounds);
+    println!("{} {}", start.elapsed().as_nanos(), sum);
+}

@@ -1,0 +1,48 @@
+#![dialect(Rust)]
+
+//! SQLite binding for the immutable SQLite plan. The caller owns the connection
+//! and the transaction boundary. No raw SQL or PostgreSQL plans are accepted.
+use fang_sql::{SqlitePlan, Value};
+use fang_sqlite::{Connection, Error, Transaction, Value as Cell};
+
+pub enum Output {
+    Executed,
+    Rows(Vec<Vec<Cell>>),
+}
+
+fn bind(plan: &SqlitePlan<'_>) -> Vec<Cell> {
+    let mut cells = Vec::with_capacity(plan.parameters().len());
+    for &value in plan.parameters() {
+        cells.push(match value {
+            Value::Null(_) => Cell::Null,
+            Value::Bool(flag) => Cell::Integer(if flag { 1 } else { 0 }),
+            Value::I32(n) => Cell::Integer(i64::from(n)),
+            Value::I64(n) => Cell::Integer(n),
+            Value::Text(text) => Cell::Text(String::from(text)),
+            Value::Bytes(data) => Cell::Blob(data.to_vec()),
+        });
+    }
+    cells
+}
+
+/// Execute one plan on the caller's connection in its normal autocommit mode.
+pub fn execute(db: &mut Connection, plan: &SqlitePlan<'_>) -> Result<Output, Error> {
+    let values = bind(plan);
+    if plan.returns_rows() {
+        Ok(Output::Rows(db.query(plan.sql(), &values)?))
+    } else {
+        db.execute(plan.sql(), &values)?;
+        Ok(Output::Executed)
+    }
+}
+
+/// A successful result does not commit the caller's transaction.
+pub fn execute_in(tx: &mut Transaction<'_>, plan: &SqlitePlan<'_>) -> Result<Output, Error> {
+    let values = bind(plan);
+    if plan.returns_rows() {
+        Ok(Output::Rows(tx.query(plan.sql(), &values)?))
+    } else {
+        tx.execute(plan.sql(), &values)?;
+        Ok(Output::Executed)
+    }
+}

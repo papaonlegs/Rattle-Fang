@@ -1,0 +1,28 @@
+#![dialect(Rust)]
+
+mod workload;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static MARKERS: AtomicUsize = AtomicUsize::new(0);
+
+// Keep a distinct symbol for the debugger's allocation counter breakpoints.
+#[inline(never)]
+fn snapshot() {
+    MARKERS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn main() {
+    if std::env::args().nth(1).unwrap() == "calibrate" {
+        snapshot();
+        let mut data = Vec::<u8>::with_capacity(257);
+        let zeros = vec![0u8; 4096];
+        data.reserve_exact(513);
+        snapshot();
+        assert_eq!(data.capacity(), 513);
+        assert_eq!(zeros.len(), 4096);
+    } else {
+        workload::run(true);
+    }
+    assert_eq!(MARKERS.load(Ordering::Relaxed), 2);
+}

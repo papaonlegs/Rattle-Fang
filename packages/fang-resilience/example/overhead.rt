@@ -1,0 +1,58 @@
+#![dialect(Rust)]
+
+//! Single-thread, healthy local operation. No network or sleeping in either arm.
+
+use fang_resilience::{CircuitConfig, Config, Decision, Health, PolicySet, Replay, Safety};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+const OPS: usize = 100_000;
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+// A private local counter let the optimizer combine several increments.
+// The operation and its result must remain observable on every iteration.
+#[inline(never)]
+fn operation() -> usize {
+    CALLS.fetch_add(1, Ordering::Relaxed)
+}
+
+fn run(policies: &PolicySet, enabled: bool) -> u128 {
+    CALLS.store(0, Ordering::Relaxed);
+    let endpoint = policies.endpoint(0).unwrap();
+    let start = Instant::now();
+    for expected in 0..OPS {
+        if enabled {
+            let mut work = endpoint.operation(5000, Safety::NeverReplay).unwrap();
+            let permit = work.try_start().unwrap();
+            assert_eq!(operation(), expected);
+            let decision = permit.finish(Health::Success, Replay::Permanent, 0);
+            assert_eq!(decision, Decision::Finished);
+        } else {
+            assert_eq!(operation(), expected);
+        }
+    }
+    let elapsed = start.elapsed().as_nanos();
+    assert_eq!(CALLS.load(Ordering::Acquire), OPS);
+    elapsed
+}
+
+fn main() {
+    let mut config = Config::bulkhead(8);
+    config.circuit = Some(CircuitConfig {
+        failure_threshold: 3, open_ms: 1000, probe_window_ms: 5000,
+        probe_concurrency: 1, probe_successes: 1,
+    });
+    let policies = PolicySet::new(&[config]).unwrap();
+    run(&policies, false);
+    run(&policies, true);
+    println!("pair,enabled,operations,elapsed_ns");
+    for pair in 0..10 {
+        for enabled in [pair % 2 == 0, pair % 2 != 0] {
+            let elapsed = run(&policies, enabled);
+            println!("{},{},{},{}", pair, enabled, OPS, elapsed);
+        }
+    }
+    let sample = policies.endpoint(0).unwrap().snapshot();
+    assert_eq!(sample.in_flight, 0);
+    assert_eq!(sample.metrics.successes, 11 * OPS as u64);
+}

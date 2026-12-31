@@ -1,0 +1,46 @@
+#![dialect(Rust)]
+
+//! Disposable PostgreSQL 17.6 fixture using the driver's isolated trust port.
+
+use fang_postgres::{Connection, Error, Field, Parameter};
+use fang_uuid::Uuid;
+use fang_uuid_postgres::{bind, bind_optional, decode, decode_ref};
+use std::time::Duration;
+
+fn main() -> Result<(), Error> {
+    let timeout = Duration::from_secs(5);
+    let mut db = Connection::connect_loopback_trust(15432, "fang", "fang", timeout)?;
+    db.query("CREATE TEMP TABLE adapter_ids (id uuid)", &[])?;
+    for canonical in [
+        "00000000-0000-0000-0000-000000000000",
+        "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        "00112233-4455-6677-8899-aabbccddeeff",
+        "12345678-9abc-0def-00ff-818283848586",
+    ] {
+        let id = Uuid::parse_canonical(canonical.as_bytes()).unwrap();
+        let reply = db.query(
+            "INSERT INTO adapter_ids VALUES ($1) RETURNING id, id::text, pg_catalog.uuid_send(id)",
+            &[bind(id)],
+        )?;
+        assert_eq!(reply.columns.len(), 3);
+        assert_eq!(reply.rows.len(), 1);
+        assert_eq!(reply.columns[0].oid, 2950);
+        assert_eq!(decode(&reply.columns[0], &reply.rows[0][0]), Ok(Some(id)));
+        assert_eq!(reply.rows[0][1], Field::Text(canonical.as_bytes().to_vec()));
+        assert_eq!(reply.rows[0][2], Field::Bytes(id.as_bytes().to_vec()));
+
+        let mut seen = 0;
+        db.query_each("SELECT id, $2 FROM adapter_ids WHERE id = $1",
+            &[bind_optional(Some(id)), bind_optional(None)], timeout, |columns, row| {
+                assert_eq!(decode_ref(&columns[0], &row[0]), Ok(Some(id)));
+                assert_eq!(decode_ref(&columns[1], &row[1]), Ok(None));
+                seen += 1;
+                Ok(())
+            })?;
+        assert_eq!(seen, 1);
+    }
+    let nulls = db.query("SELECT $1, $2", &[bind_optional(None), Parameter::Null(fang_postgres::Type::Bytes)])?;
+    assert_eq!(decode(&nulls.columns[0], &nulls.rows[0][0]), Ok(None));
+    assert_eq!(decode(&nulls.columns[1], &nulls.rows[0][1]), Err(fang_uuid_postgres::Error::UnexpectedOid));
+    Ok(())
+}

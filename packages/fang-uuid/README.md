@@ -205,10 +205,32 @@ passed their equivalent and restored-original positive controls.
 
 The actual entropy acquisition stage for [#470](https://github.com/hvckfy/Rattle-Fang/issues/470)
 is separate in the optional [fang_uuid_random adapter](../fang-uuid-random/README.md).
-Its production projection, two provider modes and real-provider failure
-checks require fresh hosted verification. The value module remains
+See its [verification by revision](../fang-uuid-random/README.md#verification-by-revision)
+for provider and projection checks. New revisions require their own
+verification. The value module remains
 independent of provider acquisition. There is deliberately no UUIDv4 generator, clock
 source, CSPRNG, crypto/FFI, JSON/HTTP integration, database binding or
 automatic storage normalization in this value module. Those are distinct
 requirements of [#464](https://github.com/hvckfy/Rattle-Fang/issues/464).
 Do not treat this as a complete UUID ecosystem.
+
+## Optional UUID adapters
+
+Choose dependencies explicitly in a consuming root. These experimental
+modules keep the pure value codec independent of transport, database and
+provider dependencies. The historical results above cover the value
+codec only. The [UUIDv7 batch comparison](../fang-uuid-random/README.md#cost-of-the-entropy-buffer)
+measures generation with supplied timestamps and excludes database and
+HTTP work.
+
+| Need | Select | Representation |
+| --- | --- | --- |
+| Random generation | [fang_uuid_random](../fang-uuid-random/README.md) | Explicit UUIDv4 or caller-timestamped UUIDv7 |
+| Fang JSON | [fang_uuid_json](json/README.md) | Canonical lowercase string |
+| PostgreSQL | [fang_uuid_postgres](postgres/README.md) | Native UUID, OID 2950 |
+| MySQL | [fang_uuid_mysql](mysql/README.md) | Schema-selected BINARY(16), network order |
+| SQLite | [fang_uuid_sqlite](sqlite/README.md) | Explicit TEXT or BLOB, preserving storage class |
+
+Declare the expected schema in the application. In particular, keep the BLOB
+reader for SQLx-style binary SQLite UUIDs stored in a TEXT-affinity column.
+Do not infer a storage conversion from column affinity or from the byte count.

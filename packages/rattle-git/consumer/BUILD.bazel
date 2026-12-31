@@ -1,0 +1,62 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+# Only the libc bindings in the two pinned process modules are trusted.
+PROCESS_AXIOMS = [
+    "rattle_process::ffi::kill",
+    "rattle_process::ffi::posix_spawn",
+    "rattle_process::ffi::posix_spawn_file_actions_addchdir_np",
+    "rattle_process::ffi::posix_spawn_file_actions_addclosefrom_np",
+    "rattle_process::ffi::posix_spawn_file_actions_adddup2",
+    "rattle_process::ffi::posix_spawn_file_actions_addopen",
+    "rattle_process::ffi::posix_spawn_file_actions_destroy",
+    "rattle_process::ffi::posix_spawn_file_actions_init",
+    "rattle_process::ffi::posix_spawnattr_destroy",
+    "rattle_process::ffi::posix_spawnattr_init",
+    "rattle_process::ffi::posix_spawnattr_setflags",
+    "rattle_process::ffi::posix_spawnattr_setpgroup",
+    "rattle_process::ffi::posix_spawnattr_setsigdefault",
+    "rattle_process::ffi::posix_spawnattr_setsigmask",
+    "rattle_process::ffi::waitpid",
+]
+
+rattle_test(
+    name = "direct_refs_test",
+    crate = "@rattle_git//:rattle_git",
+    cc_deps = [],
+    axioms = PROCESS_AXIOMS,
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+rattle_binary(
+    name = "inventory",
+    root = "main.rt",
+    srcs = ["main.rt"],
+    deps = ["@rattle_git//:rattle_git", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = PROCESS_AXIOMS,
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+rattle_binary(
+    name = "fixture",
+    root = "fixture.rt",
+    srcs = ["fixture.rt", "writes.rt"],
+    deps = ["@rattle_git//:rattle_git", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = PROCESS_AXIOMS,
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+rattle_binary(
+    name = "review",
+    root = "review.rt",
+    srcs = ["review.rt", "pages.rt"],
+    deps = ["@rattle_git//:rattle_git", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = PROCESS_AXIOMS,
+    foreign_stack = 524288,
+    fallback = False,
+)

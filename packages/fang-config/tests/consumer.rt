@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use fang_config::{parse, Error, Value};
+use fang_config::sources::{EnvNames, Kind, Source, resolve, secret_file};
 
 fn main() {
     // Independent public consumer of borrowed data, with exact expectations
@@ -32,5 +33,24 @@ fn main() {
     let wrong = parse(b"count=\"wrong kind\"").unwrap();
     assert_eq!(fang_config::layers::merge(&[&merged, &wrong]).err(),
         Some(fang_config::layers::MergeError::TypeConflict));
+    let schema = [("db_port", Kind::Integer), ("label", Kind::Text), ("enabled", Kind::Boolean)];
+    let defaults = parse(b"db_port=8000\nenabled=true").unwrap();
+    let file = parse(b"db_port=8001\nlabel=\"demo\"").unwrap();
+    let names = EnvNames { prefix: "SERVICE_", separator: "__" };
+    let env = [("SERVICE_DB__PORT", b"8002".as_slice()), ("SERVICE_LABEL", b"")];
+    let result = resolve(&schema, &defaults, &file, names, &env, &[("enabled", Value::Boolean(false))]).unwrap();
+    assert!(result.get("db_port") == Some(Value::Integer(8002)));
+    assert!(result.get("label") == Some(Value::Text("")));
+    assert!(result.get("enabled") == Some(Value::Boolean(false)));
+    let invalid = resolve(&schema, &defaults, &file, names, &[("SERVICE_UNKNOWN", b"private")], &[]);
+    assert_eq!(invalid.err(), Some(fang_config::sources::Error::UnknownKey(Source::Environment)));
+
+    let mut buffer = [0u8; 5];
+    let value = secret_file("/private/example", 4, &mut buffer, |_, data| {
+        data[..4].copy_from_slice(b"demo");
+        Ok(4)
+    }).unwrap();
+    let effective = resolve(&schema, &defaults, &file, names, &env, &[("label", value)]).unwrap();
+    assert!(effective.get("label") == Some(Value::Text("demo")));
     println!("Flat configuration consumer passed");
 }

@@ -16,7 +16,10 @@ evidence="${RUNNER_TEMP:?}/uuid-random-$mode-$target"
 mkdir -p "$evidence"
 umask 077
 flags=(--override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=$mode"
-       --sandbox_default_allow_network=false --strip=never)
+       --sandbox_default_allow_network=false --strip=never
+       # RattlePublish's input is not a default output. Materialize it
+       # even for a cache hit so we can compare both actual executables.
+       "--remote_download_regex=^bazel-out/[^/]+/bin/${target}([.]verdict([.]axioms)?)?$")
 
 bazel build "${flags[@]}" "//:$target" "//:${target}_image"
 ledger="bazel-bin/$target.verdict.axioms"

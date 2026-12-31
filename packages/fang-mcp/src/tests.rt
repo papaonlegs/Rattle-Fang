@@ -1,0 +1,313 @@
+#![dialect(Rust)]
+
+// Exercise the public server through a real compiled Fang route. The
+// application uses only synthetic IDs and never reads external credentials.
+use super::{Application, Budget, Entry, Kind, Server};
+use fang::{App, Request, RequestValues, Router, testing};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const ENTRIES: &[Entry] = &[
+    Entry { kind: Kind::Tool, key: "echo", description: "public", input: true },
+    Entry { kind: Kind::Tool, key: "private", description: "hidden descriptor", input: false },
+    Entry { kind: Kind::Resource, key: "demo://private", description: "hidden descriptor", input: false },
+    Entry { kind: Kind::Prompt, key: "private", description: "hidden descriptor", input: false },
+];
+const ECHO: &str = r#"{"name":"echo","arguments":{"input":"hello"}}"#;
+const ORIGIN: &str = "https://local.example";
+
+struct State {
+    principal: AtomicUsize,
+    lookups: AtomicUsize,
+    revoked: AtomicBool,
+    revoke_on_release: AtomicBool,
+    cancel_on_release: AtomicBool,
+    cancelled: AtomicBool,
+    calls: AtomicUsize,
+    waiting: AtomicBool,
+    release: AtomicBool,
+}
+
+fn state() -> Arc<State> {
+    Arc::new(State {
+        principal: AtomicUsize::new(1),
+        lookups: AtomicUsize::new(0),
+        revoked: AtomicBool::new(false),
+        revoke_on_release: AtomicBool::new(false),
+        cancel_on_release: AtomicBool::new(false),
+        cancelled: AtomicBool::new(false),
+        calls: AtomicUsize::new(0),
+        waiting: AtomicBool::new(false),
+        release: AtomicBool::new(false),
+    })
+}
+
+struct Fixture(Arc<State>);
+
+impl Application for Fixture {
+    fn principal(&self, _: &Request) -> Option<u64> {
+        if self.0.lookups.fetch_add(1, Ordering::SeqCst) == 1 {
+            if self.0.revoke_on_release.load(Ordering::SeqCst) {
+                self.0.revoked.store(true, Ordering::SeqCst);
+            }
+            if self.0.cancel_on_release.load(Ordering::SeqCst) {
+                self.0.cancelled.store(true, Ordering::SeqCst);
+            }
+        }
+        let id = self.0.principal.load(Ordering::SeqCst);
+        if id == 0 { None } else { Some(id as u64) }
+    }
+
+    fn allows(&self, user: u64, entry: &Entry) -> bool {
+        !self.0.revoked.load(Ordering::SeqCst) && (user == 2 || entry.key == "echo")
+    }
+
+    fn invoke(&self, _: u64, entry: &Entry, input: Option<&str>, budget: &Budget<'_>) -> Result<String, ()> {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        if entry.kind != Kind::Tool { return Err(()); }
+        match input {
+            Some("fail") => return Err(()),
+            Some("max") => return Ok("x".repeat(8192)),
+            Some("oversize") => return Ok("x".repeat(8193)),
+            Some("revoke") => self.0.revoked.store(true, Ordering::SeqCst),
+            Some("switch") => self.0.principal.store(2, Ordering::SeqCst),
+            Some("slow") => {
+                thread::sleep(Duration::from_millis(200));
+                assert!(budget.stopped());
+            }
+            Some("hold") => {
+                self.0.waiting.store(true, Ordering::SeqCst);
+                let start = Instant::now();
+                while !self.0.release.load(Ordering::SeqCst) {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert!(budget.stopped());
+            }
+            _ => (),
+        }
+        Ok(String::from("protected result"))
+    }
+}
+
+fn router(state: &Arc<State>, timeout_ms: u64) -> Router {
+    let mcp = Server::new(Fixture(state.clone()), ENTRIES, ORIGIN, 1, Duration::from_millis(timeout_ms)).unwrap();
+    let live = state.clone();
+    let mut app = App::new();
+    app.post(b"/mcp", move |req: &Request, _: &mut RequestValues| mcp.post(req, &live.cancelled)).unwrap();
+    app.into_router().unwrap()
+}
+
+fn post(app: &Router, path: &str, headers: &str, body: &str) -> String {
+    let wire = format!("POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\n{}Content-Length: {}\r\n\r\n{}",
+        path, headers, body.len(), body);
+    String::from_utf8(testing::exchange(app, wire.as_bytes()).unwrap()).unwrap()
+}
+
+fn request(app: &Router, method: &str, params: &str) -> String {
+    let body = format!(r#"{{"jsonrpc":"2.0","id":9,"method":"{}","params":{}}}"#, method, params);
+    post(app, "/mcp", "", &body)
+}
+
+fn tool(app: &Router, value: &str) -> String {
+    request(app, "tools/call", &format!(r#"{{"name":"echo","arguments":{{"input":"{}"}}}}"#, value))
+}
+
+fn status(wire: &str, code: u16) {
+    let prefix = format!("HTTP/1.1 {} ", code);
+    assert!(wire.starts_with(prefix.as_str()));
+}
+
+#[test]
+fn catalog_and_admission_configuration_reject_invalid_bounds() {
+    let valid = |entries: &'static [Entry], origin: &'static str, cap: usize, timeout: u64| {
+        Server::new(Fixture(state()), entries, origin, cap, Duration::from_millis(timeout)).is_some()
+    };
+    const CATALOG: &[Entry] = &[
+        Entry { kind: Kind::Tool, key: "t0", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t1", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t2", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t3", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t4", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t5", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t6", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t7", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t8", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t9", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t10", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t11", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t12", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t13", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t14", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t15", description: "", input: false },
+        Entry { kind: Kind::Tool, key: "t16", description: "", input: false },
+    ];
+    assert!(valid(&CATALOG[..16], ORIGIN, 1, 1));
+    assert!(!valid(CATALOG, ORIGIN, 1, 1));
+    assert!(valid(ENTRIES, ORIGIN, 1, 1));
+    assert!(valid(ENTRIES, "", 256, 60000));
+    for (count, time) in [(0, 1000), (257, 1000), (1, 0), (1, 60001)] {
+        assert!(!valid(ENTRIES, "", count, time));
+    }
+    for origin in ["https://", "https://allowed.example/path", "http://example", "https://user@example"] {
+        assert!(!valid(ENTRIES, origin, 1, 1000));
+    }
+    const DUPLICATES: &[Entry] = &[
+        Entry { kind: Kind::Tool, key: "one", description: "", input: true },
+        Entry { kind: Kind::Tool, key: "one", description: "", input: false },
+    ];
+    const BAD_RESOURCE: &[Entry] = &[
+        Entry { kind: Kind::Resource, key: "demo://one", description: "", input: true },
+    ];
+    assert!(!valid(DUPLICATES, "", 1, 1000));
+    assert!(!valid(BAD_RESOURCE, "", 1, 1000));
+}
+
+#[test]
+fn resource_keys_need_a_scheme_and_complete_escapes() {
+    let valid = |key: &'static str| {
+        let entry = Entry { kind: Kind::Resource, key, description: "", input: false };
+        entry.valid()
+    };
+    for key in ["demo://catalog", "file:///example", "git+demo://docs/a%20b"] {
+        assert!(valid(key));
+    }
+    for key in ["://docs", "1demo://docs", "foo_://docs", "demo://", "demo://a b",
+        "demo://a%", "demo://a%2", "demo://a%2z", "demo://<name>", "demo://a\\b"] {
+        assert!(!valid(key));
+    }
+}
+
+#[test]
+fn legacy_notifications_validate_params_before_acknowledgement() {
+    let state = state();
+    let app = router(&state, 5000);
+    for fields in ["", r#","params":{}"#, r#","params":{"_meta":{"example":"ok"}}"#] {
+        let body = format!(r#"{{"jsonrpc":"2.0","method":"notifications/initialized"{}}}"#, fields);
+        status(&post(&app, "/mcp", "", &body), 202);
+    }
+    for fields in [r#""params":[]"#, r#""params":null"#, r#""params":{},"params":{}"#,
+        r#""params":{"_meta":false}"#, r#""params":{"_meta":{},"_meta":{}}"#,
+        r#""params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}"#] {
+        let body = format!(r#"{{"jsonrpc":"2.0","method":"notifications/initialized",{}}}"#, fields);
+        let response = post(&app, "/mcp", "", &body);
+        status(&response, 400);
+        assert!(response.ends_with("\r\n\r\n"));
+    }
+    assert_eq!(state.calls.load(Ordering::SeqCst), 0);
+    status(&request(&app, "ping", "{}"), 200);
+}
+
+#[test]
+fn list_filters_every_kind_and_forbidden_calls_are_indistinguishable_from_missing() {
+    let state = state();
+    let app = router(&state, 5000);
+    for method in ["tools/list", "resources/list", "prompts/list"] {
+        let wire = request(&app, method, "{}");
+        status(&wire, 200);
+        assert!(!wire.contains("private") && !wire.contains("hidden descriptor"));
+    }
+    let unknown = request(&app, "tools/call", r#"{"name":"missing"}"#);
+    assert!(unknown.contains("-32602"));
+    assert_eq!(request(&app, "tools/call", r#"{"name":"private"}"#), unknown);
+    assert_eq!(request(&app, "resources/read", r#"{"uri":"demo://private"}"#), unknown);
+    assert_eq!(request(&app, "prompts/get", r#"{"name":"private"}"#), unknown);
+    assert_eq!(state.calls.load(Ordering::SeqCst), 0);
+    state.principal.store(2, Ordering::SeqCst);
+    assert!(request(&app, "tools/list", "{}").contains("hidden descriptor"));
+    assert!(request(&app, "resources/read", r#"{"uri":"demo://private"}"#).contains("-32603"));
+    assert!(request(&app, "prompts/get", r#"{"name":"private"}"#).contains("-32603"));
+    assert_eq!(state.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn revoke_during_invocation_or_final_lookup_discards_private_results() {
+    for mode in ["revoke", "switch", "list", "cancel"] {
+        let state = state();
+        let app = router(&state, 5000);
+        state.revoke_on_release.store(mode == "list", Ordering::SeqCst);
+        state.cancel_on_release.store(mode == "cancel", Ordering::SeqCst);
+        let wire = if mode == "list" { request(&app, "tools/list", "{}") } else { tool(&app, mode) };
+        let code = match mode { "switch" => 401, "cancel" => 503, _ => 403 };
+        status(&wire, code);
+        assert!(!wire.contains("protected result") && !wire.contains("public"));
+        if mode == "switch" { assert!(wire.contains("WWW-Authenticate: Bearer")); }
+        state.cancelled.store(false, Ordering::SeqCst);
+        status(&request(&app, "ping", "{}"), 200);
+    }
+}
+
+#[test]
+fn input_and_result_limits_are_utf8_bytes_and_failures_release_capacity() {
+    let state = state();
+    let app = router(&state, 5000);
+    assert!(tool(&app, &"é".repeat(2048)).contains("protected result"));
+    assert!(tool(&app, &"é".repeat(2049)).contains("-32602"));
+    assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+    let maximum = "x".repeat(8192);
+    assert!(tool(&app, "max").contains(maximum.as_str()));
+    for input in ["fail", "oversize"] {
+        let wire = tool(&app, input);
+        status(&wire, 200);
+        assert!(wire.contains("Tool execution failed") && wire.contains("\"isError\":true"));
+        assert!(!wire.contains("xxxx") && !wire.contains("protected result"));
+    }
+    assert!(request(&app, "tools/call", ECHO).contains("protected result"));
+}
+
+#[test]
+fn transport_refusals_precede_application_callbacks() {
+    let state = state();
+    let app = router(&state, 5000);
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    status(&post(&app, "/mcp?x=1", "", ping), 400);
+    status(&post(&app, "/mcp", "Origin: https://other.example\r\n", ping), 403);
+    status(&post(&app, "/mcp", "Origin: https://local.example\r\nOrigin: https://local.example\r\n", ping), 403);
+    status(&post(&app, "/mcp", "Authorization: one\r\nauthorization: two\r\n", ping), 400);
+    state.cancelled.store(true, Ordering::SeqCst);
+    status(&tool(&app, "revoke"), 503);
+    assert_eq!(state.lookups.load(Ordering::SeqCst), 0);
+    state.cancelled.store(false, Ordering::SeqCst);
+    status(&post(&app, "/mcp", "Origin: https://local.example\r\n", ping), 200);
+    state.principal.store(0, Ordering::SeqCst);
+    let denied = tool(&app, "forbidden");
+    status(&denied, 401);
+    assert!(denied.contains("WWW-Authenticate: Bearer"));
+    assert_eq!(state.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn timeout_suppresses_late_success_and_releases_permit() {
+    let state = state();
+    let app = router(&state, 100);
+    let wire = tool(&app, "slow");
+    status(&wire, 503);
+    assert!(!wire.contains("protected result"));
+    assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+    status(&request(&app, "ping", "{}"), 200);
+}
+
+#[test]
+fn cancellation_does_not_free_a_running_callbacks_admission_slot() {
+    let state = state();
+    let app = router(&state, 10000);
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| tool(&app, "hold"));
+        let start = Instant::now();
+        while !state.waiting.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+        state.cancelled.store(true, Ordering::SeqCst);
+        status(&request(&app, "ping", "{}"), 429);
+        state.release.store(true, Ordering::SeqCst);
+        let wire = peer.join().unwrap();
+        status(&wire, 503);
+        assert!(!wire.contains("protected result"));
+    });
+    state.cancelled.store(false, Ordering::SeqCst);
+    status(&request(&app, "ping", "{}"), 200);
+    assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+}

@@ -1,0 +1,182 @@
+#![dialect(Rust)]
+
+//! Bounded forwarding of one prepared child to a synchronous or binary route.
+mod ready;
+pub use ready::{ProcessOutput, ProcessProducer, process_output};
+
+use core::sync::TakeOnce;
+use fang::{Request, RequestError, Response, StreamWriter};
+use rattle_process::{Child, Fd, Progress, child, signal, status};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod tests;
+
+/// Separate ceilings for pre-response reads, retained initial bytes and one read buffer.
+pub const MAX_CHUNK_BYTES: usize = 65536;
+const POLL_MS: i32 = 100;
+const FAILED: RequestError = "process stream interrupted";
+
+/// Owns the child, stdout pipe and a caller-supplied admission permit until cleanup.
+/// Pass () if the caller enforces admission elsewhere.
+pub struct ProcessStream<P> {
+    child: Child,
+    stdout: Option<Fd>,
+    deadline: Instant,
+    max_bytes: usize,
+    chunk_bytes: usize,
+    preflight_left: Option<usize>,
+    cancel: Option<Arc<AtomicBool>>,
+    // Keep Send-only permits behind a Sync owner for Response. Never take
+    // the permit out. Its destructor runs after the child has been handled.
+    _permit: TakeOnce<P>,
+}
+
+impl<P> Drop for ProcessStream<P> {
+    fn drop(&mut self) {
+        // wait_until caches the status. Never signal a PID that could be reused.
+        if self.child.status().is_none() {
+            if self.child.signal_group(signal::SIGKILL).is_err() {
+                let _ = self.child.signal(signal::SIGKILL);
+            }
+            drop(self.stdout.take());
+            let _ = self.child.wait();
+        }
+    }
+}
+
+impl<P: Send + 'static> ProcessStream<P> {
+    /// Take an unreaped child with piped stdout. Close any remaining stdin writer.
+    /// Reject an undrained stderr pipe, even when the child has produced no bytes.
+    /// All failures consume the child and permit. A zero limit admits only an empty body.
+    pub fn new(mut child: Child, permit: P, deadline: Instant, max_bytes: usize)
+        -> Result<Self, RequestError> {
+        drop(child.take_stdin());
+        let stdout = child.take_stdout();
+        let mut stream = Self {
+            child, stdout, deadline, max_bytes, chunk_bytes: MAX_CHUNK_BYTES,
+            preflight_left: Some(MAX_CHUNK_BYTES), cancel: None, _permit: TakeOnce::new(permit),
+        };
+        if stream.child.take_stderr().is_some() || stream.stdout.is_none() || stream.child.status().is_some() {
+            return Err("invalid process stream pipes or status");
+        }
+        stream.budget()?;
+        Ok(stream)
+    }
+
+    /// Set a smaller per-write bound when Fang's response_body_limit is below 64 KiB.
+    pub fn with_chunk_bytes(mut self, bytes: usize) -> Result<Self, RequestError> {
+        if bytes == 0 || bytes > MAX_CHUNK_BYTES { return Err("invalid process chunk size"); }
+        self.chunk_bytes = bytes;
+        Ok(self)
+    }
+
+    /// The caller sets this flag once to cancel preflight, streaming or the exit wait.
+    pub fn with_cancellation(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(flag);
+        self
+    }
+
+    fn budget(&self) -> Result<i32, RequestError> {
+        if matches!(&self.cancel, Some(flag) if flag.load(Ordering::Acquire)) { return Err(FAILED); }
+        let ms = child::poll_timeout(Some(self.deadline)).map_err(|_| FAILED)?.ok_or(FAILED)?;
+        Ok(ms.min(POLL_MS))
+    }
+
+    // One readiness wait at a time lets the caller check its request or writer
+    // even when a child produces no data. Only this owner reads from the pipe.
+    fn read_once(&self, bytes: &mut [u8]) -> Result<Option<usize>, RequestError> {
+        let out = self.stdout.as_ref().ok_or(FAILED)?;
+        let ready = child::wait_readable(&[out.number()], self.budget()?).map_err(|_| FAILED)?;
+        if ready.first() != Some(&true) { return Ok(None); }
+        let n = out.read(bytes).map_err(|_| FAILED)?;
+        if n > bytes.len() { return Err(FAILED); }
+        self.budget()?;
+        Ok(Some(n))
+    }
+
+    /// Read up to 64 KiB total before committing a response, e.g. for a protocol header.
+    /// Return zero only at EOF. Pass any over-read body bytes back to response().
+    /// An error permanently prevents a successful response.
+    pub fn read(&mut self, request: &Request, bytes: &mut [u8]) -> Result<usize, RequestError> {
+        self.preflight(bytes, || request.interruption().is_none())
+    }
+
+    fn preflight<F: Fn() -> bool>(&mut self, bytes: &mut [u8], live: F) -> Result<usize, RequestError> {
+        let left = self.preflight_left.take().ok_or(FAILED)?;
+        let limit = left.min(bytes.len());
+        if limit == 0 { return Err("process preflight buffer exhausted"); }
+        loop {
+            if !live() { return Err(FAILED); }
+            if let Some(n) = self.read_once(&mut bytes[..limit])? {
+                if !live() { return Err(FAILED); }
+                self.preflight_left = Some(left - n);
+                return Ok(n);
+            }
+        }
+    }
+
+    fn output_limit(&self, initial: &Vec<u8>, expected: Option<usize>) -> Result<usize, RequestError> {
+        let limit = expected.unwrap_or(self.max_bytes);
+        if self.preflight_left.is_none() || initial.capacity() > MAX_CHUNK_BYTES
+            || initial.len() > limit || limit > self.max_bytes {
+            return Err("invalid process stream bounds");
+        }
+        self.budget()?;
+        Ok(limit)
+    }
+
+    /// Move the job into a terminal 200 draft. The optional exact length includes
+    /// initial bytes, as does max_bytes. Neither changes Fang's chunked framing.
+    pub fn response(self, initial: Vec<u8>, expected: Option<usize>) -> Result<Response, RequestError> {
+        let limit = self.output_limit(&initial, expected)?;
+        Ok(Response::stream(move |writer: &mut StreamWriter| {
+            let mut task = self;
+            task.run(writer, &initial, limit, expected.is_some())
+        }))
+    }
+
+    fn run(&mut self, writer: &mut StreamWriter, initial: &[u8], limit: usize, exact: bool)
+        -> Result<(), RequestError> {
+        for part in initial.chunks(self.chunk_bytes) {
+            self.budget()?;
+            writer.write(part)?;
+        }
+        let mut remaining = limit - initial.len();
+        let mut bytes = vec![0u8; self.chunk_bytes];
+        loop {
+            writer.flush()?;
+            // Even at the exact limit, distinguish EOF from a longer body.
+            let count = self.chunk_bytes.min(remaining.saturating_add(1));
+            let Some(n) = self.read_once(&mut bytes[..count])? else { continue; };
+            if n == 0 { break; }
+            if n > remaining { return Err(FAILED); }
+            writer.write(&bytes[..n])?;
+            remaining -= n;
+        }
+        drop(self.stdout.take());
+        if exact && remaining != 0 { return Err(FAILED); }
+        self.wait_for_success(|| writer.flush())
+    }
+
+    fn wait_for_success<F: FnMut() -> Result<(), RequestError>>(&mut self, mut check: F)
+        -> Result<(), RequestError> {
+        loop {
+            check()?;
+            self.budget()?;
+            let now = Instant::try_now().map_err(|_| FAILED)?;
+            let next = now.checked_add(Duration::from_millis(POLL_MS as u64)).unwrap_or(self.deadline);
+            let until = if next < self.deadline { next } else { self.deadline };
+            match self.child.wait_until(Some(until)).map_err(|_| FAILED)? {
+                Progress::TimedOut => continue,
+                Progress::Exited(code) if status::success(code) => {
+                    self.budget()?;
+                    return check();
+                }
+                _ => return Err(FAILED),
+            }
+        }
+    }
+}

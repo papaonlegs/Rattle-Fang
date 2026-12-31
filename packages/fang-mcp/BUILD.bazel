@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_binary(
+    name = "forge_fixture",
+    const_eval = True,
+    root = "tests/forge.rt",
+    srcs = ["tests/forge.rt"],
+    deps = [":fang_mcp", "@fang//:fang", "@rattle//library/std"],
+    fallback = False,
+)
+
+rattle_library(
+    name = "fang_mcp",
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "mcp_test",
+    crate = ":fang_mcp",
+    fallback = False,
+)

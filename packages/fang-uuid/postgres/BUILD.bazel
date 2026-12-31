@@ -1,0 +1,31 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_uuid_postgres",
+    deps = [
+        "@fang_postgres//:fang_postgres",
+        "@fang_uuid//:fang_uuid",
+        "@rattle//library/std",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "adapter_test",
+    crate = ":fang_uuid_postgres",
+    fallback = False,
+)
+
+rattle_binary(
+    name = "backend_test",
+    root = "tests/backend.rt",
+    srcs = ["tests/backend.rt"],
+    deps = [
+        ":fang_uuid_postgres",
+        "@fang_postgres//:fang_postgres",
+        "@fang_uuid//:fang_uuid",
+        "@rattle//library/std",
+    ],
+    proofs = [],
+    fallback = False,
+)

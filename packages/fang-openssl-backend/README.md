@@ -4,6 +4,10 @@ This independent module supplies the native provider selected by Fang's optional
 
 ## One selection at the consuming root
 
+Source verification uses a temporary public keyring and runs GnuPG with
+`--no-autostart`. Importing the release keys and checking the pinned
+signer and detached signature work without a signing agent or its socket.
+
 The independent module `fang_openssl_backend` version 0.1.0 provides one native target `@fang_openssl_backend//:openssl`. The module's version describes this wrapper; the private OpenSSL source version is 3.5.10.
 
 * Default `isolated`: signed, source-pinned, private PIC static archives; no system OpenSSL headers/libraries or system installation. Build configuration disables external DSO loading and automatic OpenSSL configuration loading (`no-dso no-autoload-config`). This deliberately ignores inherited system OpenSSL config. No FIPS claim.

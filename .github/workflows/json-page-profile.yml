@@ -16,7 +16,7 @@ concurrency:
 jobs:
   profile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 216
     env:
       CANDIDATE: ${{ github.event.pull_request.head.sha }}
       BASE: ${{ github.event.pull_request.base.sha }}
@@ -38,8 +38,8 @@ jobs:
           mkdir "$OUT"
           echo "OUT=$OUT" >> "$GITHUB_ENV"
           {
+            echo "$CANDIDATE"
             echo "Base $BASE"
-            echo "Candidate $CANDIDATE"
             echo "Tree $(git rev-parse HEAD^{tree})"
             echo "Workflow $GITHUB_WORKFLOW_REF $GITHUB_WORKFLOW_SHA"
             echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
@@ -48,7 +48,8 @@ jobs:
             python3 --version
             sha256sum .github/workflows/json-page-profile.yml \
               benchmarks/json-page/{.bazelversion,MODULE.bazel,BUILD.bazel,main.rt,run.py,test_run.py,README.md} \
-              benchmarks/sync/measure.py src/json_record.rt src/json.rt
+              benchmarks/json-page/{parity.rt,parity.py,test_parity.py,replay.py,replay_parity.py} \
+              benchmarks/sync/measure.py src/lib.rt src/json_record.rt src/json.rt
           } > "$OUT/inputs.txt"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
@@ -73,14 +74,29 @@ jobs:
             bazel --version
           } >> "$OUT/inputs.txt"
           python3 -I -B test_run.py
+          python3 -I -B test_quoted.py
+          python3 -I -B test_parity.py
       - name: Build exact proof-enabled page target
         timeout-minutes: 120
         working-directory: benchmarks/json-page
         run: |
           set -euo pipefail
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false //:json_page_profile
+            --sandbox_default_allow_network=false //:json_page_profile //:json_parity_profile
           sha256sum bazel-bin/json_page_profile > "$OUT/binary.sha256"
+          sha256sum bazel-bin/json_parity_profile > "$OUT/parity-binary.sha256"
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Compare borrowed pages and verify every sample
+        timeout-minutes: 36
+        working-directory: benchmarks/json-page
+        run: |
+          set -euo pipefail
+          python3 -I -B parity.py > "$OUT/parity.jsonl"
+          (cd "$OUT" && sha256sum parity.jsonl > parity.sha256)
+          sha256sum -c "$OUT/parity-binary.sha256"
+          python3 -I -B replay_parity.py "$OUT/parity.jsonl" \
+            --binary-sha256 "$(cut -d ' ' -f1 "$OUT/parity-binary.sha256")" \
+            --samples-sha256 "$(cut -d ' ' -f1 "$OUT/parity.sha256")" > "$OUT/parity.csv"
           test -z "$(git status --porcelain --untracked-files=no)"
       - name: Measure fixed paired page schedule
         timeout-minutes: 36
@@ -93,6 +109,7 @@ jobs:
           (cd "$OUT" && sha256sum samples.jsonl > samples.sha256)
           test "$result" -eq 0
           sha256sum -c "$OUT/binary.sha256"
+          python3 -I -B replay.py "$OUT" "$CANDIDATE"
           test -z "$(git status --porcelain --untracked-files=no)"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
@@ -104,5 +121,9 @@ jobs:
             ${{ runner.temp }}/json-page-results/samples.jsonl
             ${{ runner.temp }}/json-page-results/samples.sha256
             ${{ runner.temp }}/json-page-results/measurement-exit.txt
+            ${{ runner.temp }}/json-page-results/parity-binary.sha256
+            ${{ runner.temp }}/json-page-results/parity.jsonl
+            ${{ runner.temp }}/json-page-results/parity.sha256
+            ${{ runner.temp }}/json-page-results/parity.csv
           retention-days: 30
           if-no-files-found: error

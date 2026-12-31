@@ -1,6 +1,10 @@
 # fang-discovery
 
-An independent optional static endpoint selection policy for applications using the pinned Rattle toolchain. This first candidate covers only explicitly configured numerical endpoints; it does not add a resolver, HTTP client, network operation or automatic behavior to Fang. There is no dependency on the Fang server or resilience packages.
+The optional [weighted selector](weighted/README.md) adds smooth weighted round robin for stable, application-controlled groups.
+
+The optional [TTL cache](ttl/README.md) adds explicit refresh, stale-on-failure limits and generation-scoped health to preapproved numerical destinations in a separate target.
+
+An independent optional static endpoint selection policy for applications using the pinned Rattle toolchain. The static target covers only explicitly configured numerical endpoints; it does not add a resolver, HTTP client, network operation or automatic behavior to Fang. There is no dependency on the Fang server or resilience packages.
 
 ## Static configuration
 
@@ -46,6 +50,10 @@ No automatic retries, backoff, failover attempt, request replay or performance p
 
 This candidate directly uses six [pure production scalar contracts](src/policy.rt): exact positive bounded capacity, exact prospective count increment/refusal, exact cursor step/wrap/refusal, nonzero identity and port, IPv4 first-octet policy, and IPv6 combined compatible/mapped and header/scope policy over the supplied projections. The full fixed-address prefix scan, the storage/uniqueness/health orchestration and the complete round-robin loop are not claimed as whole-program formal proofs. They have targeted native and independent public-API fixtures; the latter compares 4,555 ordered synthetic rows against a separate integer/address and rotating-list oracle, including each IPv4 first octet, IPv6 prefix/scope boundaries, duplicate/capacity precedence and all two-phase readiness masks for one through four entries. No external traffic or actual service data is used.
 
-The package is pinned to Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel 9.3.1. Before calling it verified, require the [dedicated path-scoped GitHub-hosted Ubuntu workflow](../../.github/workflows/fang-discovery.yml) for proof/native/consumer gates (both production and test theorem owners, exact no-fallback and zero-axiom verdict/publication associations, eight generated native test names and direct plain IDs, 20 targeted semantic defect refusals and equivalent/restored positives). The independent consumer is a separate module; its executable and output must be associated with that exact proof-enabled build. These exact graph and materialization checks assume a trusted, isolated CI runner and pinned toolchain; they are not adversarial filesystem confinement. No hosted results, latency/overhead or deployability claims are made by this source-only candidate. No local execution required.
+The package is pinned to Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel 9.3.1. Before calling it verified, require the [dedicated path-scoped GitHub-hosted Ubuntu workflow](../../.github/workflows/fang-discovery.yml) for proof/native/consumer gates (both production and test theorem owners, exact no-fallback and zero-axiom verdict/publication associations, eight generated native test names and direct plain IDs, 20 targeted semantic defect refusals and equivalent/restored positives). The independent consumer is a separate module; its executable and output must be associated with that exact proof-enabled build. These exact graph and materialization checks assume a trusted, isolated CI runner and pinned toolchain; they are not adversarial filesystem confinement.
 
-The broader [#388 service discovery task](https://github.com/hvckfy/Rattle-Fang/issues/388) remains open. DNS A/AAAA/SRV, bounded record/cache/TTL/refresh, stale and resolver-trust policies, verified endpoint identity, weighted or rendezvous selection, dynamic registration, service-mesh integration and real interoperability fixtures are not part of this static slice. Kubernetes, Consul, cloud providers and any further FFI or dependencies require separate design and approval.
+DNS A/AAAA/SRV, resolver authentication, verified endpoint identity, rendezvous selection, dynamic registration, service-mesh integration and real interoperability fixtures are not part of this static slice. Kubernetes, Consul, cloud providers and any further FFI or dependencies require separate design and approval.
+
+Use the [separate smooth weighted selector](weighted/README.md) for application-supplied weights.
+The [Debian comparison](../../benchmarks/optional/discovery.md) times both selectors
+with every endpoint ready. It excludes health updates, refresh and network I/O.

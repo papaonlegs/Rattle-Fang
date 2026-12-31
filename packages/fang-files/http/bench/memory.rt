@@ -1,0 +1,66 @@
+#![dialect(Rust)]
+
+//! Loopback example over a single immutable in-memory representation.
+use fang::{App, ApplicationError, ByteRange, Request, RequestError, RequestValues, Response, Status};
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const DATA: &[u8] = b"abcdefghij";
+const ETAG: &[u8] = b"\"memory-1\"";
+
+fn representation(request: &Request) -> Result<Response, RequestError> {
+    let length = DATA.len() as u64;
+    if request.matches_if_none_match(ETAG)? {
+        return Response::new(Status::NotModified, Vec::new()).ok_or("invalid status");
+    }
+    match request.byte_range(length, ETAG) {
+        ByteRange::Full => {
+            if request.method() == b"HEAD" {
+                let mut draft = Response::new(Status::Ok, Vec::new()).ok_or("invalid status")?;
+                draft.head_length(DATA.len())?;
+                return Ok(draft);
+            }
+            Response::new(Status::Ok, DATA.to_vec()).ok_or("invalid body")
+        }
+        ByteRange::Partial { start, bytes } => {
+            let end = start + bytes;
+            let data = DATA[start as usize..end as usize].to_vec();
+            let mut draft = Response::new(Status::PartialContent, data).ok_or("invalid body")?;
+            draft.add_header(b"Content-Range", format!("bytes {}-{}/{}", start, end - 1, length).as_bytes())?;
+            Ok(draft)
+        }
+        ByteRange::Unsatisfiable => {
+            let status = Status::from_code(416).ok_or("invalid status")?;
+            let mut draft = Response::new(status, Vec::new()).ok_or("invalid body")?;
+            draft.add_header(b"Content-Range", format!("bytes */{}", length).as_bytes())?;
+            Ok(draft)
+        }
+    }
+}
+
+fn asset(request: &Request) -> Result<Response, RequestError> {
+    let mut draft = representation(request)?;
+    draft.add_header(b"ETag", ETAG)?;
+    draft.add_header(b"Accept-Ranges", b"bytes")?;
+    Ok(draft)
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+        app.route(method, b"/", |request: &Request, _: &mut RequestValues| {
+            asset(request).map_err(|_| ApplicationError::Internal)
+        })?;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal = stop.clone();
+    app.post(b"/stop", move |_: &Request, _: &mut RequestValues| {
+        signal.store(true, Ordering::Release);
+        Ok(Response::no_content())
+    })?;
+    let server = app.bind("127.0.0.1:0")?;
+    println!("{}", server.local_addr()?.port());
+    io::stdout().flush()?;
+    server.run(&stop)
+}

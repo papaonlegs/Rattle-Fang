@@ -1,8 +1,10 @@
 #![dialect(Rust)]
 
-use fang::{App, ApplicationError, BodyError, BodyLimits, BodyReader, Request, RequestValues, Response, Router, ServerConfig, Status,
-    Shutdown, StreamWriter};
+use fang::{App, ApplicationError, BinaryProgress, BinaryReply, BinarySignal, BinaryStream, BodyError, BodyLimits, BodyReader, Request, RequestValues, Response, Router, ServerConfig, Status,
+    Shutdown, StreamOptions, StreamWriter};
 use fang_https_openssl::{HttpsServer, MAX_CERTIFICATE_BYTES, Outcome};
+use fang::{BinaryAdmission, BinaryHeaders, ByteRange, CompletionChallenge, CompletionSender,
+    Cors, ReferrerPolicy};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -149,8 +151,15 @@ fn main() -> io::Result<()> {
     let count = argument(&mut args)?.parse::<usize>().map_err(|_| io::ErrorKind::InvalidInput)?;
     if count == 0 || count > 100 || args.next_bytes().is_some() ||
         !matches!(mode.as_str(), "single" | "persistent" | "streams" | "cancel" | "accept-cancel" |
-            "body-deadlines" | "producer-results" | "shutdown" | "handshake-cancel") ||
+            "body-deadlines" | "producer-results" | "fixed" | "ready" | "binary" | "composed" | "parked" |
+            "measure" | "shutdown" | "handshake-cancel") ||
         (mode.as_str() == "handshake-cancel" && count != 4) ||
+        (mode.as_str() == "fixed" && count != 7) ||
+        (mode.as_str() == "ready" && count != 11) ||
+        (mode.as_str() == "binary" && count != 29) ||
+        (mode.as_str() == "composed" && count != 63) ||
+        (mode.as_str() == "parked" && count != 20) ||
+        (mode.as_str() == "measure" && count != 100) ||
         (matches!(mode.as_str(), "body-deadlines" | "producer-results" | "shutdown") && count != 2) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -180,12 +189,20 @@ fn main() -> io::Result<()> {
     trailing_key.extend_from_slice(b"trailing");
     let persistent = mode.as_str() != "single";
     let config = ServerConfig { request_body_limit: 64,
+        handler_timeout: if mode.as_str() == "ready" { Some(Duration::from_secs(2)) } else { None },
         write_timeout: if mode.as_str() == "streams" { Duration::from_secs(20) } else { Duration::from_secs(5) },
-        idle_timeout: if persistent { Duration::from_millis(1200) } else { Duration::from_secs(5) },
+        idle_timeout: if persistent && mode.as_str() != "composed" {
+            Duration::from_millis(1200)
+        } else { Duration::from_secs(5) },
         ..ServerConfig::default() };
     assert!(HttpsServer::bind_with_keep_alive(address, ServerConfig::default(), 1, timeout, 1, &chain1, &key1).is_err());
     assert!(HttpsServer::bind_with_keep_alive(address, ServerConfig::default(), 1, timeout, 101, &chain1, &key1).is_err());
-    let capacity = if mode.as_str() == "handshake-cancel" { 1 } else { 2 };
+    let capacity = match mode.as_str() {
+        "handshake-cancel" => 1,
+        "ready" | "binary" => 4,
+        "composed" | "parked" => 6,
+        _ => 2,
+    };
     let server = Arc::new(if persistent {
         HttpsServer::bind_with_keep_alive(address, config, capacity, timeout, 3, &chain1, &key1)?
     } else {
@@ -206,6 +223,12 @@ fn main() -> io::Result<()> {
     assert!(server.reload(&trailing_chain, &key1).is_err());
     assert!(server.reload(&chain1, &trailing_key).is_err());
 
+    if mode.as_str() == "ready" { return ready_completion(&server); }
+    if mode.as_str() == "composed" { return composed(&server); }
+    if mode.as_str() == "parked" { return parked_events(&server); }
+    if matches!(mode.as_str(), "binary" | "measure") {
+        return binary_transfers(&server, mode.as_str() == "measure");
+    }
     let mut app = App::new();
     app.get(b"/health", |request: &Request, _: &mut RequestValues| {
         if request.peer_addr().is_none() {
@@ -246,6 +269,30 @@ fn main() -> io::Result<()> {
             }
             Response::new(Status::Ok, body).ok_or(ApplicationError::Internal)
         })?;
+    app.get(b"/fixed", |req: &Request, _: &mut RequestValues| {
+        let case = req.raw_query().unwrap_or(b"").to_vec();
+        let size = if case.as_slice() == b"empty" { 0 } else { 4 };
+        let idle_timeout = if case.as_slice() == b"idle" { Some(Duration::from_millis(150)) } else { None };
+        let options = StreamOptions { content_length: Some(size), idle_timeout, ..StreamOptions::default() };
+        Response::stream_with(Status::Created, options, move |w: &mut StreamWriter| {
+            if size == 0 { return Err("failed after empty payload"); }
+            w.write(b"\0a")?;
+            match case.as_slice() {
+                b"short" => return Ok(()),
+                b"over" => return w.write(b"xyz"),
+                b"idle" => thread::sleep(Duration::from_millis(300)),
+                _ => (),
+            }
+            w.write(b"\xffb")?;
+            if case.as_slice() == b"late" { return Err("failed after full payload"); }
+            Ok(())
+        }).map_err(|_| ApplicationError::Internal)
+    })?;
+    app.head(b"/fixed", |_: &Request, _: &mut RequestValues| {
+        let options = StreamOptions { content_length: Some(4), ..StreamOptions::default() };
+        Response::stream_with(Status::Created, options, |_| panic!("HEAD ran a fixed producer"))
+            .map_err(|_| ApplicationError::Internal)
+    })?;
     let producer_state = Arc::new(AtomicUsize::new(PRODUCER_NOT_RUN));
     let success_observer = producer_state.clone();
     app.get(b"/write-stream", move |_: &Request, _: &mut RequestValues| {
@@ -362,6 +409,14 @@ fn main() -> io::Result<()> {
         println!("isolated body deadlines passed");
         return Ok(());
     }
+    if mode.as_str() == "fixed" {
+        for index in 0..7 {
+            let expected = if index < 2 { Outcome::Served } else { Outcome::ExchangeFailed };
+            assert_eq!(server.serve_one_with_stop(&router, &stop)?, expected);
+        }
+        println!("fixed stream outcomes passed");
+        return Ok(());
+    }
     if mode.as_str() == "producer-results" {
         assert_eq!(producer_state.load(Ordering::Acquire), PRODUCER_NOT_RUN);
         assert_eq!(server.serve_one_with_stop(&router, &stop)?, Outcome::Served);
@@ -395,4 +450,737 @@ fn main() -> io::Result<()> {
     })?;
     if mode.as_str() == "streams" { await_descriptor_check(b"STREAMS_FDS_READY\n")?; }
     Ok(())
+}
+
+// The application coordinator owns at most one sender. A private control
+// pipe lets the independent peer release it only after observing other work.
+fn ready_completion(server: &HttpsServer) -> io::Result<()> {
+    use fang::{CompletionConfig, CompletionSender, RouterBuilder};
+    use std::sync::Mutex;
+    let pending: Arc<Mutex<Option<CompletionSender>>> = Arc::new(Mutex::new(None));
+    let mut builder = RouterBuilder::new(&[]);
+    builder.enable_nosniff();
+    builder.add_pattern_with_context(b"GET", b"/ok", |_, _| Response::text("short"), &[]).unwrap();
+    let mailbox = pending.clone();
+    builder.add_pattern_with_completion(b"GET", b"/job", 4, move |request, _, mut sender| {
+        assert!(request.peer_addr().is_some());
+        match request.raw_query().unwrap_or(b"") {
+            b"hold" => {
+                let mut slot = mailbox.lock().unwrap();
+                assert!(slot.is_none());
+                *slot = Some(sender);
+            }
+            b"drop" => drop(sender),
+            b"error" => {
+                assert!(sender.set_status(Status::ServiceUnavailable));
+                sender.retry_after(7).unwrap();
+                assert!(sender.append(b"busy"));
+                assert!(sender.publish().unwrap());
+            }
+            _ => panic!("admission allowed a second sender"),
+        }
+        Ok(())
+    }, &[]).unwrap();
+    builder.add_pattern_with_completion(b"HEAD", b"/job", 4, |_, _, mut sender| {
+        assert!(sender.set_status(Status::Created));
+        assert!(sender.append(b"body"));
+        sender.add_header(b"X-Job", b"head").unwrap();
+        assert!(sender.publish().unwrap());
+        Ok(())
+    }, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let stop = AtomicBool::new(false);
+    let invalid = CompletionConfig { extra_count: 1, initialized_bytes: 16519 };
+    assert!(server.run_ready(&router, &stop, Some(invalid)).is_err());
+    let limits = CompletionConfig { extra_count: 1, initialized_bytes: 16520 };
+    println!("READY {}", server.local_addr()?.port());
+    thread::scope(|scope| -> io::Result<()> {
+        let handle = scope.spawn(|| server.run_ready(&router, &stop, Some(limits)));
+        for index in 0..4 {
+            let start = Instant::now();
+            let mut sender = loop {
+                if let Some(sender) = pending.lock().unwrap().take() { break sender; }
+                assert!(start.elapsed() < Duration::from_secs(12));
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert!(sender.set_status(Status::Created));
+            assert!(!sender.append(b"extra"));
+            assert!(sender.append(b"done"));
+            sender.add_header(b"X-Job", b"final").unwrap();
+            sender.content_type(b"application/octet-stream").unwrap();
+            await_descriptor_check(b"HELD\n")?;
+            if index == 0 {
+                assert!(sender.publish()?);
+                continue;
+            }
+            if index == 3 { stop.store(true, Ordering::Release); }
+            let start = Instant::now();
+            while !sender.is_cancelled() {
+                assert!(start.elapsed() < Duration::from_secs(1));
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!sender.publish()?);
+            io::stdout().write_all(b"CANCELLED\n")?;
+            io::stdout().flush()?;
+        }
+        handle.join().unwrap()?;
+        println!("ready completion passed");
+        Ok(())
+    })
+}
+
+// One subscriber per role per listener. The client waits for the response
+// head before starting another subscription, so registration never contends.
+#[derive(Default)]
+struct Subscribers {
+    active: Vec<fang::EventSender>,
+    idle: Vec<fang::EventSender>,
+    reset: Vec<fang::EventSender>,
+    stopped: Vec<fang::EventSender>,
+    cancel: Vec<fang::EventSender>,
+    expire: Vec<fang::EventSender>,
+}
+
+fn send_event(sender: &mut fang::EventSender, text: &str) {
+    let start = Instant::now();
+    loop {
+        match sender.send_data(text) {
+            Ok(()) => return,
+            Err(fang::EventError::Busy) => {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => panic!("event rejected after the client drained the queue"),
+        }
+    }
+}
+
+fn expect_closed(mut sender: fang::EventSender) {
+    let start = Instant::now();
+    while !sender.is_closed() {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(sender.send_data("late"), Err(fang::EventError::Closed));
+}
+
+// The application keeps this log and interprets the cursor. Fang does neither.
+const LOG: [(&str, &str); 3] = [("log-1", "one\r\nid: log-9"), ("log-2", ""), ("log-3", "three")];
+
+fn after_cursor(request: &Request) -> Result<usize, ApplicationError> {
+    let Some(cursor) = request.unique_header(b"Last-Event-ID").map_err(|_| ApplicationError::BadRequest)?
+        else { return Ok(0); };
+    let known = LOG.iter().position(|(id, _)| id.as_bytes() == cursor).ok_or(ApplicationError::BadRequest)?;
+    Ok(known + 1)
+}
+
+fn parked_events(server: &HttpsServer) -> io::Result<()> {
+    use fang::{EventError, EventId, EventLimits, ReadyEvents, ReadyHttpConfig, RouterBuilder, run_ready_http1};
+    use std::sync::Mutex;
+    let slots = Arc::new(Mutex::new(Subscribers::default()));
+    let mut builder = RouterBuilder::new(&[]);
+    let body = BodyLimits { bytes: 8, time: Duration::from_secs(3) };
+    for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+        let issued = slots.clone();
+        builder.add_pattern_with_binary(method, b"/events", body, move |request, _, signal| {
+            let case = request.raw_query().unwrap_or(b"").to_vec();
+            let idle = if case.as_slice() == b"expire" { Duration::from_millis(300) }
+                else { Duration::from_secs(20) };
+            let limits = EventLimits { pending: 2, event_bytes: 17, idle, lifetime: Duration::from_secs(30) };
+            let held = issued.clone();
+            ReadyEvents::new(request, signal, limits, move |mut sender| {
+                let mut group = held.try_lock().map_err(|_| ApplicationError::Internal)?;
+                let pair = match case.as_slice() {
+                    b"active" => {
+                        assert_eq!(sender.send_data("a\r\nb"), Ok(()));
+                        assert_eq!(sender.send_data("a\nbc"), Err(EventError::TooLarge));
+                        assert_eq!(sender.send_data(""), Ok(()));
+                        assert_eq!(sender.send_data("x"), Err(EventError::Full));
+                        &mut group.active
+                    }
+                    b"idle" => &mut group.idle,
+                    b"reset" => &mut group.reset,
+                    b"stop" => &mut group.stopped,
+                    b"cancel" => &mut group.cancel,
+                    b"expire" => &mut group.expire,
+                    _ => panic!("unexpected subscription"),
+                };
+                assert!(pair.len() < 2);
+                pair.push(sender);
+                Ok(())
+            })
+        }, &[]).unwrap();
+    }
+    builder.add_pattern_with_binary(b"GET", b"/log", body, move |request, _, signal| {
+        let next = after_cursor(request)?;
+        // The first event encodes to exactly 37 bytes, including its ID line.
+        let limits = EventLimits { pending: 2, event_bytes: 37, idle: Duration::from_secs(20),
+            lifetime: Duration::from_secs(30) };
+        ReadyEvents::new(request, signal, limits, move |mut sender| {
+            for (index, (id, text)) in LOG[next..].iter().enumerate() {
+                let id = EventId::new(id).unwrap();
+                let mut long = String::from(LOG[0].1);
+                long.push('x');
+                // Neither refusal may leave a partial frame before the next event.
+                assert_eq!(sender.send_event(id, &long), Err(EventError::TooLarge));
+                let expected = if index < 2 { Ok(()) } else { Err(EventError::Full) };
+                assert_eq!(sender.send_event(id, text), expected);
+            }
+            Ok(())
+        })
+    }, &[]).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/health", |_, _| Response::text("healthy"), &[]).unwrap();
+    let router = builder.build().unwrap();
+    let stop = AtomicBool::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    println!("READY {}", server.local_addr()?.port());
+    println!("PLAIN {}", listener.local_addr()?.port());
+    await_descriptor_check(b"EVENT_BASELINE\n")?;
+    thread::scope(|scope| -> io::Result<()> {
+        let https = scope.spawn(|| server.run_ready(&router, &stop, None));
+        let http = scope.spawn(|| {
+            let limits = ReadyHttpConfig { connections: 6, max_requests: 3,
+                handshake_timeout: Duration::from_secs(3), completion: None };
+            run_ready_http1(&listener, &router, &stop, &ServerConfig::default(), limits, |stream| Ok(stream))
+        });
+        await_descriptor_check(b"EVENTS_READY\n")?;
+        let mut group = std::mem::take(&mut *slots.lock().unwrap());
+        for pair in [&group.active, &group.idle, &group.reset, &group.stopped, &group.cancel, &group.expire] {
+            assert_eq!(pair.len(), 2);
+        }
+        for sender in group.expire { expect_closed(sender); }
+        for sender in group.reset { expect_closed(sender); }
+        for index in 0..8 {
+            await_descriptor_check(b"NEXT_EVENT\n")?;
+            let text = format!("event {}", index);
+            for sender in group.active.iter_mut() { send_event(sender, &text); }
+        }
+        drop(group.active);
+        for mut sender in group.idle { send_event(&mut sender, "last"); }
+        for sender in group.cancel { sender.cancel(); }
+        await_descriptor_check(b"EVENT_STOP\n")?;
+        stop.store(true, Ordering::Release);
+        https.join().unwrap()?;
+        http.join().unwrap()?;
+        for sender in group.stopped { expect_closed(sender); }
+        await_descriptor_check(b"EVENTS_DRAINED\n")?;
+        println!("parked TCP and HTTPS events passed");
+        Ok(())
+    })
+}
+
+// An application-shaped fixture with two explicit work slots and a separate
+// completion mailbox. No network callback waits on an application decision.
+type WorkSlots = Arc<std::sync::Mutex<Vec<Option<BinarySignal>>>>;
+const PRIVATE: &[u8] = b"private, no-store";
+const PACK: &[u8] = b"application/x-git-upload-pack-result";
+const ATTACHMENT: &[u8] = b"attachment; filename=\"release.bin\"";
+const ETAG: &[u8] = b"\"release-v1\"";
+const OBJECT: &[u8] = b"abcdef";
+const DIGEST: &[u8] = b"bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721";
+
+struct Exchange {
+    case: Vec<u8>,
+    signal: BinarySignal,
+    slots: WorkSlots,
+    range: ByteRange,
+    accepted: bool,
+    paused: bool,
+    received: usize,
+    sent: usize,
+    head: bool,
+}
+
+impl Exchange {
+    fn park(&mut self, index: usize) -> bool {
+        assert!(!self.paused);
+        {
+            let mut slots = self.slots.lock().unwrap();
+            if slots[index].is_some() { return false; }
+            slots[index] = Some(self.signal.clone());
+        }
+        self.paused = true;
+        io::stdout().write_all(b"WORK\n").unwrap();
+        io::stdout().flush().unwrap();
+        true
+    }
+
+    fn representation(&self) -> (Status, &'static [u8], Option<String>) {
+        match self.range {
+            ByteRange::Unsatisfiable =>
+                (Status::from_code(416).unwrap(), b"", Some(String::from("bytes */6"))),
+            ByteRange::Partial { start, bytes } => {
+                let last = start + bytes;
+                (Status::PartialContent, &OBJECT[start as usize..last as usize],
+                    Some(format!("bytes {}-{}/6", start, last - 1)))
+            }
+            ByteRange::Full => (Status::Ok, OBJECT, None),
+        }
+    }
+
+    fn refuse(&self, status: Status, challenge: bool) -> BinaryAdmission {
+        assert_eq!(self.received, 0);
+        let mut response = Response::new(status, Vec::new()).unwrap();
+        response.add_header(b"Cache-Control", PRIVATE).unwrap();
+        if challenge { response.add_header(b"WWW-Authenticate", b"Token").unwrap(); }
+        BinaryAdmission::Refuse(response)
+    }
+}
+
+impl BinaryStream for Exchange {
+    fn work_timeout(&self) -> Option<Duration> {
+        if matches!(self.case.as_slice(), b"expire" | b"expire-save") { Some(Duration::from_millis(300)) }
+        else { Some(Duration::from_secs(12)) }
+    }
+
+    fn admit(&mut self) -> Result<BinaryAdmission, ApplicationError> {
+        assert!(!self.accepted && self.received == 0);
+        if matches!(self.case.as_slice(), b"verify" | b"deny" | b"expire" | b"cancel") && !self.paused {
+            if self.park(0) { return Ok(BinaryAdmission::Pending); }
+            return Ok(self.refuse(Status::ServiceUnavailable, false));
+        }
+        if self.case.as_slice() == b"deny" {
+            return Ok(self.refuse(Status::Unauthorized, true));
+        }
+        assert!(!matches!(self.case.as_slice(), b"expire" | b"cancel"));
+        self.accepted = true;
+        Ok(BinaryAdmission::Accept)
+    }
+
+    fn consume(&mut self, data: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        assert!(self.accepted && !data.is_empty());
+        // Consume one byte at a time to exercise both a retained prefix
+        // and the precise boundary before a pipelined ordinary request.
+        assert_eq!(data[0], b"a\0\xff"[self.received]);
+        self.received += 1;
+        Ok(BinaryProgress::Bytes(1))
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        assert!(self.accepted);
+        if matches!(self.case.as_slice(), b"verify" | b"save" | b"direct" | b"expire-save") {
+            assert_eq!(self.received, 3);
+            if matches!(self.case.as_slice(), b"save" | b"expire-save") && !self.paused {
+                assert!(self.park(1));
+                return Ok(BinaryReply::Pending);
+            }
+            return Ok(BinaryReply::Buffered(Response::text("stored")?));
+        }
+        let (status, data, _) = self.representation();
+        let content_length = match self.case.as_slice() {
+            b"git" | b"fail" | b"stall" => None,
+            b"slow" => Some(LARGE),
+            b"mismatch" => Some(data.len() + 1),
+            _ => Some(data.len()),
+        };
+        Ok(BinaryReply::Stream(status, StreamOptions { content_length, ..StreamOptions::default() }))
+    }
+
+    fn headers(&mut self, headers: &mut BinaryHeaders) -> Result<(), ApplicationError> {
+        headers.add_header(b"Cache-Control", PRIVATE).unwrap();
+        match self.case.as_slice() {
+            b"git" | b"fail" | b"stall" | b"slow" => headers.content_type(PACK).unwrap(),
+            b"duplicate" => assert!(headers.add_header(b"cache-control", b"public").is_err()),
+            b"framing" => assert!(headers.add_header(b"Content-Length", b"1").is_err()),
+            b"media" => assert!(headers.content_type(b"invalid").is_err()),
+            b"policy" => assert!(headers.add_header(b"Referrer-Policy", b"origin").is_err()),
+            b"quota" => assert!(headers.add_header(b"X-Large", &vec![b'x'; 8193]).is_err()),
+            _ => {
+                headers.content_type(b"application/octet-stream").unwrap();
+                headers.add_header(b"ETag", ETAG).unwrap();
+                headers.add_header(b"Accept-Ranges", b"bytes").unwrap();
+                headers.add_header(b"Content-Disposition", ATTACHMENT).unwrap();
+                headers.add_header(b"X-Checksum-SHA256", DIGEST).unwrap();
+                if let Some(range) = self.representation().2 {
+                    headers.add_header(b"Content-Range", range.as_bytes()).unwrap();
+                }
+            }
+        }
+        // Even ignored metadata errors must invalidate the entire head.
+        Ok(())
+    }
+
+    fn produce(&mut self, out: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        assert!(!self.head);
+        if self.case.as_slice() == b"slow" {
+            let count = (LARGE - self.sent).min(out.len());
+            for byte in &mut out[..count] { *byte = b'a'; }
+            self.sent += count;
+            return Ok(BinaryProgress::Bytes(count));
+        }
+        if self.sent != 0 {
+            if self.case.as_slice() == b"fail" { return Err(ApplicationError::Internal); }
+            if self.case.as_slice() == b"stall" {
+                assert!(self.park(1));
+                return Ok(BinaryProgress::Pending);
+            }
+        }
+        let (_, data, _) = self.representation();
+        let limit = if matches!(self.case.as_slice(), b"fail" | b"stall") { 2 } else { data.len() };
+        let count = (limit - self.sent).min(out.len());
+        out[..count].copy_from_slice(&data[self.sent..self.sent + count]);
+        self.sent += count;
+        Ok(BinaryProgress::Bytes(count))
+    }
+}
+
+// An independent ordinary (buffered) response with the same representation.
+fn buffered_reference(request: &Request) -> Result<Response, ApplicationError> {
+    let mut response = if request.raw_query() == Some(b"git".as_slice()) {
+        Response::binary(Status::Ok, PACK, OBJECT.to_vec())?
+    } else {
+        let (status, data, range) = match request.byte_range(6, ETAG) {
+            ByteRange::Full => (Status::Ok, OBJECT.to_vec(), None),
+            ByteRange::Partial { start, bytes } => {
+                let end = start + bytes;
+                (Status::PartialContent, OBJECT[start as usize..end as usize].to_vec(),
+                    Some(format!("bytes {}-{}/6", start, end - 1)))
+            }
+            ByteRange::Unsatisfiable =>
+                (Status::from_code(416).unwrap(), Vec::new(), Some(String::from("bytes */6"))),
+        };
+        let mut file = Response::binary(status, b"application/octet-stream", data)?;
+        file.add_header(b"ETag", ETAG).unwrap();
+        file.add_header(b"Accept-Ranges", b"bytes").unwrap();
+        file.add_header(b"Content-Disposition", ATTACHMENT).unwrap();
+        file.add_header(b"X-Checksum-SHA256", DIGEST).unwrap();
+        if let Some(value) = range { file.add_header(b"Content-Range", value.as_bytes()).unwrap(); }
+        file
+    };
+    response.add_header(b"Cache-Control", PRIVATE).unwrap();
+    Ok(response)
+}
+
+fn hold_completion(slot: &std::sync::Mutex<Option<CompletionSender>>, sender: CompletionSender) {
+    {
+        let mut pending = slot.lock().unwrap();
+        assert!(pending.is_none());
+        *pending = Some(sender);
+    }
+    io::stdout().write_all(b"JOB\n").unwrap();
+    io::stdout().flush().unwrap();
+}
+
+fn publish_result(mut sender: CompletionSender, decision: &[u8]) {
+    assert!(!sender.see_other(b"//external.invalid"));
+    assert!(sender.set_cookie(b"session", b"before").is_err());
+    match decision {
+        b"redirect" => {
+            assert!(sender.see_other(b"/account?tab=overview"));
+            assert!(sender.set_cookie(b"session", b"x;y").is_err());
+            sender.set_cookie(b"session", b"sample").unwrap();
+            assert!(sender.set_cookie(b"session", b"again").is_err());
+        }
+        b"deny" => {
+            assert!(sender.set_status(Status::Unauthorized));
+            assert!(!sender.append(b"oversized"));
+            assert!(sender.append(b"deny"));
+        }
+        b"busy" => {
+            assert!(sender.set_status(Status::TooManyRequests));
+            sender.retry_after(7).unwrap();
+            assert!(sender.retry_after(8).is_err());
+        }
+        _ => panic!("unknown late outcome"),
+    }
+    assert!(!sender.set_status(Status::Ok));
+    assert!(!sender.see_other(b"/again"));
+    for field in [b"Location".as_slice(), b"Set-Cookie", b"WWW-Authenticate", b"Retry-After",
+                  b"Access-Control-Allow-Origin", b"X-Content-Type-Options", b"Referrer-Policy"] {
+        assert!(sender.add_header(field, b"override").is_err());
+    }
+    assert!(sender.add_header(b"ATUIN-VERSION", b"duplicate").is_err());
+    assert!(sender.add_header(b"X-Clacks-Overhead", b"override").is_err());
+    assert!(sender.publish().unwrap());
+}
+
+fn composed(server: &HttpsServer) -> io::Result<()> {
+    use fang::{CompletionConfig, ReadyHttpConfig, RouterBuilder, run_ready_http1};
+    use std::sync::Mutex;
+    let slots: WorkSlots = Arc::new(Mutex::new(vec![None, None]));
+    let mut builder = RouterBuilder::new(&[]);
+    builder.enable_nosniff();
+    builder.enable_referrer_policy(ReferrerPolicy::NoReferrer);
+    builder.enable_cors(Cors::new().allow_origin(b"https://app.test").unwrap());
+    for method in [b"GET".as_slice(), b"HEAD".as_slice(), b"POST".as_slice()] {
+        let shared = slots.clone();
+        let limit = BodyLimits { bytes: 3, time: Duration::from_secs(10) };
+        builder.add_pattern_with_binary(method, b"/transfer", limit, move |req, _, signal| {
+            assert!(req.body().is_empty());
+            Ok(Exchange { case: req.raw_query().unwrap_or(b"").to_vec(), signal,
+                slots: shared.clone(), range: req.byte_range(6, ETAG), accepted: false,
+                paused: false, received: 0, sent: 0, head: req.method() == b"HEAD" })
+        }, &[]).unwrap();
+    }
+    builder.add_pattern_with_context(b"GET", b"/fixed", |req, _| buffered_reference(req), &[]).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/heartbeat", |_, _| Response::text("alive"), &[]).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/account", |request, _| {
+        assert_eq!(request.raw_query(), Some(b"tab=overview".as_slice()));
+        let cookies = request.cookies().unwrap();
+        if cookies.is_empty() { return Response::text("public"); }
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0].0, b"session");
+        assert_eq!(cookies[0].1, b"sample");
+        Response::text("account")
+    }, &[]).unwrap();
+    let controls = slots.clone();
+    builder.add_pattern_with_context(b"POST", b"/signal", move |req, _| {
+        let action = req.raw_query().unwrap_or(b"");
+        let index = if matches!(action, b"finish" | b"abort" | b"retired") { 1 } else { 0 };
+        let signal = controls.lock().unwrap()[index].take().unwrap();
+        match action {
+            b"resume" | b"finish" => assert!(signal.notify().unwrap()),
+            b"cancel" | b"abort" => assert!(signal.cancel().unwrap()),
+            b"expired" | b"retired" => {
+                assert!(signal.is_closed() && signal.is_cancelled());
+                assert!(!signal.notify().unwrap());
+            }
+            _ => panic!("unknown signal"),
+        }
+        Response::text("ok")
+    }, &[]).unwrap();
+
+    // Register the capture first. The exact winner must protect Token,
+    // while the parameterized route uses Bearer and its own fixed fields.
+    let pending: Arc<Mutex<Option<CompletionSender>>> = Arc::new(Mutex::new(None));
+    let dynamic = pending.clone();
+    builder.add_pattern_with_completion_policy(b"POST", b"/signin/:profile", 4,
+        CompletionChallenge::Bearer,
+        &[(b"Atuin-Version", b"capture"), (b"X-Clacks-Overhead", b"GNU Terry Pratchett")],
+        move |req, _, sender| {
+            assert!(req.param(b"profile").is_some());
+            hold_completion(&dynamic, sender);
+            Ok(())
+        }, &[]).unwrap();
+    let exact = pending.clone();
+    builder.add_pattern_with_completion_policy(b"POST", b"/signin/token", 4,
+        CompletionChallenge::Token,
+        &[(b"Atuin-Version", b"exact"), (b"X-Clacks-Overhead", b"GNU Terry Pratchett")],
+        move |req, _, sender| {
+            assert!(req.param(b"profile").is_none());
+            hold_completion(&exact, sender);
+            Ok(())
+        }, &[]).unwrap();
+    builder.add_pattern_with_context(b"POST", b"/publish", move |req, _| {
+        let sender = pending.lock().unwrap().take().unwrap();
+        publish_result(sender, req.raw_query().unwrap_or(b""));
+        Response::text("sent")
+    }, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let stop = AtomicBool::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    println!("READY {}", server.local_addr()?.port());
+    println!("PLAIN {}", listener.local_addr()?.port());
+    thread::scope(|scope| -> io::Result<()> {
+        let https = scope.spawn(|| server.run_ready(&router, &stop,
+            Some(CompletionConfig { extra_count: 1, initialized_bytes: 16520 })));
+        let http = scope.spawn(|| {
+            let limits = ReadyHttpConfig { connections: 6, max_requests: 3,
+                handshake_timeout: Duration::from_secs(3),
+                completion: Some(CompletionConfig { extra_count: 1, initialized_bytes: 16520 }) };
+            run_ready_http1(&listener, &router, &stop, &ServerConfig::default(), limits, |stream| Ok(stream))
+        });
+        await_descriptor_check(b"COMPOSED_READY\n")?;
+        assert!(slots.lock().unwrap().iter().all(|slot| slot.is_none()));
+        stop.store(true, Ordering::Release);
+        https.join().unwrap()?;
+        http.join().unwrap()?;
+        println!("composed TCP and HTTPS passed");
+        Ok(())
+    })
+}
+
+// Reuse this router over both transports. The payload pattern includes every
+// byte, with a final unit beyond the largest buffered request ceiling.
+const LARGE: usize = 67125248;
+
+struct Transfer {
+    case: Vec<u8>,
+    signal: BinarySignal,
+    slot: Arc<std::sync::Mutex<Option<BinarySignal>>>,
+    stopping: Arc<std::sync::Mutex<Vec<BinarySignal>>>,
+    received: usize,
+    sent: usize,
+    paused: bool,
+}
+
+impl Transfer {
+    fn pause(&mut self) -> Result<BinaryProgress, ApplicationError> {
+        assert!(!self.paused);
+        self.paused = true;
+        if self.case.as_slice() == b"stop" {
+            let mut held = self.stopping.lock().unwrap();
+            assert!(held.len() < 2);
+            held.push(self.signal.clone());
+        } else {
+            let mut slot = self.slot.lock().unwrap();
+            assert!(slot.is_none());
+            *slot = Some(self.signal.clone());
+        }
+        io::stdout().write_all(b"PAUSED\n").unwrap();
+        io::stdout().flush().unwrap();
+        Ok(BinaryProgress::Pending)
+    }
+}
+
+impl BinaryStream for Transfer {
+    fn consume(&mut self, data: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        assert!(!data.is_empty() && data.len() <= 16384);
+        if self.case.as_slice() == b"gate" && !self.paused { return self.pause(); }
+        let count = if self.case.as_slice() == b"gate" { 1 } else { data.len() };
+        for &byte in &data[..count] {
+            assert_eq!(byte, (self.received % 256) as u8);
+            self.received += 1;
+        }
+        Ok(BinaryProgress::Bytes(count))
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        let content_length = match self.case.as_slice() {
+            b"reply" | b"withdraw" => {
+                if !self.paused {
+                    self.pause()?;
+                    return Ok(BinaryReply::Pending);
+                }
+                assert_eq!(self.case.as_slice(), b"reply");
+                assert!(self.slot.lock().unwrap().is_none());
+                return Ok(BinaryReply::Buffered(Response::text("accepted")?));
+            }
+            b"gate" | b"upload" => {
+                let expected = if self.case.as_slice() == b"gate" { 3 } else { LARGE };
+                assert_eq!(self.received, expected);
+                return Ok(BinaryReply::Buffered(Response::text("stored")?));
+            }
+            b"large" => Some(LARGE),
+            b"short" | b"over" => Some(3),
+            _ => None,
+        };
+        let idle_timeout = if self.case.as_slice() == b"expire" { Duration::from_millis(300) }
+            else { Duration::from_secs(8) };
+        let options = StreamOptions { content_length, idle_timeout: Some(idle_timeout),
+            total_timeout: Some(Duration::from_secs(30)), ..StreamOptions::default() };
+        Ok(BinaryReply::Stream(Status::Ok, options))
+    }
+
+    fn produce(&mut self, out: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        assert!(!out.is_empty() && out.len() <= 16384);
+        if self.case.as_slice() == b"large" {
+            let count = out.len().min(LARGE - self.sent);
+            for b in &mut out[..count] {
+                *b = (self.sent % 256) as u8;
+                self.sent += 1;
+            }
+            return Ok(BinaryProgress::Bytes(count));
+        }
+        if self.sent == 0 {
+            self.sent = 2;
+            out[..2].copy_from_slice(b"\0\xff");
+            return Ok(BinaryProgress::Bytes(2));
+        }
+        if self.sent == 2 {
+            match self.case.as_slice() {
+                b"fail" => return Err(ApplicationError::Internal),
+                b"short" => return Ok(BinaryProgress::Bytes(0)),
+                b"over" => return Ok(BinaryProgress::Bytes(2)),
+                _ => (),
+            }
+            if !self.paused { return self.pause(); }
+            assert!(self.case.as_slice() != b"stop");
+            self.sent = 3;
+            out[0] = 17;
+            return Ok(BinaryProgress::Bytes(1));
+        }
+        Ok(BinaryProgress::Bytes(0))
+    }
+}
+
+fn binary_transfers(server: &HttpsServer, measure: bool) -> io::Result<()> {
+    use fang::{ReadyHttpConfig, RouterBuilder, run_ready_http1};
+    use std::sync::Mutex;
+    let slot: Arc<Mutex<Option<BinarySignal>>> = Arc::new(Mutex::new(None));
+    let stopping: Arc<Mutex<Vec<BinarySignal>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = RouterBuilder::new(&[]);
+    let limits = BodyLimits { bytes: LARGE, time: Duration::from_secs(30) };
+    for method in [b"GET".as_slice(), b"HEAD".as_slice(), b"POST".as_slice()] {
+        let shared = slot.clone();
+        let held = stopping.clone();
+        builder.add_pattern_with_binary(method, b"/binary", limits, move |request, _, signal| {
+            assert!(request.body().is_empty());
+            Ok(Transfer { case: request.raw_query().unwrap_or(b"").to_vec(), signal,
+                slot: shared.clone(), stopping: held.clone(), received: 0, sent: 0, paused: false })
+        }, &[]).unwrap();
+    }
+    builder.add_pattern_with_context(b"GET", b"/ok", |_, _| Response::text("ordinary"), &[]).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/control", move |request, _| {
+        let signal = slot.lock().unwrap().take().unwrap();
+        match request.raw_query().unwrap_or(b"") {
+            b"release" => assert!(signal.notify().unwrap()),
+            b"cancel" => assert!(signal.cancel().unwrap()),
+            b"closed" => {
+                assert!(signal.is_closed() && signal.is_cancelled());
+                assert!(!signal.notify().unwrap());
+            }
+            _ => panic!("unknown command"),
+        }
+        Response::text("ok")
+    }, &[]).unwrap();
+    if measure {
+        use fang::{CompletionConfig, CompletionSender};
+        let pending: Arc<Mutex<Option<CompletionSender>>> = Arc::new(Mutex::new(None));
+        let send = pending.clone();
+        builder.add_pattern_with_completion(b"GET", b"/pending", 4, move |_, _, sender| {
+            *send.lock().unwrap() = Some(sender);
+            io::stdout().write_all(b"PAUSED\n").unwrap();
+            io::stdout().flush().unwrap();
+            Ok(())
+        }, &[]).unwrap();
+        builder.add_pattern_with_context(b"POST", b"/release", move |_, _| {
+            let mut sender = pending.lock().unwrap().take().unwrap();
+            assert!(sender.set_status(Status::Ok) && sender.append(b"done"));
+            assert!(sender.publish().unwrap());
+            Response::text("released")
+        }, &[]).unwrap();
+        builder.add_pattern_with_context(b"GET", b"/health", |request, _| {
+            if request.peer_addr().is_none() { return Err(ApplicationError::Internal); }
+            Response::text("healthy")
+        }, &[]).unwrap();
+        let router = builder.build().unwrap();
+        let stop = AtomicBool::new(false);
+        println!("READY {}", server.local_addr()?.port());
+        return thread::scope(|scope| -> io::Result<()> {
+            let worker = scope.spawn(|| server.run_ready(&router, &stop,
+                Some(CompletionConfig { extra_count: 1, initialized_bytes: 16520 })));
+            await_descriptor_check(b"MEASURE_READY\n")?;
+            stop.store(true, Ordering::Release);
+            worker.join().unwrap()
+        });
+    }
+    let router = builder.build().unwrap();
+    let stop = AtomicBool::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    println!("READY {}", server.local_addr()?.port());
+    println!("PLAIN {}", listener.local_addr()?.port());
+    thread::scope(|scope| -> io::Result<()> {
+        let https = scope.spawn(|| server.run_ready(&router, &stop, None));
+        let http = scope.spawn(|| {
+            let limits = ReadyHttpConfig { connections: 4, max_requests: 3,
+                handshake_timeout: Duration::from_secs(3), completion: None };
+            run_ready_http1(&listener, &router, &stop, &ServerConfig::default(), limits, |stream| Ok(stream))
+        });
+        await_descriptor_check(b"BINARY_READY\n")?;
+        // The client has checked the quiescent descriptor baseline. It now
+        // leaves one active response parked on each owner before requesting stop.
+        await_descriptor_check(b"STOP_READY\n")?;
+        assert_eq!(stopping.lock().unwrap().len(), 2);
+        stop.store(true, Ordering::Release);
+        https.join().unwrap()?;
+        http.join().unwrap()?;
+        let held = stopping.lock().unwrap();
+        for signal in held.iter() {
+            assert!(signal.is_closed() && signal.is_cancelled());
+            assert!(!signal.notify()?);
+        }
+        println!("binary transfers passed");
+        Ok(())
+    })
 }

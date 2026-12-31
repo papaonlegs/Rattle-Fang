@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_discovery_weighted",
+    deps = ["//:fang_discovery", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+    proved = True,
+    proves_on_build = True,
+    unproved = [],
+    axioms = [],
+)
+
+rattle_test(
+    name = "weighted_test",
+    crate = ":fang_discovery_weighted",
+    proved = True,
+    proves_on_build = True,
+    fallback = False,
+    unproved = [],
+    axioms = [],
+)

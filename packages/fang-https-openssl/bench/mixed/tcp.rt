@@ -1,0 +1,54 @@
+#![dialect(Rust)]
+mod ordinary;
+mod routes;
+mod runner;
+
+use fang::{CompletionConfig, ReadyHttpConfig, ReadyHttpTransport, ReadyStep, Router,
+    Server, ServerConfig, run_ready_http1};
+use std::io;
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+// Only the separate upload diagnostic counts reads. The other modes use
+// the TCP stream's own ReadyHttpTransport implementation directly.
+struct Counted { socket: TcpStream, received: Arc<AtomicUsize> }
+
+impl ReadyHttpTransport for Counted {
+    fn socket(&self) -> &TcpStream { &self.socket }
+    fn try_handshake(&mut self) -> io::Result<ReadyStep> { self.socket.try_handshake() }
+    fn try_read(&mut self, data: &mut [u8]) -> io::Result<ReadyStep> {
+        match self.socket.try_read(data)? {
+            ReadyStep::Complete(n) => {
+                self.received.fetch_add(n, Ordering::Relaxed);
+                Ok(ReadyStep::Complete(n))
+            }
+            other => Ok(other),
+        }
+    }
+    fn try_write(&mut self, data: &[u8]) -> io::Result<ReadyStep> { self.socket.try_write(data) }
+    fn try_shutdown(&mut self) -> io::Result<ReadyStep> { self.socket.try_shutdown() }
+}
+
+fn serve(router: &Router, stop: &AtomicBool, completion: Option<CompletionConfig>,
+    received: Arc<AtomicUsize>, args: &[String]) -> io::Result<()> {
+    assert_eq!(args.len(), 2);
+    let config = ServerConfig::default();
+    if args[1].as_str() == "fixed" {
+        let server = Server::bind("127.0.0.1:0", config)?;
+        ordinary::ready(server.local_addr()?.port())?;
+        return server.run_concurrent_with_completion(router, stop, ordinary::pool(), completion.unwrap());
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let limits = ReadyHttpConfig { connections: 4, max_requests: 1,
+        handshake_timeout: Duration::from_secs(5), completion };
+    ordinary::ready(listener.local_addr()?.port())?;
+    if args[1].as_str() == "probe" {
+        return run_ready_http1(&listener, router, stop, &config, limits,
+            |socket| Ok(Counted { socket, received: received.clone() }));
+    }
+    run_ready_http1(&listener, router, stop, &config, limits, |socket| Ok(socket))
+}
+
+fn main() -> io::Result<()> { runner::run() }

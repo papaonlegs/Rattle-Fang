@@ -158,7 +158,7 @@ jobs:
           for round in 1 2; do
             readers=(direct buffered)
             if [[ "$round" == 2 ]]; then readers=(buffered direct); fi
-            for mode in strict controlled strict-write scoped-write single batch; do
+            for mode in strict controlled strict-write scoped-write prepared-write managed-write pipelined-write single batch; do
               for reader in "${readers[@]}"; do
                 result=$(timeout 60 ./bazel-bin/sync_probe "$dir/password-client" "$dir/ca.pem" "$mode" "$reader")
                 [[ "$result" =~ ^$mode\ (true|false)(\ [0-9]+){6}$ ]]

@@ -1,0 +1,207 @@
+//! One bounded worker shared by preflight decisions and late redirects.
+use crate::ordinary;
+use fang::{ApplicationError, BinaryAdmission, BinaryHeaders, BinaryProgress, BinaryReply,
+    BinarySignal, BinaryStream, BodyLimits, CompletionSender, Request, Response, Router,
+    RouterBuilder, Status, StreamOptions};
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const DOWNLOAD: usize = 1_048_576;
+const UPLOAD: usize = 262_144;
+const BLOCK: usize = 16_384;
+const WAIT_SECONDS: u64 = 10;
+
+fn redirect(mut sender: CompletionSender) {
+    assert!(sender.see_other(b"/home"));
+    sender.set_cookie(b"sample", b"fixture").unwrap();
+    assert!(sender.publish().unwrap());
+}
+
+enum Job {
+    Login(CompletionSender),
+    Check(bool, Arc<AtomicUsize>, BinarySignal),
+}
+
+pub struct Worker {
+    pending: Mutex<Option<Job>>,
+    wake: Condvar,
+    stopped: AtomicBool,
+    probe: bool,
+    jobs: AtomicUsize,
+    busy_ns: AtomicUsize,
+    consumed: AtomicUsize,
+}
+
+impl Worker {
+    pub fn new(probe: bool) -> Self {
+        Self { pending: Mutex::new(None), wake: Condvar::new(), stopped: AtomicBool::new(false),
+            probe, jobs: AtomicUsize::new(0), busy_ns: AtomicUsize::new(0), consumed: AtomicUsize::new(0) }
+    }
+
+    fn offer(&self, job: Job) {
+        // The driver issues only one outstanding job. Hold the mutex solely
+        // around the slot transition, never across work, publication or wake.
+        let mut slot = self.pending.lock().unwrap();
+        assert!(slot.is_none() && !self.stopped.load(Ordering::Acquire));
+        *slot = Some(job);
+        drop(slot);
+        self.wake.notify_one();
+    }
+
+    pub fn work(&self) {
+        loop {
+            let mut slot = self.pending.lock().unwrap();
+            while slot.is_none() {
+                if self.stopped.load(Ordering::Acquire) { return; }
+                slot = self.wake.wait(slot).unwrap();
+            }
+            let job = slot.take().unwrap();
+            drop(slot);
+            let start = if self.probe { Some(Instant::now()) } else { None };
+            thread::sleep(Duration::from_millis(4));
+            match job {
+                Job::Login(sender) => redirect(sender),
+                Job::Check(allow, answer, signal) => {
+                    answer.store(if allow { 1 } else { 2 }, Ordering::Release);
+                    assert!(signal.notify().unwrap());
+                }
+            }
+            if let Some(tick) = start {
+                self.busy_ns.fetch_add(tick.elapsed().as_nanos() as usize, Ordering::Relaxed);
+                self.jobs.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        let slot = self.pending.lock().unwrap();
+        self.stopped.store(true, Ordering::Release);
+        drop(slot);
+        self.wake.notify_one();
+    }
+
+    pub fn report(&self, received: usize) {
+        println!("COUNTERS {} {} {} {}", received, self.consumed.load(Ordering::Relaxed),
+            self.jobs.load(Ordering::Relaxed), self.busy_ns.load(Ordering::Relaxed));
+    }
+}
+
+struct Upload {
+    owner: Arc<Worker>,
+    signal: BinarySignal,
+    answer: Arc<AtomicUsize>,
+    submitted: bool,
+    allow: bool,
+    received: usize,
+}
+
+impl BinaryStream for Upload {
+    fn work_timeout(&self) -> Option<Duration> { Some(Duration::from_secs(WAIT_SECONDS)) }
+
+    fn admit(&mut self) -> Result<BinaryAdmission, ApplicationError> {
+        if !self.submitted {
+            self.submitted = true;
+            self.owner.offer(Job::Check(self.allow, self.answer.clone(), self.signal.clone()));
+            return Ok(BinaryAdmission::Pending);
+        }
+        match self.answer.load(Ordering::Acquire) {
+            1 => Ok(BinaryAdmission::Accept),
+            2 => {
+                let mut denied = Response::new(Status::Unauthorized, Vec::new()).unwrap();
+                denied.add_header(b"WWW-Authenticate", b"Token").unwrap();
+                denied.add_header(b"Cache-Control", b"private, no-store").unwrap();
+                Ok(BinaryAdmission::Refuse(denied))
+            }
+            _ => Err(ApplicationError::Internal),
+        }
+    }
+
+    fn consume(&mut self, data: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        assert!(self.allow && self.answer.load(Ordering::Acquire) == 1);
+        for &value in data {
+            assert_eq!(value, (self.received % 256) as u8);
+            self.received += 1;
+        }
+        if self.owner.probe { self.owner.consumed.fetch_add(data.len(), Ordering::Relaxed); }
+        Ok(BinaryProgress::Bytes(data.len()))
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        assert!(self.allow && self.received == UPLOAD);
+        Ok(BinaryReply::Buffered(Response::text("stored")?))
+    }
+
+    fn produce(&mut self, _: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        Err(ApplicationError::Internal)
+    }
+}
+
+struct Download {
+    typed: bool,
+    block: Arc<Vec<u8>>,
+    sent: usize,
+}
+
+impl BinaryStream for Download {
+    fn consume(&mut self, _: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        Err(ApplicationError::BadRequest)
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        Ok(BinaryReply::Stream(Status::Ok, StreamOptions { content_length: Some(DOWNLOAD),
+            ..StreamOptions::default() }))
+    }
+
+    fn headers(&mut self, fields: &mut BinaryHeaders) -> Result<(), ApplicationError> {
+        if self.typed {
+            fields.content_type(b"application/zip").unwrap();
+            fields.add_header(b"Cache-Control", b"private, no-store").unwrap();
+            fields.add_header(b"Content-Disposition", b"attachment; filename=\"sample.zip\"").unwrap();
+            fields.add_header(b"ETag", b"\"sample\"").unwrap();
+            fields.add_header(b"Accept-Ranges", b"bytes").unwrap();
+            fields.add_header(b"X-Checksum", b"fixture").unwrap();
+        }
+        Ok(())
+    }
+
+    fn produce(&mut self, out: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        let count = (DOWNLOAD - self.sent).min(out.len()).min(BLOCK);
+        out[..count].copy_from_slice(&self.block[..count]);
+        self.sent += count;
+        Ok(BinaryProgress::Bytes(count))
+    }
+}
+
+fn choice(request: &Request) -> bool {
+    let value = request.unique_header(b"X-Case").unwrap().unwrap();
+    assert!(value == b"0" || value == b"1");
+    value == b"1"
+}
+
+fn transfers(builder: &mut RouterBuilder, worker: Arc<Worker>) {
+    let mut bytes = vec![0; BLOCK];
+    for (i, b) in bytes.iter_mut().enumerate() { *b = (i % 256) as u8; }
+    let block = Arc::new(bytes);
+    let time = Duration::from_secs(WAIT_SECONDS);
+    builder.add_pattern_with_binary(b"GET", b"/download", BodyLimits { bytes: 1, time },
+        move |request, _, _| Ok(Download { typed: choice(request), block: block.clone(), sent: 0 }),
+        &[]).unwrap();
+    builder.add_pattern_with_binary(b"POST", b"/upload", BodyLimits { bytes: UPLOAD, time },
+        move |request, _, signal| Ok(Upload { owner: worker.clone(), signal,
+            answer: Arc::new(AtomicUsize::new(0)), submitted: false, allow: choice(request), received: 0 }),
+        &[]).unwrap();
+}
+
+pub fn router(worker: Arc<Worker>, fixed: bool, bare: bool) -> Router {
+    let mut builder = ordinary::builder();
+    if !bare {
+        if !fixed { transfers(&mut builder, worker.clone()); }
+        builder.add_pattern_with_completion(b"POST", b"/login", 0, move |request, _, sender| {
+            if choice(request) { worker.offer(Job::Login(sender)); } else { redirect(sender); }
+            Ok(())
+        }, &[]).unwrap();
+    }
+    builder.build().unwrap()
+}

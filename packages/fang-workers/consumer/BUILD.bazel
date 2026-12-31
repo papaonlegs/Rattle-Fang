@@ -1,0 +1,11 @@
+load("@rattle//tests:defs.bzl", "program_test")
+
+program_test(
+    name = "completion",
+    root = "main.rt",
+    srcs = ["main.rt"],
+    deps = ["@fang_workers//:fang_workers", "@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+    fallback = False,
+)

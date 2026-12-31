@@ -1,0 +1,98 @@
+#![dialect(Rust)]
+
+use fang::{App, MultipartEvent, MultipartLimits, Request, RequestValues, Response};
+use std::io::{self, Read};
+use std::time::Instant;
+
+const HEAD: &[u8] = b"--b\r\nContent-Disposition: form-data; name=f; filename=x\r\n\r\n";
+const CLOSE: &[u8] = b"\r\n--b--\r\n";
+
+fn control() { assert_eq!(io::stdin().read(&mut [0u8; 1]).unwrap(), 1); }
+
+fn buffered(request: &Request, limits: &MultipartLimits) {
+    let parts = request.multipart(limits).unwrap();
+    assert_eq!(parts.len(), 1);
+    let part = &parts[0];
+    assert_eq!(part.name.as_slice(), b"f");
+    assert!(matches!(part.filename.as_deref(), Some(b"x")));
+    assert!(part.content_type.is_none());
+    assert_eq!(part.data.len(), limits.file_bytes);
+    assert!(part.data.iter().all(|b| *b == b'x'));
+}
+
+fn streaming(request: &Request, limits: &MultipartLimits, block: &[u8]) {
+    let mut parser = request.multipart_stream(limits).unwrap();
+    let mut seen = 0;
+    let mut count = 0;
+    let mut sink = |event: MultipartEvent<'_>| {
+        match event {
+            MultipartEvent::Begin { name, filename, content_type, .. } => {
+                assert!(name == b"f" && matches!(filename, Some(b"x")) && content_type.is_none());
+            }
+            MultipartEvent::Data(bytes) => {
+                assert!(bytes.iter().all(|b| *b == b'x'));
+                seen += bytes.len();
+            }
+            MultipartEvent::End => count += 1,
+        }
+        Ok::<(), ()>(())
+    };
+    parser.push(HEAD, &mut sink).unwrap();
+    let mut left = limits.file_bytes;
+    while left != 0 {
+        let n = left.min(block.len());
+        parser.push(&block[..n], &mut sink).unwrap();
+        left -= n;
+    }
+    parser.push(CLOSE, &mut sink).unwrap();
+    parser.finish().unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(seen, limits.file_bytes);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let chunk = args[1].parse::<usize>().unwrap();
+    let stream = match args[2].as_str() {
+        "stream" => true,
+        "buffered" => false,
+        _ => panic!("unknown reader"),
+    };
+    let size = args[3].parse::<usize>().unwrap();
+    let n = args[4].parse::<usize>().unwrap();
+    assert!(n > 0 && n <= 1024 && size > 0 && size <= 16777216);
+    assert!(if stream { chunk > 0 && chunk <= 65536 } else { chunk == 0 && size <= 32768 });
+    let limits = MultipartLimits { fields: 0, files: 1, field_bytes: 0, file_bytes: size, total_bytes: size };
+    // The stream arm only needs the request metadata. Synthesize the exact
+    // same entity from a reusable block rather than retaining a body.
+    let length = if stream { 0 } else { HEAD.len() + size + CLOSE.len() };
+    let mut input = format!("POST / HTTP/1.1\r\nHost: local\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {}\r\n\r\n", length).as_bytes().to_vec();
+    if !stream {
+        input.extend_from_slice(HEAD);
+        input.resize(input.len() + size, b'x');
+        input.extend_from_slice(CLOSE);
+    }
+    let block = vec![b'x'; chunk];
+    let mut app = App::new();
+    app.post(b"/", move |request: &Request, _: &mut RequestValues| {
+        let operation = || {
+            if stream { streaming(request, &limits, &block); } else { buffered(request, &limits); }
+        };
+        operation();
+        let mut samples = Vec::with_capacity(n);
+        println!("READY");
+        control();
+        let start = Instant::now();
+        for _ in 0..n {
+            let tick = Instant::now();
+            operation();
+            samples.push(tick.elapsed().as_nanos());
+        }
+        println!("DONE {}", start.elapsed().as_nanos());
+        control();
+        for ns in samples { println!("{}", ns); }
+        Ok(Response::no_content())
+    }).unwrap();
+    let reply = fang::testing::exchange(&app.into_router().unwrap(), &input).unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 204 "));
+}

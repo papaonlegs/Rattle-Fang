@@ -1,0 +1,49 @@
+use crate::{postgres_legacy, postgres_optimized};
+use crate::measurement::measure;
+use fang_postgres::{Connection, Field, Parameter, Pool};
+use std::time::Duration;
+
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const READS: &[&str] = &["SELECT $1::int4"];
+pub(crate) const INSERT: &str = "INSERT INTO sync_items(n) VALUES ($1)";
+pub(crate) const ROWS: &str = "SELECT repeat('v',32), repeat('t',32), repeat('a',32), repeat('b',32), repeat('d',128), repeat('c',64) FROM generate_series(1,$1::int4)";
+
+pub(crate) fn run(kind: &[u8], n: usize, fast: bool, count: usize, counters: bool, rss_phases: bool) {
+    if kind == b"pool" || kind == b"prepared" {
+        let pool = Pool::loopback_trust(15432, "fang", "fang", 1, TIMEOUT).unwrap();
+        let pool = postgres_optimized::configure(pool, kind, fast);
+        if kind == b"pool" {
+            measure(count, counters, rss_phases, 0, || {
+                pool.checkout(TIMEOUT).unwrap().release().unwrap();
+                1
+            });
+        } else {
+            measure(count, counters, rss_phases, 0, || {
+                let mut lease = pool.checkout(TIMEOUT).unwrap();
+                let result = lease.query(READS[0], &[Parameter::I32(42)]).unwrap();
+                assert_eq!(result.rows[0][0], Field::I32(42));
+                lease.release().unwrap();
+                result.rows.len()
+            });
+        }
+        return;
+    }
+    let mut conn = Connection::connect_loopback_trust(15432, "fang", "fang", TIMEOUT).unwrap();
+    if kind == b"decode" {
+        measure(count, counters, rss_phases, 0, || {
+            let params = [Parameter::I32(n as i32)];
+            let size = if fast { postgres_optimized::decode(&mut conn, &params) } else { postgres_legacy::decode(&mut conn, &params) };
+            assert_eq!(size, 320 * n);
+            size
+        });
+    } else {
+        assert_eq!(kind, b"batch");
+        conn.query("CREATE TEMP TABLE sync_items(n int) ON COMMIT DELETE ROWS", &[]).unwrap();
+        let values = [Parameter::I32(42)];
+        let rows = vec![values.as_slice(); n];
+        let tracked_workload_bytes = rows.capacity() * std::mem::size_of_val(&rows[0]);
+        measure(count, counters, rss_phases, tracked_workload_bytes, || {
+            if fast { postgres_optimized::insert(&mut conn, &rows) } else { postgres_legacy::insert(&mut conn, &rows) }
+        });
+    }
+}

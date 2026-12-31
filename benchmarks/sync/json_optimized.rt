@@ -1,0 +1,12 @@
+use fang::{JsonBuffer, JsonLimits};
+
+pub fn document(n: usize, limits: JsonLimits, tag: &[u8]) -> Vec<u8> {
+    let mut out = JsonBuffer::with_capacity(limits, 96 * n + 2).array(None).unwrap();
+    for _ in 0..n {
+        out = out.object(None).unwrap().integer(Some("id"), 42).unwrap()
+            .object(Some("host")).unwrap().string(Some("tag"), tag).unwrap().end().unwrap()
+            .object(Some("record")).unwrap().string(Some("data"), b"payload").unwrap().end().unwrap()
+            .end().unwrap();
+    }
+    out.end().unwrap().finish().unwrap()
+}

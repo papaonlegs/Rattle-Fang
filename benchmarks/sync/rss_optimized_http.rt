@@ -1,0 +1,3 @@
+use fang::CompletionSender;
+
+pub fn body(sender: &mut CompletionSender, data: Vec<u8>) -> bool { sender.set_body_owned(data) }

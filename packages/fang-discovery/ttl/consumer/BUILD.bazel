@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "ttl_consumer",
+    root = "src/main.rt",
+    deps = [
+        "@fang_discovery//:fang_discovery",
+        "@fang_discovery//ttl:fang_discovery_ttl",
+        "@fang_http_client//:fang_http_client",
+        "@fang_resilience//:fang_resilience",
+        "@rattle//library/std",
+    ],
+    proved = True,
+    proves_on_build = True,
+    fallback = False,
+    axioms = [],
+    unproved = [],
+)

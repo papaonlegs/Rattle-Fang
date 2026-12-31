@@ -1,0 +1,100 @@
+#![dialect(Rust)]
+
+use crate::{Resource, Temporality, Window, MAX_RESPONSE_BYTES, UPPER_US};
+use fang_protobuf::{Error, PackedWriter, Reader, Writer};
+
+fn attribute(resource: &mut Writer, key: &str, value: &str) -> Result<(), Error> {
+    resource.message(1, |kv| {
+        kv.string(1, key)?;
+        kv.message(2, |any| any.string(1, value))
+    })
+}
+
+fn counter(metric: &mut Writer, mode: u32, windows: &[Window]) -> Result<(), Error> {
+    metric.string(1, "fang.request.count")?;
+    metric.string(3, "{request}")?;
+    metric.message(7, |sum| {
+        for window in windows {
+            sum.message(1, |point| {
+                point.fixed64(2, window.start_ns)?;
+                point.fixed64(3, window.end_ns)?;
+                point.sfixed64(6, window.values.count as i64)
+            })?;
+        }
+        sum.uint32(2, mode)?;
+        sum.boolean(3, true)
+    })
+}
+
+fn histogram(metric: &mut Writer, mode: u32, windows: &[Window]) -> Result<(), Error> {
+    metric.string(1, "fang.request.duration")?;
+    metric.string(3, "us")?;
+    let mut bounds = PackedWriter::new();
+    for upper in UPPER_US { bounds.double(upper as f64)?; }
+    metric.message(9, |histogram| {
+        for window in windows {
+            histogram.message(1, |point| {
+                point.fixed64(2, window.start_ns)?;
+                point.fixed64(3, window.end_ns)?;
+                point.fixed64(4, window.values.count)?;
+                point.double(5, window.values.sum_us as f64)?;
+                let mut buckets = PackedWriter::new();
+                for count in window.values.buckets { buckets.fixed64(count)?; }
+                point.packed(6, &buckets)?;
+                point.packed(7, &bounds)
+            })?;
+        }
+        histogram.uint32(2, mode)
+    })
+}
+
+pub(super) fn encode(resource: Resource, temporality: Temporality, windows: &[Window])
+    -> Result<Vec<u8>, Error> {
+    let mode = match temporality { Temporality::Delta => 1, Temporality::Cumulative => 2 };
+    let mut request = Writer::new();
+    request.message(1, |resources| {
+        resources.message(1, |attributes| {
+            attribute(attributes, "service.name", resource.service)?;
+            attribute(attributes, "service.version", resource.version)
+        })?;
+        resources.message(2, |scopes| {
+            scopes.message(1, |scope| scope.string(1, "fang-otel"))?;
+            scopes.message(2, |metric| counter(metric, mode, windows))?;
+            scopes.message(2, |metric| histogram(metric, mode, windows))
+        })
+    })?;
+    Ok(request.finish())
+}
+
+/// Accept empty success and warning-only responses. Never retain or log
+/// collector-supplied diagnostic text. Skip well-formed unknown fields.
+pub(super) fn rejected(response: &[u8], sent: u64) -> Result<u64, Error> {
+    if response.len() > MAX_RESPONSE_BYTES { return Err(Error::Limit); }
+    let mut reader = Reader::new(response)?;
+    let mut seen = false;
+    let mut count = None;
+    let mut message = false;
+    while let Some(field) = reader.next()? {
+        if field.number() != 1 { continue; }
+        if seen { return Err(Error::WireType); }
+        seen = true;
+        let mut partial = field.message()?;
+        while let Some(value) = partial.next()? {
+            match value.number() {
+                1 => {
+                    if count.is_some() { return Err(Error::WireType); }
+                    let n = value.int64()?;
+                    if n < 0 || n as u64 > sent { return Err(Error::Limit); }
+                    count = Some(n as u64);
+                }
+                2 => {
+                    if message { return Err(Error::WireType); }
+                    value.string()?;
+                    message = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(count.unwrap_or(0))
+}

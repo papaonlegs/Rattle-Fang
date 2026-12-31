@@ -1,0 +1,21 @@
+#![dialect(Rust)]
+
+//! Synthetic test data only. Ordinary admitted text cannot contain a tab or LF.
+use fang_config::structured::{parse, Setting};
+use fang_config::Value;
+
+fn main() {
+    let input = std::env::args().nth(1).expect("one synthetic document argument");
+    let settings = parse(input.as_bytes()).unwrap();
+    for (path, value) in settings.entries() {
+        match value {
+            Setting::Scalar(Value::Boolean(flag)) => println!("{}\tb\t{}", path, flag),
+            Setting::Scalar(Value::Integer(number)) => println!("{}\ti\t{}", path, number),
+            Setting::Scalar(Value::Text(text)) => println!("{}\tt\t{}", path, text),
+            Setting::Strings(items) => {
+                println!("{}\ta\t{}", path, items.len());
+                for item in items { println!("{}\ts\t{}", path, item); }
+            }
+        }
+    }
+}

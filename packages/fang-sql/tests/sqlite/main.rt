@@ -1,0 +1,76 @@
+#![dialect(Rust)]
+
+//! A separate consumer of the public, versioned builder and SQLite modules.
+use fang_sql::{Column, Compare, Direction, Id, InnerJoin, Order, Predicate, Set, Statement,
+    Table, Type, Value, render_sqlite};
+use fang_sql_sqlite::{Output, execute, execute_in};
+use fang_sqlite::{Connection, Error, Value as Cell};
+
+fn id(name: &str) -> Id<'_> { Id::new(name).unwrap() }
+
+fn rows(output: Output) -> Vec<Vec<Cell>> {
+    match output {
+        Output::Rows(data) => data,
+        Output::Executed => panic!("expected SELECT rows"),
+    }
+}
+
+fn main() {
+    let mut db = Connection::memory(100).unwrap();
+    // Schema management stays outside the builder.
+    db.execute("CREATE TABLE \"Order\"(id INTEGER PRIMARY KEY, name TEXT, data BLOB, active INTEGER) STRICT", &[]).unwrap();
+    db.execute("CREATE TABLE groups(id INTEGER PRIMARY KEY) STRICT", &[]).unwrap();
+    let table = Table::qualified(id("main"), id("Order"));
+    let groups = Table::named(id("groups"));
+    let key = Column::qualified(id("Order"), id("id"));
+    let name = Column::qualified(id("Order"), id("name"));
+    let payload = "O'Brien ? $2; DROP TABLE groups; --";
+    let values = [
+        Set { column: id("id"), value: Value::I32(7) },
+        Set { column: id("name"), value: Value::Text(payload) },
+        Set { column: id("data"), value: Value::Bytes(&[0, 255, 1]) },
+        Set { column: id("active"), value: Value::Bool(true) },
+    ];
+    let order = render_sqlite(&Statement::Insert { table, values: &values }).unwrap();
+    let group = render_sqlite(&Statement::Insert { table: groups, values: &values[..1] }).unwrap();
+    let mut tx = db.transaction().unwrap();
+    assert!(matches!(execute_in(&mut tx, &order), Ok(Output::Executed)));
+    assert!(matches!(execute_in(&mut tx, &group), Ok(Output::Executed)));
+    tx.commit().unwrap();
+    assert!(matches!(execute(&mut db, &order), Err(Error::Constraint)));
+
+    let columns = [key, name, Column::named(id("data")), Column::named(id("active"))];
+    let join = [InnerJoin { table: groups, left: key, right: Column::qualified(id("groups"), id("id")) }];
+    let filter = [Predicate::Compare(key, Compare::Eq, Value::I64(7))];
+    let ordering = [Order { column: key, direction: Direction::Desc }];
+    let select = render_sqlite(&Statement::Select {
+        table, columns: &columns, joins: &join, predicates: &filter, order: &ordering, limit: Some(1),
+    }).unwrap();
+    let original = vec![vec![Cell::Integer(7), Cell::Text(String::from(payload)),
+        Cell::Blob(vec![0, 255, 1]), Cell::Integer(1)]];
+    assert_eq!(rows(execute(&mut db, &select).unwrap()), original);
+
+    let changes = [
+        Set { column: id("name"), value: Value::Null(Type::Text) },
+        Set { column: id("active"), value: Value::Bool(false) },
+    ];
+    let update = render_sqlite(&Statement::Update {
+        table, values: &changes, predicates: &filter,
+    }).unwrap();
+    let mut tx = db.transaction().unwrap();
+    assert!(matches!(execute_in(&mut tx, &update), Ok(Output::Executed)));
+    let changed = rows(execute_in(&mut tx, &select).unwrap());
+    assert_eq!(changed[0][1], Cell::Null);
+    assert_eq!(changed[0][3], Cell::Integer(0));
+    tx.rollback().unwrap();
+    assert_eq!(rows(execute(&mut db, &select).unwrap()), original);
+
+    let mut tx = db.transaction().unwrap();
+    execute_in(&mut tx, &update).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(rows(execute(&mut db, &select).unwrap()), changed);
+    let null = [Predicate::IsNull(name)];
+    let delete = render_sqlite(&Statement::Delete { table, predicates: &null }).unwrap();
+    assert!(matches!(execute(&mut db, &delete), Ok(Output::Executed)));
+    assert!(rows(execute(&mut db, &select).unwrap()).is_empty());
+}

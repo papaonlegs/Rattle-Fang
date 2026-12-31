@@ -1,11 +1,13 @@
 # Fang Config (optional, 0.1.0 source candidate)
 
-The first small reusable slice of [#465](https://github.com/hvckfy/Rattle-Fang/issues/465)
-is a pure parser for a documented **flat TOML subset**. The caller supplies
-complete UTF-8 bytes; the library itself reads no file or process
-environment, starts no service and performs no I/O. It depends only on
-the existing pinned Rattle standard library and is not a dependency of
-Fang core. There is no new external library or FFI.
+See the [opt-in structured profile](STRUCTURED.md) for nested tables, dotted keys and string lists in #741.
+
+Parse a bounded **flat TOML subset** and combine explicit configuration
+sources for [#465](https://github.com/hvckfy/Rattle-Fang/issues/465).
+The caller supplies complete bytes, environment pairs and typed overrides.
+Only an explicit secret reader callback can initiate I/O. Fang core has no
+configuration dependency. This independent module uses the pinned Rattle
+standard library and adds no FFI.
 
 ## Admitted syntax
 
@@ -120,26 +122,105 @@ exact layer/entry bounds and long borrowed values. The public consumer
 also exercises the merge interface. Fresh ordinary hosted evidence
 for this additive layer slice is required.
 
+## Resolve deployment settings
+
+Use `sources::resolve` with a closed schema. Supply the complete parsed
+defaults and file, a naming policy, raw environment pairs and typed
+explicit values such as already parsed CLI options. Later sources take
+precedence in that order. Use `parse(b"")` for an absent document and
+`&[]` for an absent list. Never replace a failed parse with an empty layer.
+All schema fields are optional. An absent key has no effect, while empty
+text, zero and false override an earlier value.
+
+```rattle
+use fang_config::{parse, Value};
+use fang_config::sources::{EnvNames, Kind, resolve};
+
+let schema = [("db_port", Kind::Integer), ("label", Kind::Text), ("enabled", Kind::Boolean)];
+let defaults = parse(b"db_port=8000\nenabled=true").unwrap();
+let file = parse(b"db_port=8001\nlabel=\"demo\"").unwrap();
+let names = EnvNames { prefix: "SERVICE_", separator: "__" };
+let env = [("SERVICE_DB__PORT", b"8002".as_slice()), ("SERVICE_LABEL", b"")];
+let result = resolve(&schema, &defaults, &file, names, &env, &[("enabled", Value::Boolean(false))]).unwrap();
+assert!(result.get("db_port") == Some(Value::Integer(8002)));
+assert!(result.get("label") == Some(Value::Text("")));
+assert!(result.get("enabled") == Some(Value::Boolean(false)));
+```
+
+- Declare up to 64 distinct keys using the parser's flat key grammar.
+  Each must have kind `Text`, `Boolean` or `Integer`. Unknown keys, wrong
+  kinds and duplicate assignments within a source fail the entire operation.
+  Even an explicit override cannot hide an earlier error.
+- The prefix includes its final delimiter. It starts with an uppercase
+  ASCII letter and contains 1–48 uppercase ASCII letters, digits or
+  underscores. The separator contains 1–4 characters drawn from `_.-`.
+  Each underscore in a flat key becomes one separator. Letters become
+  uppercase. This only changes environment naming. It creates no tables.
+- Unrelated environment names are ignored after charging the pair.
+  Names with the selected prefix must match a field exactly. Supply at
+  most 64 pairs and 16,384 combined name and value bytes, including
+  unrelated pairs. Prefilter a large environment in the application.
+  Boolean spellings are exactly `true` and `false`. Integers follow the
+  parser's decimal rules. Raw text is literal UTF-8 up to 1,024 bytes.
+  Quotes and backslashes have no special meaning outside TOML.
+  ASCII control bytes and DEL fail. There is no trimming.
+- Supply at most 64 typed explicit values. Their 16,384-byte budget
+  counts key bytes plus text bytes, eight bytes per integer and one per
+  Boolean. Integers must be nonnegative. Values follow the same text
+  limits as environment pairs. The effective result preserves first
+  occurrence order and borrows backing bytes from the schema and sources.
+- `sources::Error` contains only fixed categories and source labels.
+  The library never logs input or callback diagnostics. The caller must
+  bound file reads before parsing and handle missing files deliberately.
+
+### Opt into a secret file
+
+Call `secret_file` explicitly, then pass the returned text as an explicit
+override. This gives it precedence over the environment. A second explicit
+assignment to that key is a duplicate. There is no automatic file suffix,
+path discovery or file-versus-CLI tie breaker. Choose one explicit source
+before invoking a reader. The library never opens a path.
+
+```rattle
+use fang_config::{parse, Value};
+use fang_config::sources::{EnvNames, Kind, resolve, secret_file};
+
+let mut buffer = [0u8; 5];
+let value = secret_file("/private/example", 4, &mut buffer, |_, data| {
+    data[..4].copy_from_slice(b"demo");
+    Ok(4)
+}).unwrap();
+let empty = parse(b"").unwrap();
+let names = EnvNames { prefix: "SERVICE_", separator: "__" };
+let config = resolve(&[("label", Kind::Text)], &empty, &empty, names, &[], &[("label", value)]).unwrap();
+assert!(config.get("label") == Some(Value::Text("demo")));
+```
+
+This example supplies a synthetic reader. A real application must authorize
+the path, enforce its own directory, file type, ownership, permissions and
+link policy, then fill the supplied slice until EOF or capacity. Return
+the total bytes read. One short read cannot prove EOF. The callback runs
+once and receives only `cap + 1` bytes of caller storage. The extra byte
+detects oversize input. Caps range from 1 to 1,024 bytes. Any count above
+the cap fails. An empty file is present empty text. Newlines fail the raw
+text rules. The result borrows the caller's buffer, which the caller must
+protect and clear after use, including on failure.
+
+Paths must be absolute, at most 4,095 UTF-8 bytes and free of empty,
+`.` and `..` components, backslashes, ASCII controls and DEL. Lexical
+checks do not establish filesystem confinement. Callback errors become
+`SecretRead` with no embedded path or original error.
+
 ## Verification boundary
 
-The production-called scalar cap predicates in `src/bounds.rt` have
-explicit Rattle comparison contracts with the ordinary proof convention.
-They do not prove the entire parser grammar, cursor implementation,
-borrowed view, duplicate detection or compatibility with another TOML
-implementation. The native tests cover synthetic typed values, exact
-limits, malformed syntax, invalid UTF-8 and unsupported escapes/value
-forms; the separate public consumer checks independent literal inputs
-and expected values/refusals.
+The [package workflow](../../.github/workflows/fang-config.yml) selects
+the proof-enabled library, native tests and [independent public consumer](tests/consumer.rt)
+on pinned Ubuntu CI. The [flat parser run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52651787565)
+covers the earlier parser slice. The new source mapping, reader callback
+and precedence fixtures have no hosted result yet.
 
-These are unexecuted source fixtures. The package uses the existing
-pinned Rattle revision and Bazel version. A separate legitimate ordinary
-hosted qualification must build the proof-enabled library, run the
-native tests and build/run the consumer (no fallback); independent
-oracle comparison and proof-mutation evidence remain future work.
-No existing workflow or CI inventory is changed here. The documented
-source candidate has no hosted verdict yet.
-
-Tables, sections, dotted keys, richer scalar types, file/environment
-sources, application defaults and schema-specific precedence remain open
-in #465. No application-specific `server.toml`, actual Atuin setting or
-deployment behavior is implemented by this slice.
+Production scalar comparisons in [bounds.rt](src/bounds.rt) and
+[layer_bounds.rt](src/layer_bounds.rt) cover byte and count admission.
+They do not prove grammar, duplicate detection, precedence, environment
+projection, callback behavior or compatibility with other TOML parsers.
+The [structured profile](STRUCTURED.md) documents its separate grammar, bounds and independent oracle.

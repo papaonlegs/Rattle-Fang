@@ -1,0 +1,48 @@
+#![dialect(Rust)]
+
+//! Bind an immutable MySQL plan on a caller-owned verified connection.
+use fang_mysql::{Connection, Error, Parameter, Reply, Type as WireType};
+use fang_sql::{MysqlPlan, Type, Value};
+
+fn parameter<'a>(value: Value<'a>) -> Parameter<'a> {
+    match value {
+        Value::Null(kind) => Parameter::Null(match kind {
+            Type::Bool | Type::I32 | Type::I64 => WireType::I64,
+            Type::Text => WireType::Text,
+            Type::Bytes => WireType::Bytes,
+        }),
+        Value::Bool(flag) => Parameter::I64(if flag { 1 } else { 0 }),
+        Value::I32(n) => Parameter::I64(i64::from(n)),
+        Value::I64(n) => Parameter::I64(n),
+        Value::Text(text) => Parameter::Text(text),
+        Value::Bytes(bytes) => Parameter::Bytes(bytes),
+    }
+}
+
+/// Preserve transaction state and return the driver's ordinary reply or error.
+pub fn execute(db: &mut Connection, plan: &MysqlPlan<'_>) -> Result<Reply, Error> {
+    let mut parameters = Vec::with_capacity(plan.parameters().len());
+    for &value in plan.parameters() { parameters.push(parameter(value)); }
+    db.execute(plan.sql(), &parameters)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parameter, Parameter, Type, Value, WireType};
+
+    #[test]
+    fn wire_mapping_and_driver_bound() {
+        assert_eq!(fang_sql::MAX_MYSQL_SLOTS, fang_mysql::MAX_PARAMETERS);
+        assert!(matches!(parameter(Value::Bool(true)), Parameter::I64(1)));
+        assert!(matches!(parameter(Value::Bool(false)), Parameter::I64(0)));
+        assert!(matches!(parameter(Value::I32(-9)), Parameter::I64(-9)));
+        assert!(matches!(parameter(Value::I64(i64::MIN)), Parameter::I64(i64::MIN)));
+        assert!(matches!(parameter(Value::Bytes(&[0,255])), Parameter::Bytes(data) if data == &[0,255]));
+        assert!(matches!(parameter(Value::Text("O'Brien ?")), Parameter::Text("O'Brien ?")));
+        for kind in [Type::Bool, Type::I32, Type::I64] {
+            assert!(matches!(parameter(Value::Null(kind)), Parameter::Null(WireType::I64)));
+        }
+        assert!(matches!(parameter(Value::Null(Type::Text)), Parameter::Null(WireType::Text)));
+        assert!(matches!(parameter(Value::Null(Type::Bytes)), Parameter::Null(WireType::Bytes)));
+    }
+}

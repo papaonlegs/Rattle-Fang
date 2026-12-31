@@ -1,0 +1,24 @@
+#![dialect(Rust)]
+mod ordinary;
+mod routes;
+mod runner;
+
+use fang::{CompletionConfig, Router, ServerConfig};
+use fang_https_openssl::HttpsServer;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::time::Duration;
+
+fn serve(router: &Router, stop: &AtomicBool, completion: Option<CompletionConfig>,
+    _: Arc<AtomicUsize>, args: &[String]) -> io::Result<()> {
+    assert!(args.len() == 4 && args[1].as_str() != "fixed");
+    let chain = std::fs::read(args[2].as_str())?;
+    let key = std::fs::read(args[3].as_str())?;
+    let server = HttpsServer::bind("127.0.0.1:0".parse().unwrap(), ServerConfig::default(), 4,
+        Duration::from_secs(5), &chain, &key)?;
+    ordinary::ready(server.local_addr()?.port())?;
+    server.run_ready(router, stop, completion)
+}
+
+fn main() -> io::Result<()> { runner::run() }

@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rattle_git",
+    deps = [
+        "@rattle//library/std",
+        "@rattle_process//:rattle_process",
+    ],
+    visibility = ["//visibility:public"],
+)

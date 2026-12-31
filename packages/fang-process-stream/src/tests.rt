@@ -1,0 +1,55 @@
+use crate::{MAX_CHUNK_BYTES, ProcessStream};
+use rattle_process::{Child, Command, Group, Stdio};
+use std::cell::Cell;
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+use std::time::{Duration, Instant};
+
+// Cell deliberately makes a permit Send but not Sync.
+struct Permit(Arc<AtomicUsize>, Cell<bool>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        assert!(self.1.get());
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn sleeper(stdout: Stdio, stderr: Stdio) -> Child {
+    Command::new(b"/usr/bin/sleep").arg(b"30")
+        .stdin(Stdio::Pipe).stdout(stdout).stderr(stderr).group(Group::NewGroup)
+        .spawn().map_err(|_| "sleep unavailable").unwrap()
+}
+
+fn task(count: &Arc<AtomicUsize>) -> ProcessStream<Permit> {
+    let child = sleeper(Stdio::Pipe, Stdio::Null);
+    let deadline = Instant::now().checked_add(Duration::from_secs(5)).unwrap();
+    ProcessStream::new(child, Permit(count.clone(), Cell::new(true)), deadline, 3).unwrap()
+}
+
+#[test]
+fn rejection_and_unrun_drafts_release_each_permit_once() {
+    let count = Arc::new(AtomicUsize::new(0));
+    for (out, err) in [(Stdio::Null, Stdio::Null), (Stdio::Pipe, Stdio::Pipe)] {
+        let deadline = Instant::now().checked_add(Duration::from_secs(5)).unwrap();
+        assert!(ProcessStream::new(sleeper(out, err), Permit(count.clone(), Cell::new(true)), deadline, 3).is_err());
+    }
+    let child = sleeper(Stdio::Pipe, Stdio::Null);
+    assert!(ProcessStream::new(child, Permit(count.clone(), Cell::new(true)), Instant::now(), 3).is_err());
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert!(task(&count).with_chunk_bytes(0).is_err());
+    assert!(task(&count).with_chunk_bytes(MAX_CHUNK_BYTES + 1).is_err());
+    assert!(task(&count).response(vec![0; 4], None).is_err());
+    assert!(task(&count).response(vec![0; 3], Some(2)).is_err());
+    assert!(task(&count).response(Vec::new(), Some(4)).is_err());
+    assert!(task(&count).response(Vec::with_capacity(MAX_CHUNK_BYTES + 1), None).is_err());
+    let cancelled = task(&count).with_cancellation(Arc::new(AtomicBool::new(true)));
+    assert!(cancelled.response(Vec::new(), None).is_err());
+    assert_eq!(count.load(Ordering::SeqCst), 10);
+    let mut draft = task(&count).response(vec![0; 3], Some(3)).unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 10);
+    draft.set_body(b"replaced".to_vec()).unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 11);
+    drop(draft);
+    drop(task(&count).response(Vec::new(), None).unwrap());
+    assert_eq!(count.load(Ordering::SeqCst), 12);
+}

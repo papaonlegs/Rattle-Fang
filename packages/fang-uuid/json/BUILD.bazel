@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_uuid_json",
+    deps = ["@fang//:fang", "@fang_uuid//:fang_uuid", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "adapter_test",
+    crate = ":fang_uuid_json",
+    fallback = False,
+)

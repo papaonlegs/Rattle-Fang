@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "metrics_example",
+    root = "main.rt",
+    srcs = ["main.rt"],
+    deps = [
+        "@fang_otel//metrics:fang_otel_metrics",
+        "@fang_otel//:fang_otel",
+        "@fang_http_client//:fang_http_client",
+        "@rattle//library/std",
+    ],
+    proved = True,
+    proves_on_build = True,
+    fallback = False,
+    axioms = [],
+    unproved = [],
+)

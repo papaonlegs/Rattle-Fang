@@ -1,0 +1,94 @@
+//! Accept Git's limited CGI response grammar and reconstruct HTTP metadata.
+use crate::{CONTROL_BYTES, Slot};
+use fang::{Request, Response, Status};
+use fang_process_stream::ProcessStream;
+
+pub(super) const HEADER_BYTES: usize = 16384;
+
+pub(super) fn boundary(raw: &[u8], start: usize) -> Option<usize> {
+    let end = raw.len().min(HEADER_BYTES);
+    (start..end).find(|i| raw[*i..end].starts_with(b"\r\n\r\n"))
+}
+
+pub(super) fn metadata(head: &[u8], expected: &[u8]) -> Result<Option<usize>, Status> {
+    let text = std::str::from_utf8(head).map_err(|_| Status::BadGateway)?;
+    let mut media = false;
+    let mut status = false;
+    let mut length = None;
+    for line in text.split("\r\n") {
+        if line.as_bytes().iter().any(|b| *b < 32 || *b > 126) { return Err(Status::BadGateway); }
+        let (key, value) = line.split_once(": ").ok_or(Status::BadGateway)?;
+        if key.as_bytes().eq_ignore_ascii_case(b"Content-Type") {
+            if media || value.as_bytes() != expected { return Err(Status::BadGateway); }
+            media = true;
+        } else if key.as_bytes().eq_ignore_ascii_case(b"Status") {
+            if status { return Err(Status::BadGateway); }
+            status = true;
+            if value.starts_with("403 ") { return Err(Status::Forbidden); }
+            if value.starts_with("404 ") { return Err(Status::NotFound); }
+            if value.starts_with("415 ") { return Err(Status::UnsupportedMediaType); }
+            if !value.starts_with("200 ") { return Err(Status::BadGateway); }
+        } else if key.as_bytes().eq_ignore_ascii_case(b"Content-Length") {
+            if length.is_some() || value.is_empty() || !value.as_bytes().iter().all(|b| b.is_ascii_digit()) {
+                return Err(Status::BadGateway);
+            }
+            length = Some(value.parse::<usize>().map_err(|_| Status::BadGateway)?);
+        } else if !key.as_bytes().eq_ignore_ascii_case(b"Expires") && !key.as_bytes().eq_ignore_ascii_case(b"Pragma")
+            && !key.as_bytes().eq_ignore_ascii_case(b"Cache-Control") {
+            return Err(Status::BadGateway);
+        }
+    }
+    if !media { return Err(Status::BadGateway); }
+    Ok(length)
+}
+
+pub(super) fn control<'a>(raw: &'a [u8], expected: &[u8]) -> Result<&'a [u8], Status> {
+    let end = boundary(raw, 0).ok_or(Status::BadGateway)?;
+    let length = metadata(&raw[..end], expected)?;
+    let body = &raw[end + 4..];
+    if body.len() > CONTROL_BYTES || length.unwrap_or(body.len()) != body.len() {
+        return Err(Status::BadGateway);
+    }
+    Ok(body)
+}
+
+pub(super) fn stream(mut job: ProcessStream<Slot>, req: &Request, expected: &[u8])
+    -> Result<Response, Status> {
+    let mut prelude = vec![0u8; HEADER_BYTES];
+    let mut used = 0usize;
+    while used < HEADER_BYTES {
+        let n = job.read(req, &mut prelude[used..]).map_err(|_| Status::BadGateway)?;
+        if n == 0 { break; }
+        // A delimiter can straddle two short reads by up to three bytes.
+        let start = used.saturating_sub(3);
+        used += n;
+        if let Some(end) = boundary(&prelude[..used], start) {
+            let length = metadata(&prelude[..end], expected)?;
+            let initial = prelude[end + 4..used].to_vec();
+            return job.response(initial, length).map_err(|_| Status::BadGateway);
+        }
+    }
+    Err(Status::BadGateway)
+}
+
+#[test]
+fn admits_only_complete_git_control_replies() {
+    let bytes = b"Status: 200 OK\r\nContent-Type: git\r\nContent-Length: 2\r\n\r\n\0\xff";
+    assert!(matches!(control(bytes, b"git"), Ok(body) if body == b"\0\xff"));
+    assert!(matches!(control(b"Status: 403 Forbidden\r\n\r\n", b"git"), Err(Status::Forbidden)));
+    for malformed in [
+        "Content-Type: git\n\n", "Content-Type: git\r\n\r", "Content-Type: other\r\n\r\n",
+        "Content-Type: git\r\nContent-Type: git\r\n\r\n",
+        "Content-Type: git\r\nContent-Length: 1\r\n\r\n",
+        "Content-Type: git\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+        "Content-Type: git\r\nContent-Length: +1\r\n\r\nx",
+        "Content-Type: git\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "Content-Type: git\r\nSet-Cookie: x=1\r\n\r\n",
+    ] {
+        assert!(control(malformed.as_bytes(), b"git").is_err());
+    }
+    let mut huge = b"Content-Type: git\r\nPragma: ".to_vec();
+    huge.resize(HEADER_BYTES, b'x');
+    huge.extend_from_slice(b"\r\n\r\n");
+    assert!(control(&huge, b"git").is_err());
+}

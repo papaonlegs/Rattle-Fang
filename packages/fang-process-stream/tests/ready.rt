@@ -1,0 +1,291 @@
+#![dialect(Rust)]
+
+//! A single bounded application worker feeds an independent readiness driver.
+//! The client fixture registers only fixed synthetic child commands.
+use fang::{ApplicationError, BinaryHeaders, BinaryProgress, BinaryReply, BinarySignal,
+    BinaryStream, BodyLimits, ReadyHttpConfig, RequestError, Response, Router, RouterBuilder,
+    ServerConfig, Status, StreamOptions, run_ready_http1};
+use fang_https_openssl::HttpsServer;
+use fang_process_stream::{ProcessOutput, ProcessStream, process_output};
+use rattle_process::{Command, Group, Stdio};
+use std::io::{self, Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const BUSY: ApplicationError = ApplicationError::ServiceUnavailable;
+const BROKEN: ApplicationError = ApplicationError::Internal;
+
+enum Head {
+    Stream(ProcessOutput, &'static [u8]),
+    Control(Vec<u8>),
+    Failed,
+}
+
+struct Permit {
+    pid: i32,
+    released: Arc<AtomicBool>,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let entry = format!("/proc/{}", self.pid);
+        assert!(std::fs::symlink_metadata(entry.as_str()).is_err());
+        assert!(!self.released.swap(true, Ordering::AcqRel));
+    }
+}
+
+struct Job {
+    mode: Vec<u8>,
+    signal: BinarySignal,
+    head: Arc<Mutex<Option<Head>>>,
+}
+
+// Deliberately only one pending or active application job in this fixture.
+struct State {
+    pending: Option<Job>,
+    active: Option<BinarySignal>,
+    stop: bool,
+}
+
+struct Worker {
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+struct Route {
+    head: Arc<Mutex<Option<Head>>>,
+    output: Option<ProcessOutput>,
+    media: &'static [u8],
+}
+
+impl BinaryStream for Route {
+    fn work_timeout(&self) -> Option<Duration> { Some(Duration::from_secs(12)) }
+
+    fn consume(&mut self, _: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        Err(ApplicationError::BadRequest)
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        let head = match self.head.try_lock() {
+            Ok(mut slot) => slot.take(),
+            // Only Job::publish competes for this slot. It always wakes
+            // the driver after installing the response.
+            Err(TryLockError::WouldBlock) => return Ok(BinaryReply::Pending),
+            Err(_) => return Err(BROKEN),
+        };
+        match head {
+            Some(Head::Stream(output, media)) => {
+                self.output = Some(output);
+                self.media = media;
+                Ok(BinaryReply::Stream(Status::Ok, StreamOptions {
+                    content_length: None, total_timeout: Some(Duration::from_secs(12)),
+                    idle_timeout: Some(Duration::from_secs(3)), cancel: None,
+                }))
+            }
+            Some(Head::Control(data)) => Ok(BinaryReply::Buffered(
+                Response::binary(Status::Ok, b"application/octet-stream", data)?)),
+            Some(Head::Failed) => Ok(BinaryReply::Buffered(
+                Response::new(Status::BadGateway, Vec::new()).ok_or(BROKEN)?)),
+            None => Ok(BinaryReply::Pending),
+        }
+    }
+
+    fn headers(&mut self, fields: &mut BinaryHeaders) -> Result<(), ApplicationError> {
+        fields.content_type(self.media).map_err(|_| BROKEN)?;
+        fields.add_header(b"Cache-Control", b"private, no-store").map_err(|_| BROKEN)
+    }
+
+    fn produce(&mut self, out: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        self.output.as_mut().ok_or(BROKEN)?.produce(out)
+    }
+}
+
+fn command(mode: &[u8]) -> Command {
+    if mode == b"git" {
+        let mut git = Command::new(b"/usr/bin/git");
+        git.env(b"GIT_CONFIG_NOSYSTEM", b"1").env(b"GIT_CONFIG_GLOBAL", b"/dev/null")
+            .arg(b"archive").arg(b"--format=tar").arg(b"HEAD");
+        git
+    } else if mode == b"tar" {
+        let mut tar = Command::new(b"/usr/bin/tar");
+        tar.arg(b"-cf").arg(b"-").arg(b"producer.py");
+        tar
+    } else {
+        let mut python = Command::new(b"/usr/bin/python3");
+        let child_mode: &[u8] = match mode {
+            b"control" | b"overflow" | b"reject" | b"abandon" => b"early",
+            b"nonzero" => b"partial",
+            b"capture-timeout" | b"preflight-timeout" | b"preflight-cancel" | b"capture-cancel" => b"silent",
+            b"oversized" => b"early",
+            _ => mode,
+        };
+        python.arg(b"-I").arg(b"producer.py").arg(child_mode);
+        python
+    }
+}
+
+impl Job {
+    fn publish(&self, head: Head) {
+        *self.head.lock().unwrap() = Some(head);
+        let _ = self.signal.notify();
+    }
+
+    fn execute(&self, root: &str, pid: &mut i32, released: Arc<AtomicBool>) -> Result<(), RequestError> {
+        let mode = self.mode.as_slice();
+        let seconds = if matches!(mode, b"silent" | b"wait" | b"preflight-timeout" | b"capture-timeout") {
+            1
+        } else { 10 };
+        let end = Instant::now().checked_add(Duration::from_secs(seconds)).ok_or("time")?;
+        let child = command(mode).cwd(root.as_bytes()).stdin(Stdio::Pipe)
+            .stdout(Stdio::Pipe).stderr(Stdio::Null).group(Group::NewGroup)
+            .spawn().map_err(|_| "spawn")?;
+        *pid = child.id();
+        let max = match mode {
+            b"long" | b"overflow" => 2,
+            b"control" | b"nonzero" | b"capture-timeout" | b"capture-cancel" => 3,
+            _ => 128 * 1024 * 1024,
+        };
+        let permit = Permit { pid: *pid, released };
+        let mut job = ProcessStream::new(child, permit, end, max)?;
+        if matches!(mode, b"capture-cancel" | b"preflight-cancel") {
+            println!("waiting {}", *pid);
+            io::stdout().flush().map_err(|_| "output")?;
+        }
+        if matches!(mode, b"control" | b"overflow" | b"nonzero" | b"capture-timeout"
+            | b"capture-cancel" | b"oversized") {
+            self.publish(Head::Control(job.capture_ready(&self.signal)?));
+            return Ok(());
+        }
+        let mut initial = Vec::new();
+        let mut expected = None;
+        if matches!(mode, b"short" | b"preflight-timeout" | b"preflight-cancel") {
+            job = job.with_chunk_bytes(2)?;
+            let mut prefix = [0; 2];
+            let n = job.read_ready(&self.signal, &mut prefix)?;
+            initial.extend_from_slice(&prefix[..n]);
+            expected = Some(5);
+        }
+        if mode == b"early" { expected = Some(4); }
+        if mode == b"partial" { expected = Some(3); }
+        let (output, producer) = process_output(self.signal.clone());
+        if mode == b"reject" {
+            drop(output);
+            assert!(job.pump(producer, initial, expected).is_err());
+            return Err("handoff rejected");
+        }
+        let media: &[u8] = if matches!(mode, b"tar" | b"git") {
+            b"application/x-tar"
+        } else { b"application/octet-stream" };
+        self.publish(Head::Stream(output, media));
+        if mode == b"abandon" {
+            drop(producer);
+            return Ok(());
+        }
+        // Once published, failures travel only through the output link.
+        let _ = job.pump(producer, initial, expected);
+        Ok(())
+    }
+}
+
+impl Worker {
+    fn submit(&self, mode: &[u8], signal: BinarySignal) -> Result<Route, ApplicationError> {
+        if !matches!(mode, b"git" | b"tar" | b"short" | b"empty" | b"partial" | b"silent"
+            | b"early" | b"long" | b"wait" | b"large" | b"cancel" | b"control" | b"nonzero"
+            | b"overflow" | b"reject" | b"abandon" | b"capture-timeout" | b"preflight-timeout"
+            | b"oversized" | b"capture-cancel" | b"preflight-cancel") {
+            return Err(ApplicationError::BadRequest);
+        }
+        let mut state = self.state.try_lock().map_err(|_| BUSY)?;
+        if state.active.is_some() || state.stop { return Err(BUSY); }
+        let head = Arc::new(Mutex::new(None));
+        state.active = Some(signal.clone());
+        state.pending = Some(Job { mode: mode.to_vec(), signal, head: head.clone() });
+        drop(state);
+        self.wake.notify_one();
+        Ok(Route { head, output: None, media: b"application/octet-stream" })
+    }
+
+    fn run(&self, root: &str) {
+        loop {
+            let mut state = self.state.lock().unwrap();
+            while state.pending.is_none() {
+                if state.stop { return; }
+                state = self.wake.wait(state).unwrap();
+            }
+            let job = state.pending.take().unwrap();
+            drop(state);
+            let mut pid = 0;
+            let released = Arc::new(AtomicBool::new(false));
+            if job.execute(root, &mut pid, released.clone()).is_err() { job.publish(Head::Failed); }
+            drop(job);
+            assert!(released.load(Ordering::Acquire));
+            self.state.lock().unwrap().active = None;
+            assert!(pid > 0);
+            println!("released {}", pid);
+            io::stdout().flush().unwrap();
+        }
+    }
+}
+
+fn routes(worker: Arc<Worker>) -> Router {
+    let mut router = RouterBuilder::new(&[]);
+    let limit = BodyLimits { bytes: 1, time: Duration::from_secs(5) };
+    for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+        let task = worker.clone();
+        router.add_pattern_with_binary(method, b"/download", limit, move |req, _, signal| {
+            task.submit(req.raw_query().unwrap_or(b""), signal)
+        }, &[]).unwrap();
+    }
+    router.add_pattern_with_context(b"GET", b"/health", |_, _| Response::text("ok"), &[]).unwrap();
+    router.add_pattern_with_context(b"POST", b"/cancel", move |_, _| {
+        let signal = worker.state.try_lock().map_err(|_| BUSY)?.active.clone().ok_or(BROKEN)?;
+        signal.cancel().map_err(|_| BROKEN)?;
+        Ok(Response::no_content())
+    }, &[]).unwrap();
+    router.build().unwrap()
+}
+
+fn serve(args: &[String], router: &Router, stop: &AtomicBool) -> io::Result<()> {
+    let config = ServerConfig::default();
+    let handshake = Duration::from_secs(3);
+    if args.len() == 2 {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        println!("{}", listener.local_addr()?.port());
+        io::stdout().flush()?;
+        let limits = ReadyHttpConfig { connections: 8, max_requests: 1,
+            handshake_timeout: handshake, completion: None };
+        return run_ready_http1(&listener, router, stop, &config, limits, |socket| Ok(socket));
+    }
+    let cert = std::fs::read(args[2].as_str())?;
+    let key = std::fs::read(args[3].as_str())?;
+    let server = HttpsServer::bind("127.0.0.1:0".parse().unwrap(), config, 8, handshake, &cert, &key)?;
+    println!("{}", server.local_addr()?.port());
+    io::stdout().flush()?;
+    server.run_ready(router, stop, None)
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let worker = Arc::new(Worker { state: Mutex::new(State {
+        pending: None, active: None, stop: false,
+    }), wake: Condvar::new() });
+    let router = routes(worker.clone());
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let controller = scope.spawn(|| {
+            let mut command = [0; 1];
+            let _ = io::stdin().read_exact(&mut command);
+            stop.store(true, Ordering::Release);
+        });
+        let app = scope.spawn(|| worker.run(&args[1]));
+        let result = serve(&args, &router, &stop);
+        worker.state.lock().unwrap().stop = true;
+        worker.wake.notify_one();
+        controller.join().unwrap();
+        app.join().unwrap();
+        result
+    })
+}

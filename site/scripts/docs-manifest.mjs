@@ -124,6 +124,8 @@ function benchmarksEntry(benchmarksStaged) {
         label: 'Benchmarks',
         items: [
           { label: 'Read the results', id: 'benchmarks' },
+          { label: 'Scale to 1,024 clients', id: 'benchmarks', anchor: 'extended-scaling-matrix' },
+          { label: 'Compare Fang revisions', id: 'benchmarks', anchor: 'controlled-core-comparison' },
           { label: 'Compare at a fixed rate', id: 'benchmarks', anchor: 'fixed-rate-matrix' },
           { label: 'Worker capacity', id: 'benchmarks', anchor: 'explicit-worker-capacity-evidence' },
           { label: 'Workload', id: 'benchmarks', anchor: 'workload' },

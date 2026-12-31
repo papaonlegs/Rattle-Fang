@@ -1,0 +1,33 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+DEPS = ["@fang//:fang", "@fang_auth//:fang_auth", "@rattle//library/std"]
+
+rattle_binary(
+    name = "request_input",
+    root = "lookup.rt",
+    srcs = ["lookup.rt"],
+    deps = DEPS,
+    const_eval = True,
+    o3 = True,
+    fallback = False,
+)
+
+rattle_binary(
+    name = "multipart_input",
+    root = "multipart.rt",
+    srcs = ["multipart.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    o3 = True,
+    fallback = False,
+)
+
+# The batch debugger observes sync_allocations::snapshot in this module.
+rattle_binary(
+    name = "sync_allocations",
+    root = "lookup.rt",
+    srcs = ["lookup.rt"],
+    deps = DEPS,
+    const_eval = True,
+    fuel = 0,
+    fallback = False,
+)

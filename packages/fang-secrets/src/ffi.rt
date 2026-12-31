@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+
+// Borrow both slices for this call only. Return zero on failure. The caller
+// owns and cleanses the entire output, including any prefix written on error.
+unsafe extern "C" {
+    pub safe fn fang_secret_read_private(path: &[u8], output: &mut [u8]) -> u32;
+}

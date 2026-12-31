@@ -1,0 +1,112 @@
+name: Optional package measurements
+on:
+  workflow_call:
+    inputs:
+      profiles:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      profiles:
+        type: string
+        description: JSON array of measurement profiles
+        default: '["json","quoted","allocations","workers","secrets","postgres","jobs","git","resilience","files","git-http","transport"]'
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(inputs.profiles) }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          submodules: ${{ (matrix.profile == 'git-http' || matrix.profile == 'git-cost') && 'recursive' || 'false' }}
+          fetch-depth: ${{ (matrix.profile == 'transport' || matrix.profile == 'git-cost' || matrix.profile == 'json-strings') && '0' || '1' }}
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+
+      - name: Confirm the Rattle toolchain
+        run: |
+          test "$RATTLE_COMMIT" = 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          test -d "$RATTLE_WORKSPACE"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+
+      - name: Restore standard library proofs from the existing seed
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+
+      - if: matrix.profile == 'git-http'
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Run matched local fixtures
+        env:
+          PROFILE: ${{ matrix.profile }}
+          OUT: ${{ runner.temp }}/measurements
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir "$OUT"
+          {
+            git log -1 --format='%H %T'
+            echo "$GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $RATTLE_COMMIT"
+            uname -a
+            lscpu
+            bazel --version
+            sha256sum "$(command -v rattle)"
+          } > "$OUT/inputs.txt"
+          case "$PROFILE" in
+            git|git-http|git-cost) bash benchmarks/optional/git.sh "$PROFILE"; exit 0 ;;
+            transport)
+              bash .github/package-suite/transport-measure.sh 4d66fbbd91c2432525e75173d8f07b8dca652f25 "$OUT" ;;
+            files)
+              source .github/package-suite/common.sh
+              cd packages/fang-files/linux
+              suite_build -c opt //:benchmark //:direct
+              bash check-imports.sh bazel-bin/benchmark.verdict.axioms
+              sha256sum bazel-bin/benchmark bazel-bin/direct > "$OUT/binary.sha256"
+              df -T "$RUNNER_TEMP" >> "$OUT/inputs.txt"
+              for size in 100 5120; do
+                timeout 55m python3 -I -B tests/paired.py --revision "$GITHUB_SHA" \
+                    --directory "$RUNNER_TEMP" --pairs 3 --size-mib "$size" >> "$OUT/samples.jsonl"
+              done ;;
+            resilience)
+              source .github/package-suite/common.sh
+              cd packages/fang-resilience
+              suite_test //:policy_test
+              cd example
+              suite_build //:resilience_example //:policy_overhead
+              timeout 50s python3 -I -B ../tests/peer.py ./bazel-bin/resilience_example
+              sha256sum bazel-bin/policy_overhead > "$OUT/binary.sha256"
+              timeout 60s ./bazel-bin/policy_overhead > "$OUT/summary.csv"
+              test -s "$OUT/summary.csv"
+              (cd "$OUT" && sha256sum summary.csv > samples.sha256)
+              exit 0 ;;
+            *) bash benchmarks/optional/run.sh "$PROFILE" ;;
+          esac
+          test -s "$OUT/samples.jsonl"
+          (cd "$OUT" && sha256sum samples.jsonl > samples.sha256)
+          if [[ $PROFILE == json ]]; then
+            python3 -IB benchmarks/json-page/replay.py "$OUT" "$GITHUB_SHA"
+          elif [[ $PROFILE == quoted ]]; then
+            python3 -IB benchmarks/json-page/replay_quoted.py "$OUT" "$GITHUB_SHA"
+          fi
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: measurements-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/measurements/
+          retention-days: 30
+          if-no-files-found: error

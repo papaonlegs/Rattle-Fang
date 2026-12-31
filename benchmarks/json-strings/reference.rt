@@ -1,0 +1,2 @@
+
+fn borrowed(_: &fang::JsonValue<'_>) -> usize { panic!("not in the reference revision") }

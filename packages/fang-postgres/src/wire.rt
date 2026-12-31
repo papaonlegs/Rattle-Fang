@@ -19,6 +19,11 @@ impl Type {
     fn oid(self) -> u32 {
         match self { Self::Bool => 16, Self::I32 => 23, Self::I64 => 20, Self::Text => 25, Self::Bytes => 17, Self::Uuid => 2950 }
     }
+
+    // Both text and varchar decode as Text.
+    pub(crate) fn describes(self, oid: u32) -> bool {
+        self.oid() == oid || (self == Self::Text && oid == 1043)
+    }
 }
 
 /// Values are transmitted separately from the SQL text in binary format. NULL has
@@ -165,15 +170,17 @@ pub(crate) fn statement(sql: &str, parameters: &[Parameter<'_>], name: &[u8], hi
     replace: bool) -> Result<Vec<u8>, Error> {
     validate(sql, parameters)?;
     let mut out = Vec::new();
-    if replace {
-        let mut close = vec![b'S'];
-        cstring(&mut close, name)?;
-        append_frame(&mut out, b'C', &close)?;
-    }
+    if replace { close_statement(&mut out, name)?; }
     if !hit { parse_statement(&mut out, sql, parameters, name)?; }
     bind_execute(&mut out, parameters, name)?;
     append_frame(&mut out, b'S', b"")?;
     Ok(out)
+}
+
+fn close_statement(out: &mut Vec<u8>, name: &[u8]) -> Result<(), Error> {
+    let mut close = vec![b'S'];
+    cstring(&mut close, name)?;
+    append_frame(out, b'C', &close)
 }
 
 fn parse_statement(out: &mut Vec<u8>, sql: &str, parameters: &[Parameter<'_>], name: &[u8]) -> Result<(), Error> {
@@ -202,9 +209,28 @@ fn bind_execute(out: &mut Vec<u8>, parameters: &[Parameter<'_>], name: &[u8]) ->
     append_frame(out, b'E', &execute)
 }
 
+// BEGIN and one statement before a single Sync. After an error in the first,
+// PostgreSQL skips the second.
+pub(crate) fn begin_statement(begin: &str, sql: &str, parameters: &[Parameter<'_>], name: &[u8], hit: bool,
+    replace: bool) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    parse_statement(&mut out, begin, &[], b"")?;
+    bind_execute(&mut out, &[], b"")?;
+    let rest = statement(sql, parameters, name, hit, replace)?;
+    if rest.len() > MAX_REQUEST_BYTES - out.len() { return Err(Error::Limit); }
+    out.extend_from_slice(&rest);
+    Ok(out)
+}
+
 pub const MAX_BATCH: usize = 100;
 
 pub(crate) fn batch(sql: &str, rows: &[&[Parameter<'_>]]) -> Result<Vec<u8>, Error> {
+    named_batch(sql, rows, b"", false)
+}
+
+// A named statement closes its name before Parse. Close succeeds for an
+// absent name, so the server state of a failed earlier batch does not matter.
+pub(crate) fn named_batch(sql: &str, rows: &[&[Parameter<'_>]], name: &[u8], hit: bool) -> Result<Vec<u8>, Error> {
     if rows.is_empty() || rows.len() > MAX_BATCH { return Err(Error::Limit); }
     let first = rows[0];
     validate(sql, first)?;
@@ -214,13 +240,16 @@ pub(crate) fn batch(sql: &str, rows: &[&[Parameter<'_>]]) -> Result<Vec<u8>, Err
         return Err(Error::InvalidInput);
     }
     let mut out = Vec::new();
-    parse_statement(&mut out, sql, first, b"")?;
+    if !hit {
+        if !name.is_empty() { close_statement(&mut out, name)?; }
+        parse_statement(&mut out, sql, first, name)?;
+    }
     for row in rows {
         if row.len() != first.len() { return Err(Error::InvalidInput); }
         for (param, original) in row.iter().zip(first.iter()) {
             if param.kind() != original.kind() { return Err(Error::InvalidInput); }
         }
-        bind_execute(&mut out, row, b"")?;
+        bind_execute(&mut out, row, name)?;
     }
     append_frame(&mut out, b'S', b"")?;
     Ok(out)
@@ -514,6 +543,19 @@ fn exact_extended_request() {
 }
 
 #[test]
+fn begin_and_statement_share_the_only_sync() {
+    let mut expected = request("BEGIN", &[]).unwrap();
+    expected.truncate(expected.len() - 5);
+    let params = &[Parameter::I32(1)];
+    for (hit, replace) in [(false, false), (true, false), (false, true)] {
+        let mut both = expected.clone();
+        both.extend_from_slice(&statement("SELECT $1", params, b"fang_A", hit, replace).unwrap());
+        assert_eq!(begin_statement("BEGIN", "SELECT $1", params, b"fang_A", hit, replace), Ok(both));
+    }
+    assert_eq!(begin_statement("BEGIN", "SELECT\0", &[], b"", false, false), Err(Error::InvalidInput));
+}
+
+#[test]
 fn binary_uuid_and_borrowed_fields_are_exact() {
     let id = *b"0123456789abcdef";
     assert_eq!(Parameter::Uuid(id).kind().oid(), 2950);
@@ -573,4 +615,20 @@ fn batch_rejects_mixed_signatures_and_oversize_input() {
     assert_eq!(batch("INSERT", &[row; MAX_BATCH + 1]), Err(Error::Limit));
     assert_eq!(batch("INSERT INTO t VALUES ($1)", &[row, &[Parameter::I64(1)]]), Err(Error::InvalidInput));
     assert_eq!(batch("INSERT INTO t VALUES ($1)", &[row, &[]]), Err(Error::InvalidInput));
+}
+
+#[test]
+fn named_batch_closes_and_parses_only_on_a_miss() {
+    let sql = "INSERT INTO t VALUES ($1)";
+    let rows: &[&[Parameter<'_>]] = &[&[Parameter::I32(1)], &[Parameter::I32(2)]];
+    let miss = named_batch(sql, rows, b"fang_a", false).unwrap();
+    let hit = named_batch(sql, rows, b"fang_a", true).unwrap();
+    let mut prefix = b"C\0\0\0\x0cSfang_a\0P\0\0\0\x2bfang_a\0INSERT INTO t VALUES ($1)\0\0\x01\0\0\0\x17".to_vec();
+    assert!(hit.starts_with(b"B\0\0\0\x1e\0fang_a\0"));
+    prefix.extend_from_slice(&hit);
+    assert_eq!(miss, prefix);
+    assert_eq!(batch(sql, rows), named_batch(sql, rows, b"", false));
+    assert!(batch(sql, rows).unwrap().starts_with(b"P\0\0\0\x25\0INSERT "));
+    // A hit still checks every row against the signature of the first.
+    assert_eq!(named_batch(sql, &[&[Parameter::I32(1)], &[Parameter::I64(2)]], b"fang_a", true), Err(Error::InvalidInput));
 }

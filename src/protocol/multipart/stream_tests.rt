@@ -1,0 +1,147 @@
+use super::{assemble, MultipartError, MultipartEvent, MultipartLimits, MultipartPart, MultipartStream,
+    MultipartStreamError, ONE_BYTE, OVERSIZED, PART_HEAD_LIMIT};
+
+// Only this equivalence test collects full parts. The sink owns any copies.
+fn collect(boundary: &[u8], blocks: &[&[u8]], limits: &MultipartLimits)
+    -> Result<Vec<MultipartPart>, MultipartError> {
+    let mut parser = MultipartStream::new(boundary, limits);
+    let mut parts = Vec::<MultipartPart>::new();
+    let mut open = false;
+    for &block in blocks {
+        let result = parser.push(block, &mut |event: MultipartEvent<'_>| {
+            match event {
+                MultipartEvent::Begin { name, filename, content_type, headers } => {
+                    assert!(!open && !headers.is_empty() && !headers.ends_with(b"\r\n\r\n"));
+                    open = true;
+                    parts.push(MultipartPart {
+                        name: name.to_vec(), filename: filename.map(|v| v.to_vec()),
+                        content_type: content_type.map(|v| v.to_vec()), data: Vec::new(),
+                    });
+                }
+                MultipartEvent::Data(bytes) => {
+                    assert!(open && !bytes.is_empty());
+                    parts.last_mut().unwrap().data.extend_from_slice(bytes);
+                }
+                MultipartEvent::End => {
+                    assert!(open);
+                    open = false;
+                }
+            }
+            Ok::<(), ()>(())
+        });
+        match result {
+            Ok(()) => (),
+            Err(MultipartStreamError::Input(error)) => return Err(error),
+            Err(MultipartStreamError::Sink(())) => panic!("infallible sink"),
+        }
+    }
+    parser.finish()?;
+    assert!(!open);
+    Ok(parts)
+}
+
+fn compare(boundary: &[u8], body: &[u8], blocks: &[&[u8]], limits: &MultipartLimits) {
+    match (assemble(boundary, body, limits), collect(boundary, blocks, limits)) {
+        (Ok(expected), Ok(actual)) => {
+            assert_eq!(expected.len(), actual.len());
+            for (a, b) in expected.iter().zip(actual.iter()) {
+                assert_eq!(a.name, b.name);
+                assert_eq!(a.filename, b.filename);
+                assert_eq!(a.content_type, b.content_type);
+                assert_eq!(a.data, b.data);
+            }
+        }
+        (Err(MultipartError::Malformed), Err(MultipartError::Malformed)) => (),
+        (Err(MultipartError::Limit), Err(MultipartError::Limit)) => (),
+        _ => panic!("multipart readers disagree"),
+    }
+}
+
+#[test]
+fn event_stream_matches_buffered_parts_across_splits_and_eof() {
+    let limits = MultipartLimits::default();
+    let body = b"--b-\r\nContent-Disposition: form-data; name=t\r\n\r\n\xff\x00\r\n--b\r\r\n--b_\r\n\r\n--b-\r\nContent-Disposition: form-data; name=t; filename=\"\"\r\nContent-Type: text/plain\r\n\r\n\r\n--b---\r\n";
+    for split in 0..=body.len() {
+        compare(b"b-", body, &[&body[..split], b"", &body[split..]], &limits);
+        compare(b"b-", &body[..split], &[&body[..split]], &limits);
+    }
+    let mut blocks = Vec::new();
+    for n in 0..body.len() { blocks.push(&body[n..n + 1]); }
+    compare(b"b-", body, &blocks, &limits);
+    compare(b"b-", b"--b---", &[b"--", b"b-", b"--"], &limits);
+    let mut parser = MultipartStream::new(b"b-", &limits);
+    let mut sink = |_: MultipartEvent<'_>| Err(());
+    parser.push(b"--b---", &mut sink).unwrap();
+    assert!(!parser.has_final_crlf());
+    parser.push(b"\r\n", &mut sink).unwrap();
+    assert!(parser.has_final_crlf());
+    parser.finish().unwrap();
+}
+
+#[test]
+fn event_stream_limits_match_the_inclusive_buffered_limits() {
+    let body = b"--b\r\nContent-Disposition: form-data; name=a\r\n\r\n12\r\n--b\r\nContent-Disposition: form-data; name=f; filename=x\r\n\r\n345\r\n--b--";
+    let exact = MultipartLimits { fields: 1, files: 1, field_bytes: 2, file_bytes: 3, total_bytes: 5 };
+    let budgets = [
+        MultipartLimits { fields: 0, ..exact },
+        MultipartLimits { files: 0, ..exact },
+        MultipartLimits { field_bytes: 1, ..exact },
+        MultipartLimits { file_bytes: 2, ..exact },
+        MultipartLimits { total_bytes: 4, ..exact },
+    ];
+    assert!(collect(b"b", &[body], &exact).is_ok());
+    for budget in &budgets {
+        assert!(matches!(collect(b"b", &[body], budget), Err(MultipartError::Limit)));
+        for split in 0..=body.len() {
+            compare(b"b", body, &[&body[..split], &body[split..]], budget);
+        }
+    }
+    for size in [PART_HEAD_LIMIT, PART_HEAD_LIMIT + 1] {
+        let mut head = b"--b\r\nContent-Disposition: form-data; name=a\r\nX-Note: ".to_vec();
+        head.resize(5 + size, b'a');
+        let tail = b"\r\n\r\n1\r\n--b--";
+        assert_eq!(collect(b"b", &[&head, &tail[..3], &tail[3..]], &ONE_BYTE).is_ok(), size == PART_HEAD_LIMIT);
+        head.extend_from_slice(tail);
+        compare(b"b", &head, &[&head], &ONE_BYTE);
+    }
+}
+
+#[test]
+fn excess_content_stops_delivery_before_the_delimiter_decides_error_precedence() {
+    let tails: &[&[u8]] = &[b"", b"\r\n--b-", b"\r\n--bx", b"\r\n--b--", b"\r\n--b--x", b"\r\n--b\r\n", b"\r\n--b\r\nX: y\r\n\r\n\r\n--b--"];
+    for &tail in tails {
+        let mut body = OVERSIZED.to_vec();
+        body.extend_from_slice(tail);
+        for split in 0..=body.len() {
+            compare(b"b", &body, &[&body[..split], &body[split..]], &ONE_BYTE);
+        }
+    }
+    let mut parser = MultipartStream::new(b"b", &ONE_BYTE);
+    let mut delivered = Vec::new();
+    parser.push(OVERSIZED, &mut |event: MultipartEvent<'_>| {
+        if let MultipartEvent::Data(bytes) = event { delivered.extend_from_slice(bytes); }
+        Ok::<(), ()>(())
+    }).unwrap();
+    assert_eq!(delivered.as_slice(), b"1");
+    let result = parser.push(b"ignored\r\n--b--", &mut |_: MultipartEvent<'_>| Err(()));
+    assert!(matches!(result, Err(MultipartStreamError::Input(MultipartError::Limit))));
+}
+
+#[test]
+fn rejected_event_cancels_the_stream_and_cannot_be_resumed() {
+    let body = b"--b\r\nContent-Disposition: form-data; name=a\r\n\r\n1\r\n--b--\r\n";
+    for reject in 1..=3 {
+        let mut parser = MultipartStream::new(b"b", &ONE_BYTE);
+        let mut calls = 0;
+        let result = parser.push(body, &mut |_: MultipartEvent<'_>| {
+            calls += 1;
+            if calls == reject { Err("cancelled") } else { Ok(()) }
+        });
+        assert!(matches!(result, Err(MultipartStreamError::Sink("cancelled"))));
+        assert_eq!(calls, reject);
+        let result = parser.push(body, &mut |_: MultipartEvent<'_>| Err(()));
+        assert!(matches!(result, Err(MultipartStreamError::Input(MultipartError::Malformed))));
+        assert!(!parser.has_final_crlf());
+        assert!(matches!(parser.finish(), Err(MultipartError::Malformed)));
+    }
+}

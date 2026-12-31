@@ -16,7 +16,7 @@ TEST = LIB + ".tests"
 PROGRAMS = ("protocol_test_harness", "backend_test", "peer_test")
 STD = {"core", "access", "alloc", "global", "heap", "os", "std"}
 SOURCE_FILES = {"src/" + name + ".rt" for name in
-                ("lib", "wire", "connection", "accounting", "protocol", "slots", "pool", "dml")}
+                ("lib", "wire", "connection", "accounting", "protocol", "slots", "pool", "dml", "transaction")}
 SIDE = (".below", ".layouts", ".records", ".cache")
 FORBIDDEN = {"--unproved", "--unproved-module", "--fallback", "--baseline",
              "--sliced", "--processor", "--feature", "--env", "--no-debug-assertions",

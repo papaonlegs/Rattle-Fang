@@ -1,6 +1,6 @@
 mod summary;
 
-use crate::json::{quote_into, DEPTH_LIMIT};
+use crate::json::{parse_integer, quote_into, JsonStringRef, DEPTH_LIMIT};
 use std::io::Write;
 use crate::json_bounds;
 #[cfg(test)]
@@ -71,17 +71,14 @@ impl<'a> JsonObject<'a> {
 
     /// Convert a required number without a fraction or exponent.
     pub fn integer(&self, name: &'static str) -> Result<i64, JsonRecordError> {
-        match self.document.field_i64(name) {
-            Ok(value) => value.ok_or(JsonRecordError::Missing(name)),
-            Err(JsonIntegerError::Lookup(error)) => Err(lookup_error(name, error)),
-            Err(JsonIntegerError::NotNumber | JsonIntegerError::NotInteger) => Err(JsonRecordError::WrongType(name)),
-            Err(JsonIntegerError::OutOfRange) => Err(JsonRecordError::OutOfRange(name)),
-        }
+        decode_integer(name, &self.required(name)?)
     }
 
     pub fn optional_integer(&self, name: &'static str) -> Result<Option<i64>, JsonRecordError> {
-        if self.optional(name)?.is_none() { return Ok(None); }
-        Ok(Some(self.integer(name)?))
+        match self.optional(name)? {
+            Some(value) => Ok(Some(decode_integer(name, &value)?)),
+            None => Ok(None),
+        }
     }
 
     /// Accept exactly `true` or `false`.
@@ -124,6 +121,14 @@ fn lookup_error(name: &'static str, error: JsonFieldError) -> JsonRecordError {
 
 fn decode_string(name: &'static str, value: &JsonText) -> Result<Vec<u8>, JsonRecordError> {
     value.decode_string().map_err(|_| JsonRecordError::WrongType(name))
+}
+
+fn decode_integer(name: &'static str, value: &JsonText) -> Result<i64, JsonRecordError> {
+    parse_integer(value.as_bytes()).map_err(|error| match error {
+        JsonIntegerError::Lookup(error) => lookup_error(name, error),
+        JsonIntegerError::NotNumber | JsonIntegerError::NotInteger => JsonRecordError::WrongType(name),
+        JsonIntegerError::OutOfRange => JsonRecordError::OutOfRange(name),
+    })
 }
 
 fn decode_boolean(name: &'static str, value: &JsonText) -> Result<bool, JsonRecordError> {
@@ -287,6 +292,7 @@ fn boolean_text(value: bool) -> &'static [u8] { if value { b"true" } else { b"fa
 enum Value<'a> {
     Raw(&'a [u8]),
     Text(&'a [u8]),
+    Checked(&'a JsonStringRef<'a>),
     Integer(i64),
     Number(f64),
 }
@@ -306,6 +312,7 @@ fn write_value(out: &mut Vec<u8>, limit: usize, first: bool, key: Option<&str>, 
     }
     match value {
         Value::Text(bytes) => quote_into(out, bytes, limit),
+        Value::Checked(text) => text.append(out, limit),
         Value::Raw(bytes) => put(out, limit, bytes),
         Value::Integer(n) => {
             let mut digits = [0u8; 20];
@@ -326,6 +333,22 @@ fn write_value(out: &mut Vec<u8>, limit: usize, first: bool, key: Option<&str>, 
     }
 }
 
+/// One owned JSON string including its quotes, encoded by Fang from raw
+/// UTF-8. Reuse across documents only when the value is unchanged. Bound
+/// the number and lifetime of retained values in the application.
+pub struct JsonQuoted {
+    encoded: Vec<u8>,
+}
+
+impl JsonQuoted {
+    /// Validate and escape once. The limit covers both quotes and every
+    /// expansion. There is no constructor from a caller-encoded fragment.
+    pub fn new(bytes: &[u8], limits: JsonLimits) -> Result<Self, JsonError> {
+        let encoded = crate::json::quote_json_string_with_limits(bytes, limits)?;
+        Ok(Self { encoded })
+    }
+}
+
 /// Single-buffer document builder. Use None for the root and array items,
 /// Some(name) for object members. Every fallible operation consumes the
 /// builder. Only a single complete root object or array can be published.
@@ -337,6 +360,35 @@ pub struct JsonBuffer {
 }
 
 impl JsonBuffer {
+    /// Encode a root array from a known number of rows. The callback
+    /// appends each row by index and returns the open root array. An
+    /// empty page needs only the two bytes guaranteed by JsonLimits.
+    pub fn write_array<F: FnMut(JsonBuffer, usize) -> Result<JsonBuffer, JsonError>>(
+        limits: JsonLimits, capacity: usize, rows: usize, mut append: F,
+    ) -> Result<Vec<u8>, JsonError> {
+        if rows == 0 { return Ok(b"[]".to_vec()); }
+        Self::write_rows(limits, capacity, rows, &mut append)
+    }
+
+    // The optimized page fixture inlined the row callback and reserved a
+    // 1.5 KiB stack frame before testing for zero rows. Pay that cost only
+    // once per nonempty page, keeping the callback inside the loop.
+    #[inline(never)]
+    fn write_rows<F: FnMut(JsonBuffer, usize) -> Result<JsonBuffer, JsonError>>(
+        limits: JsonLimits, capacity: usize, rows: usize, append: &mut F,
+    ) -> Result<Vec<u8>, JsonError> {
+        let mut page = Self::with_capacity(limits, capacity).array(None)?;
+        for index in 0..rows {
+            let before = page.out.len();
+            page = append(page, index)?;
+            if page.depth != 1 || page.closes[0] != b']' || page.out.len() <= before ||
+                page.limits.max_bytes() != limits.max_bytes() {
+                return Err(JsonError::Invalid);
+            }
+        }
+        page.end()?.finish()
+    }
+
     pub fn with_capacity(limits: JsonLimits, capacity: usize) -> Self {
         let out = Vec::with_capacity(capacity.min(limits.max_bytes()));
         Self { out, limits, closes: [0; DEPTH_LIMIT], depth: 0 }
@@ -386,6 +438,20 @@ impl JsonBuffer {
         Ok(self)
     }
 
+    /// Write a checked borrow without revalidating UTF-8 or allocating a
+    /// quoted copy. The destination still pays for every escape and closer.
+    pub fn string_ref(mut self, key: Option<&str>, text: &JsonStringRef<'_>) -> Result<Self, JsonError> {
+        self.value(key, Value::Checked(text), false)?;
+        Ok(self)
+    }
+
+    /// Copy a validated string. Field names are still escaped. The
+    /// destination's document budget includes every pending delimiter.
+    pub fn quoted(mut self, key: Option<&str>, value: &JsonQuoted) -> Result<Self, JsonError> {
+        self.value(key, Value::Raw(value.encoded.as_slice()), false)?;
+        Ok(self)
+    }
+
     pub fn integer(mut self, key: Option<&str>, n: i64) -> Result<Self, JsonError> {
         self.value(key, Value::Integer(n), false)?;
         Ok(self)
@@ -409,6 +475,80 @@ impl JsonBuffer {
     pub fn finish(self) -> Result<Vec<u8>, JsonError> {
         if self.depth != 0 || self.out.is_empty() { return Err(JsonError::Invalid); }
         Ok(self.out)
+    }
+}
+
+#[test]
+fn array_rows_preserve_the_root_and_bound() {
+    let tiny = JsonLimits::new(2).unwrap();
+    let bytes = JsonBuffer::write_array(tiny, 4096, 0, |_, _| Err(JsonError::Invalid)).unwrap();
+    assert_eq!(bytes.as_slice(), b"[]");
+    let limit = JsonLimits::new(5).unwrap();
+    let bytes = JsonBuffer::write_array(limit, 0, 2, |page, i| page.integer(None, i as i64)).unwrap();
+    assert_eq!(bytes.as_slice(), b"[0,1]");
+    assert!(matches!(JsonBuffer::write_array(limit, 0, 3, |page, _| page.integer(None, 0)),
+        Err(JsonError::TooLarge)));
+    assert!(matches!(JsonBuffer::write_array(limit, 0, 1, |page, _| Ok(page)), Err(JsonError::Invalid)));
+    assert!(matches!(JsonBuffer::write_array(limit, 0, 1, |page, _| page.object(None)), Err(JsonError::Invalid)));
+    assert!(matches!(JsonBuffer::write_array(limit, 0, 1, |_, _| {
+        JsonBuffer::with_capacity(JsonLimits::standard(), 0).array(None)?.integer(None, 12345)
+    }), Err(JsonError::Invalid)));
+}
+
+#[test]
+fn checked_borrow_charges_destination_and_preserves_input() {
+    let standard = JsonLimits::standard();
+    assert!(matches!(JsonStringRef::new(b"1234567\xff", standard), Err(JsonError::Invalid)));
+    assert!(matches!(JsonStringRef::new(b"\xff", JsonLimits::new(2).unwrap()), Err(JsonError::TooLarge)));
+    let text = JsonStringRef::new(b"1234567\xc3\xa9\0", standard).unwrap();
+    assert!(!text.is_plain_ascii());
+    let expected = b"[{\"a\\\"\":\"1234567\xc3\xa9\\u0000\"}]";
+    let exact = JsonLimits::new(expected.len()).unwrap();
+    let short = JsonLimits::new(expected.len() - 1).unwrap();
+    let page = JsonBuffer::with_capacity(exact, 0).array(None).unwrap().object(None).unwrap()
+        .string_ref(Some("a\""), &text).unwrap().end().unwrap().end().unwrap().finish().unwrap();
+    assert_eq!(page.as_slice(), expected);
+    assert!(matches!(JsonBuffer::with_capacity(short, 0).array(None).unwrap().object(None).unwrap()
+        .string_ref(Some("a\""), &text), Err(JsonError::TooLarge)));
+    let plain = JsonStringRef::new(b"abcdefgh", standard).unwrap();
+    assert!(plain.is_plain_ascii());
+    let small = JsonLimits::new(11).unwrap();
+    assert!(matches!(JsonBuffer::with_capacity(small, 0).array(None).unwrap()
+        .string_ref(None, &plain), Err(JsonError::TooLarge)));
+    assert!(matches!(JsonBuffer::with_capacity(standard, 0).object(None).unwrap()
+        .string_ref(None, &plain), Err(JsonError::Invalid)));
+}
+
+#[test]
+fn reusable_quoted_strings_respect_both_limits_and_container_shape() {
+    let standard = JsonLimits::standard();
+    assert!(matches!(JsonQuoted::new(b"\xff", standard), Err(JsonError::Invalid)));
+    let nul = JsonQuoted::new(b"\0", JsonLimits::new(8).unwrap()).unwrap();
+    assert!(matches!(JsonQuoted::new(b"\0", JsonLimits::new(7).unwrap()), Err(JsonError::TooLarge)));
+    let tight = JsonLimits::new(9).unwrap();
+    assert!(matches!(JsonBuffer::with_capacity(tight, 0).array(None).unwrap()
+        .quoted(None, &nul), Err(JsonError::TooLarge)));
+    let exact = JsonLimits::new(10).unwrap();
+    let bytes = JsonBuffer::with_capacity(exact, 0).array(None).unwrap()
+        .quoted(None, &nul).unwrap().end().unwrap().finish().unwrap();
+    assert_eq!(bytes.as_slice(), b"[\"\\u0000\"]");
+    let values: &[&[u8]] = &[b"", b"\xc3\xa9", b"x\"},\"role\":123", b"\x01\r\n\\", b"[]"];
+    for raw in values {
+        let prepared = JsonQuoted::new(raw, standard).unwrap();
+        let bytes = JsonBuffer::with_capacity(standard, 0).object(None).unwrap()
+            .quoted(Some("a\""), &prepared).unwrap().array(Some("b")).unwrap()
+            .quoted(None, &prepared).unwrap().end().unwrap().end().unwrap().finish().unwrap();
+        let ordinary = JsonBuffer::with_capacity(standard, 0).object(None).unwrap()
+            .string(Some("a\""), raw).unwrap().array(Some("b")).unwrap()
+            .string(None, raw).unwrap().end().unwrap().end().unwrap().finish().unwrap();
+        assert_eq!(bytes, ordinary);
+        let text = JsonStringRef::new(raw, standard).unwrap();
+        let borrowed = JsonBuffer::with_capacity(standard, 0).object(None).unwrap()
+            .string_ref(Some("a\""), &text).unwrap().array(Some("b")).unwrap()
+            .string_ref(None, &text).unwrap().end().unwrap().end().unwrap().finish().unwrap();
+        assert_eq!(borrowed, ordinary);
+        assert!(matches!(JsonBuffer::with_capacity(standard, 0).object(None).unwrap()
+            .quoted(None, &prepared), Err(JsonError::Invalid)));
     }
 }
 
@@ -447,6 +587,28 @@ fn record_fields_decode_to_owned_values() {
         assert!(none.optional_integer("x").unwrap().is_none());
         assert!(none.optional_boolean("x").unwrap().is_none());
     }
+}
+
+#[test]
+fn optional_integers_keep_the_errors_of_required_ones() {
+    let accepted: &[(&[u8], i64)] = &[(b"{\"x\":0}", 0), (b"{\"x\":-0}", 0), (b"{\"y\":[],\"\\u0078\": 7 }", 7),
+        (b"{\"x\":-9223372036854775808}", i64::MIN), (b"{\"x\":9223372036854775807}", i64::MAX)];
+    for &(text, expected) in accepted {
+        assert_eq!(object(text).optional_integer("x").unwrap(), Some(expected));
+        assert_eq!(object(text).integer("x").unwrap(), expected);
+    }
+    for text in [b"{\"x\":1.0}".as_slice(), b"{\"x\":1e3}", b"{\"x\":99999999999999999999.5}", b"{\"x\":\"1\"}",
+        b"{\"x\":true}", b"{\"x\":[1]}"] {
+        assert!(matches!(object(text).optional_integer("x"), Err(JsonRecordError::WrongType("x"))));
+        assert!(matches!(object(text).integer("x"), Err(JsonRecordError::WrongType("x"))));
+    }
+    for text in [b"{\"x\":9223372036854775808}".as_slice(), b"{\"x\":-9223372036854775809}"] {
+        assert!(matches!(object(text).optional_integer("x"), Err(JsonRecordError::OutOfRange("x"))));
+    }
+    for text in [b"{\"x\":null,\"x\":1}".as_slice(), b"{\"x\":1,\"x\":null}", b"{\"x\":\"a\",\"\\u0078\":1}"] {
+        assert!(matches!(object(text).optional_integer("x"), Err(JsonRecordError::Duplicate("x"))));
+    }
+    assert!(matches!(object(b"[]").optional_integer("x"), Err(JsonRecordError::NotObject)));
 }
 
 #[test]
@@ -637,4 +799,59 @@ fn single_buffer_matches_legacy_and_discards_large_storage() {
         .object("b", JsonWriter::new()).unwrap().finish();
     assert_eq!(actual, expected);
     assert!(JsonText::parse(&actual).is_ok());
+}
+
+#[cfg(test)]
+fn mcp_content(limits: JsonLimits, text: &[u8]) -> Result<Vec<u8>, JsonError> {
+    JsonBuffer::with_capacity(limits, 0).object(None)?
+        .string(Some("jsonrpc"), b"2.0")?.integer(Some("id"), i64::MIN)?
+        .object(Some("result"))?.array(Some("content"))?.object(None)?
+        .string(Some("type"), b"text")?.string(Some("text"), text)?
+        .end()?.end()?.end()?.end()?.finish()
+}
+
+#[test]
+fn nested_rpc_writers_reserve_every_closer_after_escaping() {
+    let text = "λ🌍\0\n\"\\".as_bytes();
+    let expected = r#"{"jsonrpc":"2.0","id":-9223372036854775808,"result":{"content":[{"type":"text","text":"λ🌍\u0000\u000a\"\\"}]}}"#.as_bytes();
+    let exact = JsonLimits::new(expected.len()).unwrap();
+    let short = JsonLimits::new(expected.len() - 1).unwrap();
+    let actual = mcp_content(exact, text).unwrap();
+    assert_eq!(actual.as_slice(), expected);
+    assert!(matches!(mcp_content(short, text), Err(JsonError::TooLarge)));
+    assert!(matches!(mcp_content(exact, b"\xc0\x80"), Err(JsonError::Invalid)));
+    let tree = JsonTree::parse_with_limits(&actual, exact).unwrap();
+    let content = tree.root().field("result").unwrap().field("content").unwrap().items().unwrap();
+    assert_eq!(content[0].field("text").unwrap().string().unwrap().as_slice(), text);
+
+    let item = JsonWriter::new().string("type", b"text").unwrap().string("text", text).unwrap();
+    let items = JsonArray::new().object(item).unwrap();
+    let result = JsonWriter::new().array("content", items).unwrap();
+    let nested = JsonWriter::with_limits(exact).string("jsonrpc", b"2.0").unwrap()
+        .integer("id", i64::MIN).unwrap().object("result", result).unwrap().finish();
+    assert_eq!(nested.as_slice(), expected);
+}
+
+#[test]
+fn nested_actions_writers_preserve_dynamic_names_and_empty_objects() {
+    let expected = br#"{"id":9223372036854775807,"attempt":1,"owner":"owner","name":"demo","branch":"main","oid":"abc","label":"","env":{"X\"Y\u0009":"\\path"},"secrets":{}}"#;
+    let limits = JsonLimits::new(expected.len()).unwrap();
+    let env = JsonWriter::new().string("X\"Y\t", b"\\path").unwrap();
+    let nested = JsonWriter::with_limits(limits).integer("id", i64::MAX).unwrap()
+        .integer("attempt", 1).unwrap().string("owner", b"owner").unwrap()
+        .string("name", b"demo").unwrap().string("branch", b"main").unwrap()
+        .string("oid", b"abc").unwrap().string("label", b"").unwrap()
+        .object("env", env).unwrap().object("secrets", JsonWriter::new()).unwrap().finish();
+    assert_eq!(nested.as_slice(), expected);
+    let buffered = JsonBuffer::with_capacity(limits, expected.len()).object(None).unwrap()
+        .integer(Some("id"), i64::MAX).unwrap().integer(Some("attempt"), 1).unwrap()
+        .string(Some("owner"), b"owner").unwrap().string(Some("name"), b"demo").unwrap()
+        .string(Some("branch"), b"main").unwrap().string(Some("oid"), b"abc").unwrap()
+        .string(Some("label"), b"").unwrap().object(Some("env")).unwrap()
+        .string(Some("X\"Y\t"), b"\\path").unwrap().end().unwrap()
+        .object(Some("secrets")).unwrap().end().unwrap().end().unwrap().finish().unwrap();
+    assert_eq!(buffered.as_slice(), expected);
+    let tree = JsonTree::parse_with_limits(&buffered, limits).unwrap();
+    let value = tree.root().field("env").unwrap().field("X\"Y\t").unwrap();
+    assert_eq!(value.string().unwrap().as_slice(), b"\\path");
 }

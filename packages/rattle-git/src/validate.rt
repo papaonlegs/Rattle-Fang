@@ -1,0 +1,51 @@
+use crate::Error;
+use std::fs;
+
+const MAX_NAME_BYTES: usize = 1024;
+pub(crate) const MAX_PATH_BYTES: usize = 4095;
+
+pub(crate) fn oid(value: &str, width: usize) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == width && bytes.iter().all(|c| c.is_ascii_hexdigit())
+        && bytes.iter().any(|c| *c != b'0')
+}
+
+pub(crate) fn name(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_NAME_BYTES || value == "HEAD" || value == "@"
+        || value.starts_with("-") || value.ends_with(".") || value.contains("..")
+        || value.contains("@{") {
+        return false;
+    }
+    for byte in value.as_bytes() {
+        if *byte <= 32 || *byte == 127 || b":~^?*[\\".contains(byte) { return false; }
+    }
+    for part in value.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") { return false; }
+    }
+    true
+}
+
+pub(crate) fn path(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_PATH_BYTES || value.as_bytes().contains(&0) { return false; }
+    for part in value.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false; }
+    }
+    true
+}
+
+// Inspect every existing component. This does not hold a descriptor across
+// spawn and requires a trusted owner to exclude concurrent replacements.
+pub(crate) fn directory(value: &str) -> Result<(), Error> {
+    let relative = value.strip_prefix("/").ok_or(Error::InvalidInput)?;
+    if value.len() > MAX_PATH_BYTES || !path(relative)
+        || value.as_bytes().iter().any(|c| *c < 32 || *c == 127) {
+        return Err(Error::InvalidInput);
+    }
+    for end in 1..=value.len() {
+        if end == value.len() || value.as_bytes()[end] == b'/' {
+            let item = fs::symlink_metadata(&value[..end]).map_err(|_| Error::Io)?;
+            if item.is_symlink() || !item.is_dir() { return Err(Error::InvalidInput); }
+        }
+    }
+    Ok(())
+}

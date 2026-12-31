@@ -1,0 +1,14 @@
+#![dialect(Rust)]
+
+// Borrowed slices do not escape. The native adapter checks all lengths before
+// loading inputs. Successful calls initialize the entire output and tag.
+unsafe extern "C" {
+    pub safe fn fang_aead_encrypt(
+        key: &[u8], nonce: &[u8], aad: &[u8], plain: &[u8],
+        ciphertext: &mut [u8], tag: &mut [u8],
+    ) -> bool;
+    pub safe fn fang_aead_decrypt(
+        key: &[u8], nonce: &[u8], aad: &[u8], ciphertext: &[u8],
+        tag: &[u8], plain: &mut [u8],
+    ) -> bool;
+}

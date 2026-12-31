@@ -1,0 +1,35 @@
+#![dialect(Rust)]
+
+mod kernels;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static MARKERS: AtomicUsize = AtomicUsize::new(0);
+
+// The calibrated GDB counter opens and closes its window on this symbol.
+#[inline(never)]
+fn snapshot() {
+    MARKERS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args[1] == "calibrate" {
+        snapshot();
+        let mut data = Vec::<u8>::with_capacity(257);
+        let zeros = vec![0u8; 4096];
+        data.reserve_exact(513);
+        snapshot();
+        assert_eq!(data.capacity(), 513);
+        assert_eq!(zeros.len(), 4096);
+    } else {
+        let make = kernels::kernel(args[1].as_bytes());
+        let timestamps = kernels::timestamps(args[2].parse::<usize>().unwrap());
+        let rounds = args[3].parse::<usize>().unwrap();
+        assert!(rounds == 4 || rounds == 8);
+        kernels::exercise(make, timestamps.as_slice(), 1);
+        snapshot();
+        kernels::exercise(make, timestamps.as_slice(), rounds);
+        snapshot();
+    }
+    assert_eq!(MARKERS.load(Ordering::Relaxed), 2);
+}

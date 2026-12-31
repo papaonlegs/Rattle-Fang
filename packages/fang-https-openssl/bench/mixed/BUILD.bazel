@@ -1,0 +1,38 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+DEPS = ["@fang//:fang", "@rattle//library/std"]
+COMMON = ["ordinary.rt", "routes.rt", "runner.rt"]
+
+# The fixed-pool control has no dependency on the instrumented consumer.
+rattle_binary(
+    name = "control",
+    root = "control.rt",
+    srcs = ["control.rt", "ordinary.rt"],
+    deps = DEPS,
+    fallback = False,
+    o3 = True,
+    tags = ["manual"],
+)
+
+rattle_binary(
+    name = "tcp",
+    root = "tcp.rt",
+    srcs = ["tcp.rt"] + COMMON,
+    deps = DEPS,
+    fallback = False,
+    o3 = True,
+    tags = ["manual"],
+)
+
+rattle_binary(
+    name = "tls",
+    root = "tls.rt",
+    srcs = ["tls.rt"] + COMMON,
+    deps = DEPS + ["//:fang_https_openssl"],
+    cc_deps = [],
+    axioms = ["fang_https_openssl::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+    o3 = True,
+    tags = ["manual"],
+)

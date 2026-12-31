@@ -1,0 +1,43 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+SQLITE_AXIOMS = [
+    "fang_sqlite::ffi::fang_sqlite_open",
+    "fang_sqlite::ffi::fang_sqlite_close",
+    "fang_sqlite::ffi::fang_sqlite_bind",
+    "fang_sqlite::ffi::fang_sqlite_cell",
+    "fang_sqlite::ffi::fang_sqlite_columns",
+    "fang_sqlite::ffi::fang_sqlite_copy",
+    "fang_sqlite::ffi::fang_sqlite_finish",
+    "fang_sqlite::ffi::fang_sqlite_prepare",
+    "fang_sqlite::ffi::fang_sqlite_step",
+    "fang_sqlite::ffi::fang_sqlite_tx",
+]
+
+DEPS = [
+    "@fang_jobs//:fang_jobs",
+    "@fang_jobs_sqlite//:fang_jobs_sqlite",
+    "@fang_sqlite//:fang_sqlite",
+    "@rattle//library/std",
+]
+
+rattle_binary(
+    name = "reports",
+    root = "reports.rt",
+    srcs = ["reports.rt", "eligibility.rt", "platforms.rt"],
+    deps = DEPS,
+    cc_deps = [],
+    axioms = SQLITE_AXIOMS,
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+rattle_binary(
+    name = "queue_benchmark",
+    root = "benchmark.rt",
+    srcs = ["benchmark.rt", "eligibility.rt"],
+    deps = DEPS,
+    cc_deps = [],
+    axioms = SQLITE_AXIOMS,
+    foreign_stack = 524288,
+    fallback = False,
+)

@@ -60,7 +60,7 @@ fn main() -> io::Result<()> {
     let address_bytes = std::env::var_bytes(b"FANG_RESILIENCE_ADDR").expect("fixture address");
     let address: SocketAddr = std::str::from_utf8(&address_bytes).unwrap().parse().unwrap();
     let mut breaker = Config::bulkhead(2);
-    breaker.circuit = Some(CircuitConfig { failure_threshold: 2, open_ms: 1000, probe_window_ms: 2000, probe_concurrency: 1, probe_successes: 1 });
+    breaker.circuit = Some(CircuitConfig { failure_threshold: 2, open_ms: 1000, probe_window_ms: 8000, probe_concurrency: 1, probe_successes: 1 });
     let mut retries = Config::bulkhead(1);
     retries.retry = retry_config();
     let policies = PolicySet::new(&[breaker, retries, retries, Config::bulkhead(1)]).unwrap();
@@ -68,6 +68,10 @@ fn main() -> io::Result<()> {
 
     // Independent downstream closes after receiving two actual read requests.
     let circuit = policies.endpoint(0).unwrap();
+    let mut previous = circuit.operation(15000, Safety::NeverReplay).unwrap();
+    let prior = previous.try_start().unwrap();
+    let mut held = open(address, &prior, seconds)?;
+    send_byte(&mut held, &prior, b'S', seconds)?;
     for _ in 0..2 {
         let mut op = circuit.operation(5000, Safety::NeverReplay).unwrap();
         let permit = op.try_start().unwrap();
@@ -77,14 +81,49 @@ fn main() -> io::Result<()> {
         assert_eq!(op.attempts(), 1);
     }
     assert_eq!(circuit.snapshot().circuit, CircuitState::Open);
-    let mut probe = circuit.operation(5000, Safety::NeverReplay).unwrap();
+    let mut probe = circuit.operation(15000, Safety::NeverReplay).unwrap();
     assert!(matches!(probe.try_start(), Err(Error::CircuitOpen)));
     thread::sleep(Duration::from_millis(1100));
-    let permit = probe.try_start().unwrap();
-    assert_eq!(circuit.snapshot().circuit, CircuitState::HalfOpen);
-    assert_eq!(exchange(address, &permit, b'H', seconds)?, b'K');
-    assert_eq!(permit.finish(Health::Success, Replay::Permanent, 0), Decision::Finished);
+    // Let a distinct thread hold the only recovery probe across real I/O.
+    // The delayed success belongs to the old generation. It may release
+    // capacity but must neither close the circuit nor grant a second probe.
+    let probing = AtomicBool::new(false);
+    let recover = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let task = scope.spawn(|| -> io::Result<()> {
+            let permit = probe.try_start().unwrap();
+            let mut socket = open(address, &permit, seconds)?;
+            send_byte(&mut socket, &permit, b'P', seconds)?;
+            probing.store(true, Ordering::Release);
+            wait_flag(&recover)?;
+            send_byte(&mut socket, &permit, b'G', seconds)?;
+            assert_eq!(read_byte(&mut socket, &permit, seconds)?, b'K');
+            drop(socket);
+            assert_eq!(permit.finish(Health::Success, Replay::Permanent, 0), Decision::Finished);
+            Ok(())
+        });
+        wait_flag(&probing)?;
+        assert_eq!(circuit.snapshot().in_flight, 2);
+        send_byte(&mut held, &prior, b'G', seconds)?;
+        assert_eq!(read_byte(&mut held, &prior, seconds)?, b'K');
+        drop(held);
+        assert_eq!(prior.finish(Health::Success, Replay::Permanent, 0), Decision::Finished);
+        let snapshot = circuit.snapshot();
+        assert_eq!(snapshot.circuit, CircuitState::HalfOpen);
+        assert_eq!(snapshot.in_flight, 1);
+        assert_eq!(snapshot.metrics.stale, 1);
+        let mut contender = circuit.operation(5000, Safety::NeverReplay).unwrap();
+        assert!(matches!(contender.try_start(), Err(Error::CircuitOpen)));
+        assert_eq!(contender.attempts(), 0);
+        recover.store(true, Ordering::Release);
+        task.join().unwrap()
+    })?;
     assert_eq!(circuit.snapshot().circuit, CircuitState::Closed);
+    let recovered = circuit.snapshot().metrics;
+    assert_eq!(recovered.attempts, 4);
+    assert_eq!(recovered.circuit_rejected, 2);
+    assert_eq!(recovered.opened, 1);
+    assert_eq!(recovered.recovered, 1);
 
     // Real downstream stall produces a local read timeout. Only a declared
     // read-only idempotent operation can request retry after ambiguous transport.
@@ -143,6 +182,7 @@ fn main() -> io::Result<()> {
             wait_flag(&proceed)?;
             send_byte(&mut socket, &permit, b'G', seconds)?;
             assert_eq!(read_byte(&mut socket, &permit, seconds)?, b'K');
+            drop(socket);
             assert_eq!(permit.finish(Health::Success, Replay::Permanent, 0), Decision::Finished);
             Ok(())
         });
@@ -155,13 +195,19 @@ fn main() -> io::Result<()> {
         assert_eq!(bulkhead.snapshot().in_flight, 0);
         Ok(())
     })?;
-    // A logical operation that expires before admission produces no ninth
-    // request. The independent peer verifies the exact eight wire requests.
+    // A logical operation that expires before admission produces no tenth
+    // request. The independent peer verifies the exact nine wire requests.
     let mut expired = bulkhead.operation(1, Safety::NeverReplay).unwrap();
     thread::sleep(Duration::from_millis(5));
     assert!(matches!(expired.try_start(), Err(Error::Deadline)));
     assert_eq!(expired.attempts(), 0);
     assert_eq!(bulkhead.snapshot().in_flight, 0);
+    let mut total = 0u64;
+    policies.visit_metrics(|_, sample| {
+        assert_eq!(sample.in_flight, 0);
+        total += sample.metrics.attempts;
+    });
+    assert_eq!(total, 9);
     println!("resilience peer verified");
     Ok(())
 }

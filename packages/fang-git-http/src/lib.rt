@@ -1,0 +1,233 @@
+#![dialect(Rust)]
+
+//! Synchronous and readiness-driven Git Smart HTTP with application-owned authorization and storage.
+mod backend;
+mod cgi;
+mod staging;
+pub mod ready;
+
+use fang::{App, ApplicationError, BodyLimits, BodyReader, Request, RequestError, Response, Routes, Status};
+use std::io;
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::time::Duration;
+
+/// Maximum negotiation request and buffered advertisement or status response.
+pub const CONTROL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TRANSFER: usize = 1_099_511_627_776;
+
+#[derive(Clone, Copy)]
+pub enum Access { Read, Write }
+
+/// A denied operation never invokes Git. Unauthorized adds a Basic challenge.
+pub enum Denial { Unauthorized, Forbidden, NotFound, Unavailable }
+
+fn denied(reason: Denial) -> Status {
+    match reason {
+        Denial::Unauthorized => Status::Unauthorized,
+        Denial::Forbidden => Status::Forbidden,
+        Denial::NotFound => Status::NotFound,
+        Denial::Unavailable => Status::ServiceUnavailable,
+    }
+}
+
+/// Map logical names to a stable, server-owned bare repository basename.
+/// authorize returns a stable, non-secret actor identifier, never the credential.
+pub trait Repositories: Send + Sync {
+    fn resolve(&self, owner: &str, project: &str) -> Result<String, Denial>;
+    fn authorize(&self, request: &Request, repository: &str, access: Access) -> Result<String, Denial>;
+
+    /// A valid receive-pack result can include per-ref rejections. Reporting is
+    /// best effort. A failure here cannot change the response already earned.
+    fn post_push(&self, repository: &str, actor: &str, report: &[u8]) -> Result<(), RequestError>;
+}
+
+/// Per mount. The body and Git execution each have their own timeout.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub max_active: usize,
+    pub max_push_bytes: usize,
+    pub max_download_bytes: usize,
+    pub timeout: Duration,
+}
+
+impl Limits {
+    fn valid(&self) -> bool {
+        self.max_active > 0 && self.max_active <= 64
+            && self.max_push_bytes > 0 && self.max_push_bytes <= MAX_TRANSFER
+            && self.max_download_bytes > 0 && self.max_download_bytes <= MAX_TRANSFER
+            && !self.timeout.is_zero() && self.timeout <= Duration::from_secs(86400)
+    }
+}
+
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+}
+
+struct Server<R> {
+    repositories: R,
+    root: String,
+    limits: Limits,
+    active: Arc<AtomicUsize>,
+}
+
+struct Grant { repository: String, actor: String }
+
+#[derive(Clone, Copy)]
+enum Operation { Discover(Access), Fetch, Push, Archive }
+
+impl Operation {
+    fn access(self) -> Access {
+        match self {
+            Self::Discover(access) => access,
+            Self::Fetch | Self::Archive => Access::Read,
+            Self::Push => Access::Write,
+        }
+    }
+
+    fn media_type(self) -> &'static [u8] {
+        match self {
+            Self::Discover(Access::Read) => b"application/x-git-upload-pack-advertisement",
+            Self::Discover(Access::Write) => b"application/x-git-receive-pack-advertisement",
+            Self::Fetch => b"application/x-git-upload-pack-result",
+            Self::Push => b"application/x-git-receive-pack-result",
+            Self::Archive => b"application/zip",
+        }
+    }
+}
+
+fn name(raw: &[u8]) -> Result<&str, Status> {
+    if raw.is_empty() || raw.len() > 128 || !raw[0].is_ascii_alphanumeric()
+        || !raw.iter().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+        || raw.iter().enumerate().any(|(i, b)| *b == b'.' && raw.get(i + 1) == Some(&b'.')) {
+        return Err(Status::NotFound);
+    }
+    std::str::from_utf8(raw).map_err(|_| Status::NotFound)
+}
+
+fn project(raw: &[u8]) -> Result<&str, Status> {
+    if !raw.ends_with(b".git") { return Err(Status::NotFound); }
+    name(&raw[..raw.len() - 4])
+}
+
+fn protocol(req: &Request) -> Result<Option<&[u8]>, Status> {
+    match req.unique_header(b"Git-Protocol") {
+        Ok(None) => Ok(None),
+        Ok(Some(value)) if matches!(value, b"version=0" | b"version=1" | b"version=2") => Ok(Some(value)),
+        _ => Err(Status::BadRequest),
+    }
+}
+
+type Reply = Result<Response, ApplicationError>;
+
+fn private(result: Result<Response, Status>) -> Reply {
+    private_with(result, b"Basic realm=\"Git\"")
+}
+
+fn private_with(result: Result<Response, Status>, challenge_value: &[u8]) -> Reply {
+    let mut response = match result {
+        Ok(response) => response,
+        Err(status) => {
+            let challenge = matches!(&status, Status::Unauthorized);
+            let mut error = Response::binary(status, b"text/plain", b"Git request failed\n".to_vec())?;
+            if challenge {
+                error.add_header(b"WWW-Authenticate", challenge_value)
+                    .map_err(|_| ApplicationError::Internal)?;
+            }
+            error
+        }
+    };
+    response.add_header(b"Cache-Control", b"private, no-store").map_err(|_| ApplicationError::Internal)?;
+    Ok(response)
+}
+
+impl<R: Repositories> Server<R> {
+    fn grant(&self, req: &Request, access: Access) -> Result<Grant, Status> {
+        let owner = name(req.param(b"owner").ok_or(Status::NotFound)?)?;
+        let logical = project(req.param(b"project").ok_or(Status::NotFound)?)?;
+        let repository = self.repositories.resolve(owner, logical).map_err(denied)?;
+        project(repository.as_bytes()).map_err(|_| Status::ServiceUnavailable)?;
+        let actor = self.repositories.authorize(req, &repository, access).map_err(denied)?;
+        name(actor.as_bytes()).map_err(|_| Status::ServiceUnavailable)?;
+        Ok(Grant { repository, actor })
+    }
+
+    fn exchange(&self, req: &Request, operation: Operation, reader: Option<&mut BodyReader>)
+        -> Result<Response, Status> {
+        if req.interruption().is_some() { return Err(Status::ServiceUnavailable); }
+        let grant = self.grant(req, operation.access())?;
+        let version = protocol(req)?;
+        if let Some(coding) = req.unique_header(b"Content-Encoding").map_err(|_| Status::UnsupportedMediaType)? {
+            if !coding.eq_ignore_ascii_case(b"identity") { return Err(Status::UnsupportedMediaType); }
+        }
+        let old = self.active.fetch_add(1, Ordering::AcqRel);
+        let slot = Slot(self.active.clone());
+        if old >= self.limits.max_active { return Err(Status::ServiceUnavailable); }
+
+        let input = match reader {
+            None => {
+                if !req.body().is_empty() { return Err(Status::BadRequest); }
+                staging::Input::empty()
+            }
+            Some(body) => {
+                if req.raw_query().is_some() { return Err(Status::BadRequest); }
+                let (expected, max): (&[u8], usize) = match operation {
+                    Operation::Fetch => (b"application/x-git-upload-pack-request", CONTROL_BYTES),
+                    Operation::Push => (b"application/x-git-receive-pack-request", self.limits.max_push_bytes),
+                    _ => return Err(Status::BadRequest),
+                };
+                if !matches!(req.unique_header(b"Content-Type"), Ok(Some(value)) if value.eq_ignore_ascii_case(expected)) {
+                    return Err(Status::UnsupportedMediaType);
+                }
+                let input = staging::read(req, body, &self.root, max)?;
+                // Both the mapping and the credential may have changed during upload.
+                let current = self.grant(req, operation.access())?;
+                if current.repository != grant.repository || current.actor != grant.actor {
+                    return Err(Status::Forbidden);
+                }
+                input
+            }
+        };
+        backend::execute(self, req, &grant, operation, version, input, slot)
+    }
+}
+
+/// Install discovery and both RPCs atomically at /:owner/:project.git.
+/// root is an absolute, private, stable directory controlled by the service.
+pub fn mount<R: Repositories + 'static>(app: &mut App, root: &str, repositories: R, limits: Limits)
+    -> io::Result<()> {
+    if !limits.valid() || !staging::private_root(root) { return Err(io::ErrorKind::InvalidInput.into()); }
+    let server = Arc::new(Server {
+        repositories, root: root.to_string(), limits, active: Arc::new(AtomicUsize::new(0)),
+    });
+    let mut routes = Routes::new();
+    let discovery = server.clone();
+    routes.get(b"/:owner/:project/info/refs", move |req, _| {
+        let access = match req.raw_query() {
+            Some(b"service=git-upload-pack") => Access::Read,
+            Some(b"service=git-receive-pack") => Access::Write,
+            _ => return private(Err(Status::NotFound)),
+        };
+        private(discovery.exchange(req, Operation::Discover(access), None))
+    })?;
+    let fetch = server.clone();
+    let negotiation = BodyLimits { bytes: CONTROL_BYTES, time: limits.timeout };
+    routes.route_with_reader(b"POST", b"/:owner/:project/git-upload-pack", negotiation, move |req, _, body| {
+        private(fetch.exchange(req, Operation::Fetch, Some(body)))
+    })?;
+    let push = BodyLimits { bytes: limits.max_push_bytes, time: limits.timeout };
+    routes.route_with_reader(b"POST", b"/:owner/:project/git-receive-pack", push, move |req, _, body| {
+        private(server.exchange(req, Operation::Push, Some(body)))
+    })?;
+    app.mount(b"", &[], routes)
+}
+
+#[test]
+fn repository_components_cannot_change_directory_or_command() {
+    assert_eq!(project(b"demo-2.git").ok(), Some("demo-2"));
+    for invalid in ["", "demo", ".git", "../r.git", "-r.git", "a..b.git", "x%2fy.git", "x\0.git"] {
+        assert!(project(invalid.as_bytes()).is_err());
+    }
+    assert!(name(&[b'x'; 129]).is_err());
+}

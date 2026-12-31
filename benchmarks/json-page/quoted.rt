@@ -1,0 +1,125 @@
+// Separate entry point appended only to the generated JsonQuoted profile.
+use fang::JsonQuoted;
+
+struct QuotedRow {
+    id: JsonQuoted,
+    host: JsonQuoted,
+    name: JsonQuoted,
+    version: JsonQuoted,
+    tag: JsonQuoted,
+    data: JsonQuoted,
+    label: JsonQuoted,
+}
+
+// One owned quote per field per row, even when two values happen to be equal.
+fn prepare_page(fixture: &Fixture, rows: usize, limits: JsonLimits) -> Result<Vec<QuotedRow>, JsonError> {
+    let mut page = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let fields = fixture.fields(row);
+        page.push(QuotedRow {
+            id: JsonQuoted::new(fields[0], limits)?,
+            host: JsonQuoted::new(fields[1], limits)?,
+            name: JsonQuoted::new(fields[2], limits)?,
+            version: JsonQuoted::new(fields[3], limits)?,
+            tag: JsonQuoted::new(fields[4], limits)?,
+            data: JsonQuoted::new(fields[5], limits)?,
+            label: JsonQuoted::new(fields[6], limits)?,
+        });
+    }
+    Ok(page)
+}
+
+fn quoted_buffer(prepared: &[QuotedRow], limits: JsonLimits) -> Result<Vec<u8>, JsonError> {
+    let mut out = JsonBuffer::with_capacity(limits, reserve(prepared.len(), false)).array(None)?;
+    for (row, fields) in prepared.iter().enumerate() {
+        out = out.object(None)?.quoted(Some("id"), &fields.id)?
+            .integer(Some("idx"), index(row))?.object(Some("host"))?
+            .quoted(Some("id"), &fields.host)?.quoted(Some("name"), &fields.name)?.end()?
+            .integer(Some("timestamp"), i64::MAX)?.quoted(Some("version"), &fields.version)?
+            .quoted(Some("tag"), &fields.tag)?.object(Some("data"))?
+            .quoted(Some("data"), &fields.data)?.quoted(Some("content_encryption_key"), &fields.label)?
+            .end()?.end()?;
+    }
+    out.end()?.finish()
+}
+
+fn write_page(fixture: &Fixture, rows: usize, limits: JsonLimits, arm: &[u8], retained: &[QuotedRow])
+    -> Result<Vec<u8>, JsonError> {
+    match arm {
+        b"buffer" => buffer(fixture, rows, limits, false),
+        b"reuse" => {
+            assert_eq!(retained.len(), rows);
+            quoted_buffer(retained, limits)
+        }
+        b"prepare" => {
+            let temporary = prepare_page(fixture, rows, limits)?;
+            let bytes = quoted_buffer(&temporary, limits)?;
+            drop(temporary);
+            Ok(bytes)
+        }
+        _ => Err(JsonError::Invalid),
+    }
+}
+
+fn verify_quoted() {
+    let limits = JsonLimits::new(MAX_DOCUMENT_BYTES).unwrap();
+    assert!(matches!(JsonQuoted::new(b"\xff", limits), Err(JsonError::Invalid)));
+    for escaped in [false, true] {
+        for rows in [1, 100] {
+            let fixture = Fixture::new(escaped, rows);
+            let expected = nested(&fixture, rows, limits).unwrap();
+            let exact = JsonLimits::new(expected.len()).unwrap();
+            let short = JsonLimits::new(expected.len() - 1).unwrap();
+            // The retained values were prepared against a larger limit.
+            let page = prepare_page(&fixture, rows, limits).unwrap();
+            let arms: &[&[u8]] = &[b"buffer", b"reuse", b"prepare"];
+            for &arm in arms {
+                assert_eq!(write_page(&fixture, rows, limits, arm, &page).unwrap(), expected);
+                assert_eq!(write_page(&fixture, rows, exact, arm, &page).unwrap(), expected);
+                assert!(matches!(write_page(&fixture, rows, short, arm, &page), Err(JsonError::TooLarge)));
+            }
+        }
+    }
+}
+
+#[test]
+fn quoted_page_output_bounds() { verify_quoted(); }
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let kind = args.next_bytes().unwrap();
+    if kind == b"verify" {
+        assert!(args.next_bytes().is_none());
+        verify_quoted();
+        println!("VERIFIED");
+        return Ok(());
+    }
+    let emit = kind == b"emit";
+    let profile = if emit { args.next_bytes().unwrap() } else { kind };
+    assert!(profile == b"page-plain" || profile == b"page-escaped");
+    let arm = args.next_bytes().unwrap();
+    let rows = parse_size(&args.next_bytes().unwrap());
+    assert!(rows > 0);
+    if !emit { assert_eq!(args.next_bytes().unwrap(), b"512"); }
+    assert!(args.next_bytes().is_none());
+
+    let fixture = Fixture::new(profile == b"page-escaped", rows);
+    let limits = JsonLimits::new(MAX_DOCUMENT_BYTES).unwrap();
+    let expected = nested(&fixture, rows, limits).unwrap();
+    let retained = if arm == b"reuse" { prepare_page(&fixture, rows, limits).unwrap() }
+        else { Vec::new() };
+    if emit {
+        let bytes = write_page(&fixture, rows, limits, &arm, &retained).unwrap();
+        assert_eq!(bytes, expected);
+        println!("{}", std::str::from_utf8(&bytes).unwrap());
+        println!("{} {}", bytes.len(), bytes.capacity());
+        return Ok(());
+    }
+    measure(512, || {
+        let bytes = write_page(&fixture, rows, limits, &arm, &retained).unwrap();
+        assert_eq!(bytes, expected);
+        bytes.len()
+    });
+    Ok(())
+}

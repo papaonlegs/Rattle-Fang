@@ -4,8 +4,9 @@
 //! execution stay in fang_postgres; all crypto and TLS use the OpenSSL adapter.
 
 mod scram;
+pub mod readiness;
 
-use fang_postgres::{Error, Session, SessionPool, Transport};
+use fang_postgres::{Error, Session, SessionLease, SessionPool, Transport};
 use fang_tls_openssl::{cleanse, TlsStream};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -81,6 +82,7 @@ impl Transport for SecureTransport {
 
 pub type Connection = Session<SecureTransport>;
 pub type Pool = SessionPool<SecureTransport>;
+pub type Lease<'a> = SessionLease<'a, SecureTransport>;
 
 /// Owned connection configuration; intentionally not Debug. The caller supplies
 /// a specific address, expected certificate identity and trusted CA file.

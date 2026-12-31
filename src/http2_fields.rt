@@ -371,10 +371,12 @@ fn response_fields(reason: &[u8], headers: Vec<(Vec<u8>, Vec<u8>)>, body_len: us
 /// never writes HTTP/1 status lines, and frames the returned block as HTTP/2.
 pub(super) fn response(draft: Response, method: &[u8], body_limit: usize, peer_limit: Option<u32>) -> Result<EncodedResponse, Error> {
     if body_limit == 0 || body_limit > BODY_LIMIT { return Err(Error::Limit); }
+    let selected_length = draft.selected_length();
     let Some((reason, headers, body, trailers)) = draft.into_http2_parts() else { return Err(Error::Unsupported); };
     if body.len() > body_limit { return Err(Error::Limit); }
     let is_head = method == b"HEAD";
-    let fields = response_fields(reason, headers, body.len(), !trailers.is_empty(), peer_limit)?;
+    let length = if is_head { selected_length.unwrap_or(body.len()) } else { body.len() };
+    let fields = response_fields(reason, headers, length, !trailers.is_empty(), peer_limit)?;
     let field_block = hpack::encode(&fields).map_err(|_| Error::Limit)?;
     let trailers_allowed = !is_head && !matches!(&reason[..3], b"204" | b"205" | b"304");
     let trailers = if trailers.is_empty() { None } else { Some(encode_trailers(trailers, peer_limit, trailers_allowed)?) };
@@ -564,6 +566,17 @@ fn buffered_response_maps_status_headers_body_and_head() {
     assert!(matches!(encode_trailers(vec![field(b"x", b"y")], None, output.allows_trailers()), Err(Error::Unsupported)));
     assert_eq!(fields.len(), 1);
     assert_eq!(fields[0].value, b"204");
+}
+
+#[test]
+fn selected_head_length_is_metadata_only() {
+    let mut draft = Response::text("").unwrap();
+    draft.head_length(42).unwrap();
+    let output = response(draft.copy_draft(), b"HEAD", BODY_LIMIT, None).unwrap();
+    assert_eq!(decoded_response(&output.field_block)[1].value, b"42");
+    assert!(output.body.is_empty());
+    let ordinary = response(draft, b"GET", BODY_LIMIT, None).unwrap();
+    assert_eq!(decoded_response(&ordinary.field_block)[1].value, b"0");
 }
 
 #[test]

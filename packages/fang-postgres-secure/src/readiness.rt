@@ -1,0 +1,324 @@
+//! Opt-in, read-only catalogue observation on one checked-out secure session.
+
+use crate::{Lease, Pool};
+use fang_postgres::{Error, Field, QueryResult, TransactionStatus};
+use std::str;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const MAX_NAME_BYTES: usize = 63;
+const MAX_TIMEOUT_SECS: u64 = 60;
+
+// All identifiers supplied by the caller are compared locally, not interpolated.
+// Qualify the catalogue, functions, types and equality operators independently
+// of search_path. A direct-login restriction rejects *all* direct memberships.
+const OBSERVE: &str = "SELECT pg_catalog.pg_backend_pid() AS backend_pid, pg_catalog.current_database()::pg_catalog.text AS database_name, session_user::pg_catalog.text AS session_role, current_user::pg_catalog.text AS effective_role, o.rolname::pg_catalog.text AS database_owner, (r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication AND NOT r.rolbypassrls AND r.oid OPERATOR(pg_catalog.<>) d.datdba AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member OPERATOR(pg_catalog.=) r.oid)) AS role_ok, EXISTS (SELECT 1 FROM pg_catalog.pg_stat_ssl s WHERE s.pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid() AND s.ssl) AS tls FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles o ON o.oid OPERATOR(pg_catalog.=) d.datdba JOIN pg_catalog.pg_roles r ON r.rolname OPERATOR(pg_catalog.=) current_user WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()";
+
+/// Requirement for server-side TLS evidence about the observed backend.
+/// Neither option changes mandatory client-side certificate verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsEvidence {
+    Required,
+    NotRequired,
+}
+
+/// Borrowed exact database, login and effective role names (1–63 UTF-8 bytes).
+/// No normalization. The optional direct-login policy also checks the database
+/// owner and excludes elevated role attributes and role memberships.
+pub struct Expectations<'a> {
+    database: &'a str,
+    session_role: &'a str,
+    effective_role: &'a str,
+    tls: TlsEvidence,
+    dedicated_owner: Option<&'a str>,
+}
+
+impl<'a> Expectations<'a> {
+    pub fn new(database: &'a str, session_role: &'a str, effective_role: &'a str, tls: TlsEvidence)
+        -> Result<Self, ProbeError> {
+        if !valid_name(database.as_bytes()) || !valid_name(session_role.as_bytes())
+            || !valid_name(effective_role.as_bytes()) {
+            return Err(ProbeError::InvalidExpectation);
+        }
+        Ok(Self { database, session_role, effective_role, tls, dedicated_owner: None })
+    }
+
+    /// Require a direct login with an independently named database owner.
+    /// This does not inspect arbitrary object grants, schemas or ACLs.
+    pub fn with_dedicated_login(mut self, owner: &'a str) -> Result<Self, ProbeError> {
+        if !valid_name(owner.as_bytes()) || self.session_role != self.effective_role
+            || owner == self.effective_role {
+            return Err(ProbeError::InvalidExpectation);
+        }
+        self.dedicated_owner = Some(owner);
+        Ok(self)
+    }
+}
+
+/// A sanitized refusal category. No SQL, credentials, received identities,
+/// SQLSTATE or arbitrary database bytes are retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeError {
+    InvalidExpectation,
+    InvalidTimeout,
+    Cancelled,
+    Clock,
+    Timeout,
+    Checkout,
+    Query,
+    NonIdle,
+    MalformedResult,
+    DatabaseMismatch,
+    SessionRoleMismatch,
+    EffectiveRoleMismatch,
+    RoleRestriction,
+    TlsEvidenceUnavailable,
+}
+
+/// Observation of one backend, not a certificate for other/future sessions.
+/// Exchanges count driver query attempts on that same session during the
+/// check. For `probe`, elapsed includes checkout, catalogue observation and
+/// lease retirement. For `verify_lease` it covers the observation only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub backend_pid: i32,
+    pub tls_observed: bool,
+    pub exchanges: u64,
+    pub elapsed: Duration,
+}
+
+fn valid_name(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.len() <= MAX_NAME_BYTES && !bytes.contains(&0)
+        && str::from_utf8(bytes).is_ok()
+}
+
+struct Budget {
+    start: Instant,
+    timeout: Duration,
+}
+
+impl Budget {
+    fn new(timeout: Duration) -> Result<Self, ProbeError> {
+        if timeout == Duration::ZERO || timeout > Duration::from_secs(MAX_TIMEOUT_SECS) {
+            return Err(ProbeError::InvalidTimeout);
+        }
+        let start = Instant::try_now().map_err(|_| ProbeError::Clock)?;
+        Ok(Self { start, timeout })
+    }
+
+    fn elapsed(&self, cancelled: &AtomicBool) -> Result<Duration, ProbeError> {
+        if cancelled.load(Ordering::Acquire) { return Err(ProbeError::Cancelled); }
+        let now = Instant::try_now().map_err(|_| ProbeError::Clock)?;
+        let elapsed = now.checked_duration_since(self.start).ok_or(ProbeError::Clock)?;
+        if elapsed >= self.timeout { return Err(ProbeError::Timeout); }
+        Ok(elapsed)
+    }
+
+    fn remaining(&self, cancelled: &AtomicBool) -> Result<Duration, ProbeError> {
+        Ok(self.timeout - self.elapsed(cancelled)?)
+    }
+}
+
+fn idle(status: Option<TransactionStatus>) -> Result<(), ProbeError> {
+    if status != Some(TransactionStatus::Idle) { return Err(ProbeError::NonIdle); }
+    Ok(())
+}
+
+fn observe(result: &QueryResult, expected: &Expectations<'_>) -> Result<(i32, bool), ProbeError> {
+    let columns: [(&[u8], u32); 7] = [
+        (b"backend_pid", 23), (b"database_name", 25), (b"session_role", 25),
+        (b"effective_role", 25), (b"database_owner", 25), (b"role_ok", 16), (b"tls", 16),
+    ];
+    if result.command.as_slice() != b"SELECT 1" || result.columns.len() != columns.len()
+        || result.rows.len() != 1 || result.rows[0].len() != columns.len() {
+        return Err(ProbeError::MalformedResult);
+    }
+    for i in 0..columns.len() {
+        let (name, oid) = columns[i];
+        if result.columns[i].name.as_slice() != name || result.columns[i].oid != oid {
+            return Err(ProbeError::MalformedResult);
+        }
+    }
+    let row = &result.rows[0];
+    let Field::I32(pid) = &row[0] else { return Err(ProbeError::MalformedResult); };
+    let Field::Text(database) = &row[1] else { return Err(ProbeError::MalformedResult); };
+    let Field::Text(session_role) = &row[2] else { return Err(ProbeError::MalformedResult); };
+    let Field::Text(effective_role) = &row[3] else { return Err(ProbeError::MalformedResult); };
+    let Field::Text(owner) = &row[4] else { return Err(ProbeError::MalformedResult); };
+    let Field::Bool(role_ok) = &row[5] else { return Err(ProbeError::MalformedResult); };
+    let Field::Bool(tls) = &row[6] else { return Err(ProbeError::MalformedResult); };
+    if *pid <= 0 || !valid_name(database.as_slice()) || !valid_name(session_role.as_slice())
+        || !valid_name(effective_role.as_slice()) || !valid_name(owner.as_slice()) {
+        return Err(ProbeError::MalformedResult);
+    }
+    if database.as_slice() != expected.database.as_bytes() { return Err(ProbeError::DatabaseMismatch); }
+    if session_role.as_slice() != expected.session_role.as_bytes() { return Err(ProbeError::SessionRoleMismatch); }
+    if effective_role.as_slice() != expected.effective_role.as_bytes() { return Err(ProbeError::EffectiveRoleMismatch); }
+    if let Some(expected_owner) = expected.dedicated_owner {
+        if !*role_ok || owner.as_slice() != expected_owner.as_bytes() {
+            return Err(ProbeError::RoleRestriction);
+        }
+    }
+    if expected.tls == TlsEvidence::Required && !*tls { return Err(ProbeError::TlsEvidenceUnavailable); }
+    Ok((*pid, *tls))
+}
+
+// One observation on the exact idle backend. The caller decides what happens
+// to the lease and takes the final reading of the budget.
+fn examine(lease: &mut Lease<'_>, expected: &Expectations<'_>, budget: &Budget, cancelled: &AtomicBool)
+    -> Result<(i32, bool, u64), ProbeError> {
+    idle(lease.transaction_status())?;
+    let before = lease.stats().ok_or(ProbeError::NonIdle)?.exchanges;
+    let query = lease.query_with_timeout(OBSERVE, &[], budget.remaining(cancelled)?);
+    budget.remaining(cancelled)?;
+    let result = query.map_err(|error| {
+        if error == Error::Timeout { ProbeError::Timeout } else { ProbeError::Query }
+    })?;
+    idle(lease.transaction_status())?;
+    let (backend_pid, tls_observed) = observe(&result, expected)?;
+    let after = lease.stats().ok_or(ProbeError::NonIdle)?.exchanges;
+    let exchanges = after.checked_sub(before).ok_or(ProbeError::MalformedResult)?;
+    if exchanges != 1 { return Err(ProbeError::MalformedResult); }
+    Ok((backend_pid, tls_observed, exchanges))
+}
+
+/// Check one secure pool checkout within a single monotonic budget (1 ns–60 s).
+/// Cancellation is observed at phase boundaries; it cannot interrupt a
+/// blocking checkout, TLS startup or query. The original deadline still bounds
+/// those operations. Retire the lease on every exit, without reset SQL or retry.
+/// The caller decides whether to serve traffic after observing this result.
+pub fn probe(pool: &Pool, expected: &Expectations<'_>, timeout: Duration, cancelled: &AtomicBool)
+    -> Result<Report, ProbeError> {
+    let budget = Budget::new(timeout)?;
+    let checkout = pool.checkout(budget.remaining(cancelled)?);
+    budget.remaining(cancelled)?;
+    let mut lease = checkout.map_err(|error| {
+        if error == Error::Timeout { ProbeError::Timeout } else { ProbeError::Checkout }
+    })?;
+    let (backend_pid, tls_observed, exchanges) = examine(&mut lease, expected, &budget, cancelled)?;
+
+    // Explicit release could issue DISCARD ALL on another operation timeout.
+    // Drop closes the transport and refunds the charged slot without SQL.
+    drop(lease);
+    let elapsed = budget.elapsed(cancelled)?;
+    Ok(Report { backend_pid, tls_observed, exchanges, elapsed })
+}
+
+/// Check the session that the caller already holds, with the same observation
+/// as `probe`, and return the same lease with its report. The budget (1 ns–60 s)
+/// starts with this call. Every error drops the lease, which closes its session
+/// and frees the slot. No other checkout, retry or reset takes place.
+///
+/// The observation is not a controlled read. The lease can no longer start a
+/// scoped transaction, and its release resets the session.
+pub fn verify_lease<'a>(mut lease: Lease<'a>, expected: &Expectations<'_>, timeout: Duration,
+    cancelled: &AtomicBool) -> Result<(Lease<'a>, Report), ProbeError> {
+    let budget = Budget::new(timeout)?;
+    let (backend_pid, tls_observed, exchanges) = examine(&mut lease, expected, &budget, cancelled)?;
+    let elapsed = budget.elapsed(cancelled)?;
+    Ok((lease, Report { backend_pid, tls_observed, exchanges, elapsed }))
+}
+
+#[cfg(test)]
+fn example_row() -> QueryResult {
+    use fang_postgres::Column;
+    QueryResult {
+        columns: vec![
+            Column { name: b"backend_pid".to_vec(), oid: 23 },
+            Column { name: b"database_name".to_vec(), oid: 25 },
+            Column { name: b"session_role".to_vec(), oid: 25 },
+            Column { name: b"effective_role".to_vec(), oid: 25 },
+            Column { name: b"database_owner".to_vec(), oid: 25 },
+            Column { name: b"role_ok".to_vec(), oid: 16 },
+            Column { name: b"tls".to_vec(), oid: 16 },
+        ],
+        rows: vec![vec![Field::I32(42), Field::Text(b"app".to_vec()), Field::Text(b"worker".to_vec()),
+            Field::Text(b"worker".to_vec()), Field::Text(b"owner".to_vec()), Field::Bool(true), Field::Bool(true)]],
+        command: b"SELECT 1".to_vec(),
+    }
+}
+
+#[test]
+fn readiness_validates_exact_identity_and_policy() {
+    let strict = Expectations::new("app", "worker", "worker", TlsEvidence::Required).unwrap()
+        .with_dedicated_login("owner").unwrap();
+    let general = Expectations::new("app", "worker", "worker", TlsEvidence::NotRequired).unwrap();
+    assert_eq!(observe(&example_row(), &strict), Ok((42, true)));
+
+    let mut row = example_row();
+    row.rows[0][1] = Field::Text(b"other".to_vec());
+    assert_eq!(observe(&row, &strict), Err(ProbeError::DatabaseMismatch));
+    row.rows[0][1] = Field::Text(b"app".to_vec());
+    row.rows[0][2] = Field::Text(b"other".to_vec());
+    assert_eq!(observe(&row, &strict), Err(ProbeError::SessionRoleMismatch));
+    row.rows[0][2] = Field::Text(b"worker".to_vec());
+    row.rows[0][3] = Field::Text(b"other".to_vec());
+    assert_eq!(observe(&row, &strict), Err(ProbeError::EffectiveRoleMismatch));
+    row.rows[0][3] = Field::Text(b"worker".to_vec());
+    row.rows[0][4] = Field::Text(b"other".to_vec());
+    assert_eq!(observe(&row, &strict), Err(ProbeError::RoleRestriction));
+    row.rows[0][4] = Field::Text(b"owner".to_vec());
+    row.rows[0][5] = Field::Bool(false);
+    assert_eq!(observe(&row, &strict), Err(ProbeError::RoleRestriction));
+    assert_eq!(observe(&row, &general), Ok((42, true)));
+    row.rows[0][5] = Field::Bool(true);
+    row.rows[0][6] = Field::Bool(false);
+    assert_eq!(observe(&row, &strict), Err(ProbeError::TlsEvidenceUnavailable));
+    assert_eq!(observe(&row, &general), Ok((42, false)));
+}
+
+#[test]
+fn readiness_rejects_malformed_results_and_non_idle() {
+    let expected = Expectations::new("app", "worker", "worker", TlsEvidence::Required).unwrap();
+    let mut result = example_row();
+    result.command = b"SELECT 2".to_vec();
+    assert_eq!(observe(&result, &expected), Err(ProbeError::MalformedResult));
+    result.command = b"SELECT 1".to_vec();
+    result.rows.push(Vec::new());
+    assert_eq!(observe(&result, &expected), Err(ProbeError::MalformedResult));
+    result.rows.pop();
+    result.rows[0].push(Field::Null);
+    assert_eq!(observe(&result, &expected), Err(ProbeError::MalformedResult));
+    result.rows[0].pop();
+    for i in 0..7 {
+        let mut bad = example_row();
+        bad.columns[i].name = b"wrong".to_vec();
+        assert_eq!(observe(&bad, &expected), Err(ProbeError::MalformedResult));
+        let mut bad = example_row();
+        bad.columns[i].oid = 0;
+        assert_eq!(observe(&bad, &expected), Err(ProbeError::MalformedResult));
+        let mut bad = example_row();
+        bad.rows[0][i] = Field::Null;
+        assert_eq!(observe(&bad, &expected), Err(ProbeError::MalformedResult));
+    }
+    for pid in [0, -1] {
+        let mut bad = example_row();
+        bad.rows[0][0] = Field::I32(pid);
+        assert_eq!(observe(&bad, &expected), Err(ProbeError::MalformedResult));
+    }
+    let mut bad = example_row();
+    bad.rows[0][1] = Field::Text(vec![b'x'; 64]);
+    assert_eq!(observe(&bad, &expected), Err(ProbeError::MalformedResult));
+    assert_eq!(idle(Some(TransactionStatus::Idle)), Ok(()));
+    assert_eq!(idle(Some(TransactionStatus::InTransaction)), Err(ProbeError::NonIdle));
+    assert_eq!(idle(Some(TransactionStatus::Failed)), Err(ProbeError::NonIdle));
+    assert_eq!(idle(None), Err(ProbeError::NonIdle));
+}
+
+#[test]
+fn readiness_bounds_expected_names_timeout_and_cancellation() {
+    assert!(Expectations::new("", "worker", "worker", TlsEvidence::Required).is_err());
+    assert!(Expectations::new("app", "worker\0", "worker", TlsEvidence::Required).is_err());
+    assert!(!valid_name(&vec![b'a'; 64]));
+    assert!(valid_name(&vec![b'a'; 63]));
+    assert!(!valid_name(&[0xff]));
+    assert!(Expectations::new("app", "worker", "other", TlsEvidence::Required).unwrap()
+        .with_dedicated_login("owner").is_err());
+    assert!(Expectations::new("app", "worker", "worker", TlsEvidence::Required).unwrap()
+        .with_dedicated_login("worker").is_err());
+    assert!(Budget::new(Duration::ZERO).is_err());
+    assert!(Budget::new(Duration::from_secs(61)).is_err());
+    let cancelled = AtomicBool::new(true);
+    let budget = Budget::new(Duration::from_secs(1)).unwrap_or_else(|_| panic!("clock"));
+    assert_eq!(budget.remaining(&cancelled), Err(ProbeError::Cancelled));
+}
