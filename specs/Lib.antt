@@ -1,3 +1,4 @@
+pub mod Budget
 pub mod ContextSlots
 pub mod Cors
 pub mod Framing
@@ -21,6 +22,7 @@ from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from Rattle.core.specs.Text.Str use SameButCase
+pub use Rattle.fang.specs.Budget as budget
 pub use Rattle.fang.specs.ContextSlots as context_slots
 pub use Rattle.fang.specs.Cors as cors
 pub use Rattle.fang.specs.Framing as framing

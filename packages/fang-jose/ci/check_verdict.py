@@ -2089,6 +2089,7 @@ PROOF_SHORTCUTS = ("--only", "--trial", "--no-callees", "--records", "--mir")
 FANG_SOURCE_PATHS = [
     "src/app.rt",
     "src/body_budget.rt",
+    "src/body_budget/ledger.rt",
     "src/body_reader.rt",
     "src/buffered_body.rt",
     "src/buffered_transport_tests.rt",
@@ -3055,11 +3056,11 @@ def verify(value, provider, target, ledger, head):
         # proof/spec inventory, without claiming its whole runtime proved.
         fang_owner, fang_root = external_root("fang", "fang")
         fang_specs = tuple(fang_root + "specs/" + name for name in
-                           ("ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
+                           ("Budget.antt", "ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
                             "InputErrors.antt", "Lib.antt", "Mime.antt", "RecordErrors.antt", "TextInput.antt",
                             "TrustedProxies.antt", "Whitespace.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
-                            ("ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
+                            ("Budget.antt", "ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
                              "InputErrors.antt", "Invariants.antt", "Lib.antt", "Mime.antt", "TextInput.antt",
                              "TrustedProxies.antt", "Whitespace.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS

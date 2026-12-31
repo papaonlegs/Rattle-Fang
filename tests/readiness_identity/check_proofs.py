@@ -77,9 +77,14 @@ CRASH_LINE = LINE_PREFIX + (
 # Keep the exact root test names in sorted order. Update the independent
 # count in shard_gate.py when adding or removing a native test.
 NATIVE_NAMES = (
+    "fang::a_declared_body_meets_its_limit_before_the_budget",
     "fang::a_full_send_buffer_does_not_change_the_response",
     "fang::body_budget::a_growing_reservation_doubles_up_to_the_body_limit",
+    "fang::body_budget::a_reservation_takes_exactly_what_is_left_and_a_refusal_takes_nothing",
+    "fang::body_budget::a_step_never_passes_the_limit_or_the_largest_number",
+    "fang::body_budget::every_short_history_keeps_the_ledger",
     "fang::body_budget::reservations_share_one_budget_and_return_it_once",
+    "fang::body_budget::threads_never_hold_more_than_the_budget_together",
     "fang::body_budget_is_returned_when_a_request_fails",
     "fang::body_budget_refuses_a_body_that_does_not_fit_and_recovers",
     "fang::body_reader::a_reader_reports_why_a_body_ended_early",
@@ -1032,12 +1037,12 @@ CLAIMS = {
 CONTRACTS = ("fang.contracts", "fang.tests.contracts")
 CONTRACT_SIDES = (".below", ".records", ".layouts")
 STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
-CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/ContextSlots.antt", "specs/Cors.antt", "specs/Framing.antt",
-                       "specs/HeadLines.antt", "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
-                       "specs/RecordErrors.antt", "specs/TextInput.antt", "specs/TrustedProxies.antt",
-                       "specs/Whitespace.antt")
-LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/ContextSlots.antt", "proofs/Cors.antt", "proofs/Framing.antt",
-                     "proofs/HeadLines.antt", "proofs/Html.antt", "proofs/InputErrors.antt",
+CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Budget.antt", "specs/ContextSlots.antt", "specs/Cors.antt",
+                       "specs/Framing.antt", "specs/HeadLines.antt", "specs/Html.antt", "specs/InputErrors.antt",
+                       "specs/Mime.antt", "specs/RecordErrors.antt", "specs/TextInput.antt",
+                       "specs/TrustedProxies.antt", "specs/Whitespace.antt")
+LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/Budget.antt", "proofs/ContextSlots.antt", "proofs/Cors.antt",
+                     "proofs/Framing.antt", "proofs/HeadLines.antt", "proofs/Html.antt", "proofs/InputErrors.antt",
                      "proofs/Invariants.antt", "proofs/Mime.antt", "proofs/TextInput.antt",
                      "proofs/TrustedProxies.antt", "proofs/Whitespace.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
