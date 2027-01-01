@@ -879,9 +879,10 @@ fn refusals_of_a_declared_body_come_in_order_on_the_wire() {
     assert!(other.hold(4094));
     // The configured limit is 4,096 bytes, and 2 bytes of the budget are left.
     let cases: &[(&[u8], &[u8])] = &[
-        // Malformed, over the limit and over the budget: the head answers.
-        (b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 4097x\r\n\r\n", b"HTTP/1.0 400 "),
-        // An unsupported coding comes before the budget too.
+        // Over the limit and over the budget, and a later line without a colon: the head answers.
+        (b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 4097\r\nBad header\r\n\r\n", b"HTTP/1.0 400 "),
+        // An unsupported coding declares no length (with one, the head would be malformed), so this shows only
+        // its own answer.
         (b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", b"HTTP/1.0 501 "),
         // Over the limit and over the budget: the limit answers.
         (b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 4097\r\n\r\n", b"HTTP/1.0 413 "),

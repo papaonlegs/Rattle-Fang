@@ -223,6 +223,8 @@ fn an_empty_reservation_is_dropped_without_the_lock() {
             if empty.load(Ordering::SeqCst) { break; }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        // Time for the last drop to end as well, if it took no lock.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let seen = (empty.load(Ordering::SeqCst), all.load(Ordering::SeqCst));
         assert_eq!(*left, 0);
         drop(left);
