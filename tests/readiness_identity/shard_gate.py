@@ -158,7 +158,7 @@ def expected_source():
     snapshot=sha(git("archive","HEAD","--",*INPUTS))
     native_names=exact_constants(pinned_regular(ROLES["readiness-identity"][0]),
                                  "readiness-identity")["NATIVE_NAMES"]
-    require(type(native_names) is tuple and len(native_names)==len(set(native_names))==414
+    require(type(native_names) is tuple and len(native_names)==len(set(native_names))==429
             and native_names==tuple(sorted(native_names))
             and all(isinstance(name,str) and re.fullmatch(r"fang::(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*",name)
                     for name in native_names),"wrong reviewed complete serving native roster")

@@ -76,6 +76,7 @@ pub use crate::websocket::{WebSocketError, WebSocketEvent, WebSocketMessage, Web
 pub use crate::trusted_proxies::TrustedProxies;
 
 use crate::body_budget::{BodyBudget, Reservation};
+pub(crate) use crate::chunk_size::hex;
 use crate::protocol::{Head, Progress};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -92,15 +93,6 @@ const MAX_BODY_LIMIT: usize = 67108864;
 const MAX_STREAM_LIMIT: usize = 1099511627776;
 const CLOSE_DRAIN_BYTES: usize = 65536;
 const CLOSE_DRAIN_MILLIS: u64 = 100;
-
-fn hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
 
 fn remaining(start: Instant, total: Duration, per_call: Duration) -> Option<Duration> {
     let elapsed = Instant::try_now().ok()?.checked_duration_since(start)?;
@@ -236,6 +228,21 @@ fn read_head<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &
     }
 }
 
+/// What a request with a declared length gets before its body is read.
+enum Admission {
+    Admitted,
+    TooLarge,
+    Busy,
+}
+
+/// Prepare a request for a body of the declared length: the limit comes first, then the shared budget.
+fn admit(head: &Head, request: &mut Request, held: &mut Reservation, limit: usize) -> Admission {
+    if !head.reserve(request, limit) { return Admission::TooLarge; }
+    // Refuse now rather than after the client has sent a part.
+    if !held.hold(head.length()) { return Admission::Busy; }
+    Admission::Admitted
+}
+
 /// Complete a request with its whole body. Other decisions stay as they are.
 // Not inlined for the same reason as `read_head`.
 #[inline(never)]
@@ -246,12 +253,12 @@ fn read_body<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &
         decision => return Some(decision),
     };
     if head.chunked() { return read_chunks(stream, input, start, config, held, &may_read, version, request); }
-    if !head.reserve(&mut request, config.request_body_limit) {
-        return Some(Progress::TooLarge(request.method() == b"HEAD"));
+    match admit(head, &mut request, held, config.request_body_limit) {
+        Admission::Admitted => (),
+        Admission::TooLarge => return Some(Progress::TooLarge(request.method() == b"HEAD")),
+        Admission::Busy => return Some(Progress::Busy(request.method() == b"HEAD")),
     }
     let length = head.length();
-    // Refuse now rather than after the client has sent a part.
-    if !held.hold(length) { return Some(Progress::Busy(request.method() == b"HEAD")); }
     let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next, input.end, &mut request.body)?;
     while offset < length {
         if !may_read() { return None; }
@@ -855,6 +862,50 @@ fn body_budget_refuses_a_body_that_does_not_fit_and_recovers() {
     let (_, wire) = exchange_under(&budget, &chunked);
     assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n1025");
     assert_eq!(budget.left(), 4096);
+}
+
+/// The head of a POST request that declares a body of `length` bytes, and the request that it starts.
+#[cfg(test)]
+fn declared(length: usize) -> (Head, Request) {
+    let mut head = Head::new(true);
+    for &byte in format!("POST / HTTP/1.1\r\nHost:x\r\nContent-Length: {length}\r\n\r\n").as_bytes() {
+        if let Progress::Complete(_, request) = head.push(byte) { return (head, request); }
+    }
+    panic!("the head is not complete");
+}
+
+#[test]
+fn a_declared_body_meets_its_limit_before_the_budget() {
+    let budget = BodyBudget::new(10);
+    let mut held = Reservation::new(Some(&budget));
+    // Over the limit and over the budget: the limit answers, and nothing is sized or taken.
+    let (head, mut request) = declared(4097);
+    assert!(matches!(admit(&head, &mut request, &mut held, 4096), Admission::TooLarge));
+    assert_eq!((request.body.len(), budget.left()), (0, 10));
+    // Within the limit and over the budget: refused, and nothing is taken. The body was sized before the
+    // budget was asked.
+    let (head, mut request) = declared(11);
+    assert!(matches!(admit(&head, &mut request, &mut held, 4096), Admission::Busy));
+    assert_eq!((request.body.len(), budget.left()), (11, 10));
+    // Exactly what is left is admitted.
+    let (head, mut request) = declared(10);
+    assert!(matches!(admit(&head, &mut request, &mut held, 4096), Admission::Admitted));
+    assert_eq!((request.body.len(), budget.left()), (10, 0));
+    drop(held);
+    assert_eq!(budget.left(), 10);
+
+    // Without a budget only the limit decides, and a body exactly at the limit is admitted. A long body
+    // gets its first part.
+    let mut free = Reservation::new(None);
+    let (head, mut request) = declared(4096);
+    assert!(matches!(admit(&head, &mut request, &mut free, 4096), Admission::Admitted));
+    assert_eq!(request.body.len(), 4096);
+    let (head, mut request) = declared(BODY_LIMIT + 1);
+    assert!(matches!(admit(&head, &mut request, &mut free, MAX_BODY_LIMIT), Admission::Admitted));
+    assert_eq!(request.body.len(), BODY_LIMIT);
+    let (head, mut request) = declared(4097);
+    assert!(matches!(admit(&head, &mut request, &mut free, 4096), Admission::TooLarge));
+    assert_eq!(request.body.len(), 0);
 }
 
 #[test]

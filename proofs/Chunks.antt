@@ -1,0 +1,210 @@
+-- What the chunk decoder guarantees for every chunk line and for every finite run of bytes.
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.fang.specs.Chunks use Next, added, after_bytes, extend, hex, line, number, payload_of, push, read, scan,
+    separator, sized, start, step
+from Rattle.fang.types use protocol-ChunkError as Error, protocol-ChunkState as State, protocol-Chunks as Chunks,
+    protocol-chunks-Place as Place
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from native.Bool use leb
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- Whether another digit of the size may follow.
+abbrev sizing : Place → Bool
+sizing Place.Start = true
+sizing Place.Digits = true
+sizing _ = false
+
+abbrev closing : Bool → Option ℕ → Result ℕ Error
+closing valid size = cond valid (elim size [ None ↦ Err Error.TooLarge | Some n ↦ Ok n ]) (Err Error.Malformed)
+
+sizing_ends : (p : Place) (b : ℕ) (next : Place) → sizing p ≡ false → step p b ≡ Some next → sizing next ≡ false
+sizing_ends Place.Start b next past taken = grind
+sizing_ends Place.Digits b next past taken = grind
+sizing_ends Place.Gap b next past taken = grind
+sizing_ends Place.BeforeName b next past taken = grind
+sizing_ends Place.Name b next past taken = grind
+sizing_ends Place.AfterName b next past taken = grind
+sizing_ends Place.BeforeValue b next past taken = grind
+sizing_ends Place.Value b next past taken = grind
+sizing_ends Place.Quoted b next past taken = grind
+sizing_ends Place.Escaped b next past taken = grind
+sizing_ends Place.Closed b next past taken = grind
+
+unsized : (left : ℕ) (next : Place) (size : Option ℕ) (b : ℕ) → sizing next ≡ false → sized left next size b ≡ size
+unsized left Place.Start size b past = grind
+unsized left Place.Digits size b past = grind
+unsized left Place.Gap size b past = grind
+unsized left Place.BeforeName size b past = grind
+unsized left Place.Name size b past = grind
+unsized left Place.AfterName size b past = grind
+unsized left Place.BeforeValue size b past = grind
+unsized left Place.Value size b past = grind
+unsized left Place.Quoted size b past = grind
+unsized left Place.Escaped size b past = grind
+unsized left Place.Closed size b past = grind
+
+abbrev Kept : ℕ → List ℕ → Type 0
+Kept left text = (p : Place) (size : Option ℕ) → sizing p ≡ false → read left p size text ≡ closing (scan p text) size
+
+keep_step : (left b : ℕ) (rest : List ℕ) (size : Option ℕ) (taken : Option Place)
+    → ((next : Place) → taken ≡ Some next → sizing next ≡ false)
+    → Kept left rest
+    → elim taken [ None ↦ Err Error.Malformed | Some next ↦ read left next (sized left next size b) rest ]
+    ≡ closing (elim taken [ None ↦ false | Some next ↦ scan next rest ]) size
+keep_step left b rest size None past later = grind
+keep_step left b rest size (Some next) past later =
+    grind (unsized left next size b (past next refl), later next size (past next refl))
+
+-- After the size, the rest of a line only decides whether the line is well formed.
+extensions_keep_the_size : (left : ℕ) (text : List ℕ) → Kept left text
+extensions_keep_the_size left [] p size past = grind
+extensions_keep_the_size left (b ∷ rest) p size past =
+    keep_step left b rest size (step p b) (λ next. sizing_ends p b next past) (extensions_keep_the_size left rest)
+
+-- A size that is more than `left` has no value, and no later digit gives it one.
+abbrev measured : ℕ → ℕ → Option ℕ
+measured left n = cond (leb n left) (Some n) None
+
+extend_measured : (left n b digit : ℕ) → hex b ≡ Some digit
+    → extend left (measured left n) b ≡ measured left (16 * n + digit)
+extend_measured left n b digit found = grind
+
+abbrev Measured : ℕ → ℕ → List ℕ → Type 0
+Measured left n text =
+    read left Place.Digits (measured left n) text ≡ closing (scan Place.Digits text) (measured left (number n text))
+
+digit_step : (left n b : ℕ) (rest : List ℕ) (value : Option ℕ) → hex b ≡ value
+    → ((m : ℕ) → Measured left m rest)
+    → Measured left n (b ∷ rest)
+digit_step left n b rest None other later =
+    grind (other, keep_step left b rest (measured left n) (separator b) (λ next. sizing_ends Place.Gap b next refl)
+        (extensions_keep_the_size left rest))
+digit_step left n b rest (Some digit) found later =
+    grind (found, extend_measured left n b digit found, later (16 * n + digit))
+
+digits_measure : (left : ℕ) (text : List ℕ) (n : ℕ) → Measured left n text
+digits_measure left [] n = grind
+digits_measure left (b ∷ rest) n = digit_step left n b rest (hex b) refl (digits_measure left rest)
+
+first_digit : (left b : ℕ) (rest : List ℕ) (value : Option ℕ) → hex b ≡ value
+    → line left (b ∷ rest) ≡ closing (scan Place.Start (b ∷ rest)) (measured left (number 0 (b ∷ rest)))
+first_digit left b rest None other = grind (other)
+first_digit left b rest (Some digit) found =
+    grind (found, extend_measured left 0 b digit found, digits_measure left rest digit)
+
+-- The answer to a chunk line, for every line and every remaining budget. A line that is not well formed is
+-- malformed, however large its number is. A well-formed line gives exactly its number, unless that is more than
+-- the budget. An exact fit is accepted.
+pub line_is_its_number : (left : ℕ) (text : List ℕ)
+    → line left text ≡ closing (scan Place.Start text) (measured left (number 0 text))
+line_is_its_number left [] = grind
+line_is_its_number left (b ∷ rest) = first_digit left b rest (hex b) refl
+
+pub size_fits : (left : ℕ) (text : List ℕ) (n : ℕ) → line left text ≡ Ok n → n ≤ left
+size_fits left text n accepted = grind (line_is_its_number left text)
+
+-- What is left of the current chunk is within what the body may still take.
+abbrev pub fits : Chunks → ℕ → Bool
+fits c left = elim c.state [ State.Data n ↦ leb n left | _ ↦ true ]
+
+-- One accepted byte adds at most the payload that is left, and keeps the rest of the chunk within the new budget.
+abbrev Fits : Chunks → ℕ → ℕ → Chunks → Type 0
+Fits c b left next = (length (added c b) ≤ left) × (fits next (left - length (added c b)) ≡ true)
+
+fits_at : (s : State) (c : Chunks) (b left : ℕ) (next : Chunks) (done : Bool)
+    → c.state ≡ s → fits c left ≡ true → push c b left ≡ Ok (next, done) → Fits c b left next
+fits_at State.Size c b left next done here fitting taken = grind (size_fits left)
+fits_at (State.Data n) c b left next done here fitting taken = grind
+fits_at State.DataCr c b left next done here fitting taken = grind
+fits_at State.DataLf c b left next done here fitting taken = grind
+fits_at State.FinalCr c b left next done here fitting taken = grind
+fits_at State.FinalLf c b left next done here fitting taken = grind
+
+abbrev Bounded : List ℕ → Type 0
+Bounded wire = (c : Chunks) (left : ℕ) → fits c left ≡ true → length (payload_of c left wire) ≤ left
+
+bound_step : (c : Chunks) (b left : ℕ) (wire : List ℕ) (taken : Next) → push c b left ≡ taken
+    → fits c left ≡ true → Bounded wire
+    → length (elim taken [
+            Err _ ↦ []
+          | Ok next ↦ added c b ++ cond next.1 [] (payload_of next.0 (left - length (added c b)) wire)
+        ]) ≤ left
+bound_step c b left wire (Err error) refused fitting later = omega
+bound_step c b left wire (Ok (next, true)) taken fitting later =
+    grind (append-nil (added c b), fits_at c.state c b left next true refl fitting taken)
+bound_step c b left wire (Ok (next, false)) taken fitting later =
+    omega only (length-append (added c b) (payload_of next (left - length (added c b)) wire),
+        (fits_at c.state c b left next false refl fitting taken).0,
+        later next (left - length (added c b)) (fits_at c.state c b left next false refl fitting taken).1)
+
+payload_is_bounded : (wire : List ℕ) → Bounded wire
+payload_is_bounded [] c left fitting = omega
+payload_is_bounded (b ∷ wire) c left fitting =
+    bound_step c b left wire (push c b left) refl fitting (payload_is_bounded wire)
+
+-- However the bytes continue, the decoder never stores more payload than the limit of its body.
+pub body_is_within_its_limit : (limit : ℕ) (wire : List ℕ) → length (payload_of (start limit) limit wire) ≤ limit
+body_is_within_its_limit limit wire = payload_is_bounded wire (start limit) limit refl
+
+-- Every accepted byte is either payload or counted as framing, and framing stays within its own budget.
+abbrev Counted : Chunks → ℕ → Chunks → Type 0
+Counted c b next =
+    (next.overhead + length (added c b) ≡ c.overhead + 1)
+        × (next.overhead_limit ≡ c.overhead_limit)
+        × (c.overhead ≤ c.overhead_limit → next.overhead ≤ next.overhead_limit)
+
+counted_at : (s : State) (c : Chunks) (b left : ℕ) (next : Chunks) (done : Bool)
+    → c.state ≡ s → push c b left ≡ Ok (next, done) → Counted c b next
+counted_at State.Size c b left next done here taken = grind
+counted_at (State.Data n) c b left next done here taken = grind
+counted_at State.DataCr c b left next done here taken = grind
+counted_at State.DataLf c b left next done here taken = grind
+counted_at State.FinalCr c b left next done here taken = grind
+counted_at State.FinalLf c b left next done here taken = grind
+
+abbrev Totals : List ℕ → Type 0
+Totals wire = (c : Chunks) (left : ℕ) (last : Chunks) → after_bytes c left wire ≡ Some last
+    → c.overhead ≤ c.overhead_limit
+    → (last.overhead + length (payload_of c left wire) ≡ c.overhead + length wire)
+        × (last.overhead ≤ c.overhead_limit)
+
+total_step : (c : Chunks) (b left : ℕ) (wire : List ℕ) (last : Chunks) (taken : Next) → push c b left ≡ taken
+    → elim taken [
+            Err _ ↦ None
+          | Ok next ↦ cond next.1 None (after_bytes next.0 (left - length (added c b)) wire)
+        ] ≡ Some last
+    → c.overhead ≤ c.overhead_limit → Totals wire
+    → (last.overhead + length (elim taken [
+            Err _ ↦ []
+          | Ok next ↦ added c b ++ cond next.1 [] (payload_of next.0 (left - length (added c b)) wire)
+        ]) ≡ c.overhead + suc (length wire)) × (last.overhead ≤ c.overhead_limit)
+total_step c b left wire last (Err error) refused reached within later = absurd (grind only reached)
+total_step c b left wire last (Ok (next, true)) taken reached within later = absurd (grind only reached)
+total_step c b left wire last (Ok (next, false)) taken reached within later =
+    let counted : Counted c b next = counted_at c.state c b left next false refl taken in
+    let rest : (last.overhead + length (payload_of next (left - length (added c b)) wire) ≡ next.overhead + length wire)
+        × (last.overhead ≤ next.overhead_limit) =
+        later next (left - length (added c b)) last reached (counted.2 within) in
+    (omega only (counted.0, rest.0, length-append (added c b) (payload_of next (left - length (added c b)) wire)),
+        grind only (rest.1, counted.1))
+
+bytes_are_counted : (wire : List ℕ) → Totals wire
+bytes_are_counted [] c left last reached within = grind
+bytes_are_counted (b ∷ wire) c left last reached within =
+    total_step c b left wire last (push c b left) refl reached within (bytes_are_counted wire)
+
+-- An unfinished body has taken exactly its payload and its framing bytes, and the framing is within its budget.
+pub framing_is_within_its_budget : (limit : ℕ) (wire : List ℕ) (last : Chunks)
+    → after_bytes (start limit) limit wire ≡ Some last
+    → (last.overhead + length (payload_of (start limit) limit wire) ≡ length wire)
+        × (last.overhead ≤ (start limit).overhead_limit)
+framing_is_within_its_budget limit wire last reached =
+    grind (bytes_are_counted wire (start limit) limit last reached)
+
+-- A caller that keeps the whole body passes the room that the theorems call `left`, after every byte.
+pub one_body_leaves_the_room : (limit : ℕ) (body more : List ℕ)
+    → limit - length (body ++ more) ≡ limit - length body - length more
+one_body_leaves_the_room limit body more = omega only (length-append body more)

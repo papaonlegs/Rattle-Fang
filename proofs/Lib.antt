@@ -1,9 +1,15 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Budget
+pub mod ChunkBodies
+pub mod ChunkRuns
+pub mod Chunks
 pub mod ContextSlots
 pub mod Cors
+pub mod Edges
 pub mod Framing
+pub mod LineBytes
 pub mod HeadLines
 pub mod Html
 pub mod InputErrors
@@ -19,7 +25,7 @@ from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 from std.Bool use true
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop
+from native.List use drop, drop-drop, get_elem?-eq-none, length-take_of_le, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use one_shifted
 from native.Bits use two-pow-pos
@@ -39,12 +45,15 @@ from Rattle.fang.specs.TrustedProxies use Spells
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
+pub from Rattle.core.specs.Lemmas.Auto use auto as body_budget-ledger-default_tactic
 from Rattle.core.specs.Lemmas.Auto use with_lists, with_powers
 from Rattle.core.specs.Lemmas.Traits.Listing use any_passes, items
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-delimiter-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-impl-Chunks-take_payload-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-step-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-hex-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-line_bytes-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as context-slots-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
@@ -52,6 +61,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_ta
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-closing-rest-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_credit-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-line_bytes-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_state-admission-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-identity-default_tactic
@@ -63,6 +73,9 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as json_record-summary-default_t
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-length24-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-stream31-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-frame_end-default_tactic
+
+pub ruleset protocol-chunks-default_tactic = (auto, append-nil)
+pub ruleset protocol-edges-default_tactic = (auto, get_elem?-eq-none)
 
 pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
 byte_copy = all_equal {R = Equal} same

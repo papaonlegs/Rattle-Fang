@@ -1,0 +1,120 @@
+name: Fang request-line and field bytes
+
+on:
+  pull_request:
+    paths:
+      - 'src/protocol/edges.rt'
+      - 'src/protocol/line_bytes.rt'
+      - 'src/protocol.rt'
+      - 'src/lib.rt'
+      - 'proofs/**'
+      - 'specs/**'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+      - 'BUILD.bazel'
+      - 'tests/BUILD.bazel'
+      - 'tests/exchange.rt'
+      - 'tests/check_line_bytes_proofs.py'
+      - 'tests/check_proof_graph.py'
+      - 'tests/test_proof_graph.py'
+      - '.github/workflows/line-bytes.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  negative-proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check the graph checker against its own controls
+        run: python3 -I -m unittest discover -s tests -p 'test_proof_graph.py'
+      - name: Bind the theorem, typing and verdict chains in the action graph
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          # Every action that the two tested targets depend on, each with its
+          # owner, its outputs, its inputs and its whole command. The checker
+          # follows artifact ids from the sources of the proof to each verdict;
+          # a file name or a path in a command alone is not evidence.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'deps(//:protocol_test) union deps(//tests:exchange_loopback_test)' > "$RUNNER_TEMP/bytes-graph.json"
+          sources=(--code src/protocol/line_bytes.rt --code src/protocol/edges.rt
+                   --spec specs/LineBytes.antt --spec specs/Edges.antt --spec specs/Lib.antt
+                   --proof proofs/LineBytes.antt --proof proofs/Edges.antt --proof proofs/Lib.antt)
+          python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/bytes-graph.json" "${sources[@]}" \
+            --record "$RUNNER_TEMP/bytes-proof-chains.json" --head "$HEAD_SHA" --base "$BASE_SHA" \
+            --toolchain "rattle=$RATTLE_COMMIT" --toolchain "bazel=$(cat .bazelversion)"
+          # The same graph with one thing altered at a time: each must be refused
+          # for its own reason, and equivalent graphs accepted. Then what the
+          # record keeps: no command, and no value that the checker did not compare.
+          python3 -I tests/test_proof_graph.py "$RUNNER_TEMP/bytes-graph.json" "${sources[@]}"
+          # The whole graph has the command of every action below the two
+          # targets, so it is not kept. The record has no command: for each of
+          # the ten bound actions the count and digest of its command, the
+          # count of each flag and the files that the checker compared, by
+          # relative path and artifact id; the makers of the compiler and the
+          # logic; the digest of the graph; this head, its base and the pins.
+          rm "$RUNNER_TEMP/bytes-graph.json"
+          test -s "$RUNNER_TEMP/bytes-proof-chains.json"
+      - name: Keep the record of the bound chains
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-line-bytes-proof-chains
+          path: ${{ runner.temp }}/bytes-proof-chains.json
+          if-no-files-found: error
+      - name: Build both verdicts of that graph and run their tests
+        run: |
+          set -euo pipefail
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:fang
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --test_output=all //:protocol_test //tests:exchange_loopback_test
+          # The files that the checked graph ends in now exist.
+          for made in fang.theorem fang.typing fang.tests.theorem fang.tests.linked-theorem; do
+            test -f "bazel-bin/$made"
+          done
+          # At this compiler pin, native verdicts with no declared axioms
+          # do not emit an axiom ledger. The graph above has no action that
+          # declares one; a ledger on disk would still have to be empty.
+          for verdict in bazel-bin/protocol_test_harness.verdict bazel-bin/tests/exchange_loopback.verdict; do
+            test -f "$verdict"
+            if test -e "$verdict.axioms"; then
+              test -f "$verdict.axioms"
+              test ! -s "$verdict.axioms"
+            fi
+          done
+      - name: Reject planted production semantic defects
+        run: python3 -I tests/check_line_bytes_proofs.py

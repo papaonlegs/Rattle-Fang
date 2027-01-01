@@ -1,0 +1,101 @@
+-- The shared body budget conserves its bytes: after every history of reservations, the bytes that are
+-- left and the bytes that reservations hold are the capacity.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.fang.specs.Budget use Event, Grow, Hold, Open, Release, admits, held_after, holding, holdings_after_all,
+    holdings_at, left_after, left_after_all, left_at, opened, put, returned, step, target, total
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- A new reservation holds nothing.
+pub opening_holds_nothing : (holdings : List ℕ) → total (holdings ++ (0 ∷ [])) ≡ total holdings
+opening_holds_nothing [] = grind
+opening_holds_nothing (first ∷ others) = grind (opening_holds_nothing others)
+
+-- A change to one reservation changes the total by as much.
+pub put_moves_the_total : (holdings : List ℕ) (i bytes : ℕ)
+    → opened holdings i ≡ true
+    → total (put holdings i bytes) + holding holdings i ≡ total holdings + bytes
+put_moves_the_total [] i bytes known = grind
+put_moves_the_total (first ∷ others) zero bytes known = grind
+put_moves_the_total (first ∷ others) (suc i) bytes known = grind (put_moves_the_total others i bytes)
+
+-- A reservation that never opened holds nothing and takes nothing.
+pub unopened_stays : (holdings : List ℕ) (i bytes : ℕ)
+    → opened holdings i ≡ false
+    → (put holdings i bytes ≡ holdings) × (holding holdings i ≡ 0)
+unopened_stays [] i bytes closed = grind
+unopened_stays (first ∷ others) zero bytes closed = grind
+unopened_stays (first ∷ others) (suc i) bytes closed = grind (unopened_stays others i bytes)
+
+-- No reservation holds more than all of them together.
+pub holding_is_part : (holdings : List ℕ) (i : ℕ) → holding holdings i ≤ total holdings
+holding_is_part [] i = grind
+holding_is_part (first ∷ others) zero = grind
+holding_is_part (first ∷ others) (suc i) = grind (holding_is_part others i)
+
+-- Putting back what a reservation holds changes nothing.
+pub put_same : (holdings : List ℕ) (i : ℕ) → put holdings i (holding holdings i) ≡ holdings
+put_same [] i = grind
+put_same (first ∷ others) zero = grind
+put_same (first ∷ others) (suc i) = grind (put_same others i)
+
+-- Each event keeps the sum of what is left and what is held.
+pub event_conserves : (capacity left : ℕ) (holdings : List ℕ) (event : Event)
+    → left + total holdings ≡ capacity
+    → left_at capacity left holdings event + total (holdings_at left holdings event) ≡ capacity
+event_conserves capacity left holdings Open whole = grind (opening_holds_nothing holdings)
+event_conserves capacity left holdings (Hold i bytes) whole =
+    grind (put_moves_the_total holdings i (held_after left (holding holdings i) bytes),
+        unopened_stays holdings i (held_after left (holding holdings i) bytes))
+event_conserves capacity left holdings (Grow i used limit) whole =
+    grind (put_moves_the_total holdings i
+            (held_after left (holding holdings i) (target holdings (Grow i used limit))),
+        unopened_stays holdings i (held_after left (holding holdings i) (target holdings (Grow i used limit))))
+event_conserves capacity left holdings (Release i) whole =
+    grind (put_moves_the_total holdings i 0, unopened_stays holdings i 0, holding_is_part holdings i)
+
+-- So does every finite history of events, in any order and for any number of reservations.
+pub history_conserves : (capacity left : ℕ) (holdings : List ℕ) (events : List Event)
+    → left + total holdings ≡ capacity
+    → left_after_all capacity left holdings events + total (holdings_after_all capacity left holdings events)
+        ≡ capacity
+history_conserves capacity left holdings [] whole = grind
+history_conserves capacity left holdings (event ∷ later) whole =
+    grind (history_conserves capacity (left_at capacity left holdings event) (holdings_at left holdings event) later
+        (event_conserves capacity left holdings event whole))
+
+-- A budget starts with all its bytes left and no reservation. Whatever happens then, the bytes that are
+-- left and the bytes that are held are its capacity.
+pub budget_conserves : (capacity : ℕ) (events : List Event)
+    → left_after_all capacity capacity [] events + total (holdings_after_all capacity capacity [] events) ≡ capacity
+budget_conserves capacity events = history_conserves capacity capacity [] events (grind)
+
+-- So no reservation holds more than the capacity, and no more than it is ever left.
+pub nothing_exceeds_the_capacity : (capacity : ℕ) (events : List Event) (i : ℕ)
+    → (left_after_all capacity capacity [] events ≤ capacity)
+        × (holding (holdings_after_all capacity capacity [] events) i ≤ capacity)
+nothing_exceeds_the_capacity capacity events i =
+    grind (budget_conserves capacity events, holding_is_part (holdings_after_all capacity capacity [] events) i)
+
+-- A release returns exactly what the reservation held: the cap on what is left never cuts it.
+pub release_returns_all : (capacity left : ℕ) (holdings : List ℕ) (i : ℕ)
+    → left + total holdings ≡ capacity
+    → returned capacity left (holding holdings i) ≡ left + holding holdings i
+release_returns_all capacity left holdings i whole = grind (holding_is_part holdings i)
+
+-- When no reservation holds anything, all the bytes are left.
+pub all_is_left_when_nothing_is_held : (capacity : ℕ) (events : List Event)
+    → total (holdings_after_all capacity capacity [] events) ≡ 0
+    → left_after_all capacity capacity [] events ≡ capacity
+all_is_left_when_nothing_is_held capacity events idle = grind (budget_conserves capacity events)
+
+-- A refusal changes nothing.
+pub refusal_changes_nothing : (capacity left : ℕ) (holdings : List ℕ) (i bytes : ℕ)
+    → admits left (holding holdings i) bytes ≡ false
+    → (left_at capacity left holdings (Hold i bytes) ≡ left) × (holdings_at left holdings (Hold i bytes) ≡ holdings)
+refusal_changes_nothing capacity left holdings i bytes refused = grind (put_same holdings i)
+
+-- A growing reservation asks for no more than the limit of its body.
+pub step_is_within_the_limit : (held limit : ℕ) → step held limit ≤ limit
+step_is_within_the_limit held limit = grind

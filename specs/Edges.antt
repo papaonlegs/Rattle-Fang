@@ -1,0 +1,17 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.core.specs.Sequences.Search use AllBefore
+from Rattle.core.specs.Sequences.Slice use HasAt
+from native.Bool use eqb
+from native.List use drop, length, take
+from std.Bool use false
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub NoDelimiter : List ℕ → ℕ → ℕ → Type 0
+NoDelimiter bytes delimiter end =
+    AllBefore bytes end λ byte. eqb byte delimiter ≡ false
+
+abbrev pub Cut : List ℕ → ℕ → List ℕ → List ℕ → Type 0
+Cut bytes delimiter front back =
+    (i : ℕ) × i < length bytes × NoDelimiter bytes delimiter i × HasAt bytes i delimiter
+    × (front ≡ take i bytes) × (back ≡ drop (i + 1) bytes)

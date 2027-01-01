@@ -1,0 +1,59 @@
+#![dialect(Rattle)]
+
+//! The arithmetic of the shared body budget: every change to the bytes that are left and to the bytes that
+//! one reservation holds. With a budget, the callers of `hold` and `release` hold its lock.
+
+/// First reservation of a chunked body, whose length is not known in advance.
+pub(super) const FIRST_STEP: usize = 1024;
+
+/// Raise a reservation that holds `held` to at least `bytes` out of the `left` ones. False changes nothing.
+#[total]
+pub(super) fn hold(left: &mut usize, held: &mut usize, bytes: usize) -> bool
+    ensures {
+        (result ≡ specs.budget.admits left.old held.old bytes)
+        × (left.new ≡ specs.budget.left_after left.old held.old bytes)
+        × (held.new ≡ specs.budget.held_after left.old held.old bytes)
+    }
+{
+    if bytes <= *held { return true; }
+    let more = bytes - *held;
+    if more > *left { return false; }
+    *left -= more;
+    *held = bytes;
+    true
+}
+
+/// The same without a budget, where every reservation succeeds.
+#[total]
+pub(super) fn raise(held: &mut usize, bytes: usize)
+    ensures { held.new ≡ specs.budget.raised held.old bytes }
+{
+    if bytes > *held { *held = bytes; }
+}
+
+/// What a reservation that holds `held` asks for when a body of at most `limit` bytes needs more: twice as
+/// much, the first step at least and the limit at most.
+#[total]
+pub(super) fn step(held: usize, limit: usize) -> usize
+    ensures { result ≡ specs.budget.step held limit }
+{
+    // Twice a word fits in u128 on both supported word widths.
+    let doubled = 2 * (held as u128);
+    if doubled >= limit as u128 { return limit; }
+    if doubled < FIRST_STEP as u128 {
+        if FIRST_STEP < limit { return FIRST_STEP; }
+        return limit;
+    }
+    doubled as usize
+}
+
+/// Return what a reservation holds to a budget of `capacity` bytes in all.
+#[total]
+pub(super) fn release(capacity: usize, left: &mut usize, held: &mut usize)
+    ensures { (left.new ≡ specs.budget.returned capacity left.old held.old) × (held.new ≡ 0) }
+{
+    // The sum of two words fits in u128 on both supported word widths.
+    let sum = (*left as u128) + (*held as u128);
+    if sum > capacity as u128 { *left = capacity; } else { *left = sum as usize; }
+    *held = 0;
+}
