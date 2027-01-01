@@ -1050,33 +1050,37 @@ LOGICAL_NAMES = ("BUDGET_ACQUIRE", "BUDGET_REFUSE", "BUDGET_RELEASE",
 
 LOGICAL_COUNTERS = {
     "src/body_budget.rt": [
-        ("        if bytes > *left { return false; }\n        *left -= bytes;\n        true",
-         "        let before = *left;\n"
-         "        if bytes > *left {\n"
-         "            crate::profile_meter::LOGICAL_BUDGET_REFUSE.record(before, *left, bytes);\n"
-         "            return false;\n        }\n"
-         "        *left -= bytes;\n"
-         "        crate::profile_meter::LOGICAL_BUDGET_ACQUIRE.record(before, *left, bytes);\n        true"),
+        ("        let mut left = self.left.lock().unwrap();\n"
+         "        ledger::hold(&mut *left, held, bytes)",
+         "        let mut left = self.left.lock().unwrap();\n"
+         "        let (before, asked) = (*left, bytes - *held);\n"
+         "        let taken = ledger::hold(&mut *left, held, bytes);\n"
+         "        if taken { crate::profile_meter::LOGICAL_BUDGET_ACQUIRE.record(before, *left, asked); }\n"
+         "        else { crate::profile_meter::LOGICAL_BUDGET_REFUSE.record(before, *left, asked); }\n"
+         "        taken"),
         ("        if bytes <= self.bytes { return true; }\n"
-         "        if let Some(budget) = self.budget {\n"
-         "            if !budget.take(bytes - self.bytes) { return false; }\n        }\n"
-         "        self.bytes = bytes;\n        true",
+         "        match self.budget {\n"
+         "            Some(budget) => budget.take(&mut self.bytes, bytes),\n"
+         "            None => { ledger::raise(&mut self.bytes, bytes); true }\n        }",
          "        let before = self.bytes;\n"
          "        if bytes <= self.bytes {\n"
          "            if self.budget.is_some() { crate::profile_meter::LOGICAL_BUDGET_NOOP.record(before, self.bytes, bytes); }\n"
          "            else { crate::profile_meter::LOGICAL_UNBUDGETED_NOOP.record(before, self.bytes, bytes); }\n"
          "            return true;\n        }\n"
-         "        if let Some(budget) = self.budget {\n"
-         "            if !budget.take(bytes - self.bytes) { return false; }\n        }\n"
-         "        self.bytes = bytes;\n"
-         "        if self.budget.is_none() { crate::profile_meter::LOGICAL_UNBUDGETED_GROW.record(before, self.bytes, self.bytes - before); }\n"
-         "        true"),
-        ("        if let Some(budget) = self.budget { *budget.left.lock().unwrap() += self.bytes; }",
+         "        match self.budget {\n"
+         "            Some(budget) => budget.take(&mut self.bytes, bytes),\n"
+         "            None => {\n"
+         "                ledger::raise(&mut self.bytes, bytes);\n"
+         "                crate::profile_meter::LOGICAL_UNBUDGETED_GROW.record(before, self.bytes, self.bytes - before);\n"
+         "                true\n            }\n        }"),
+        ("        if let Some(budget) = self.budget {\n"
+         "            let mut left = budget.left.lock().unwrap();\n"
+         "            ledger::release(budget.capacity, &mut *left, &mut self.bytes);\n        }",
          "        if let Some(budget) = self.budget {\n"
          "            let mut left = budget.left.lock().unwrap();\n"
-         "            let before = *left;\n"
-         "            *left += self.bytes;\n"
-         "            crate::profile_meter::LOGICAL_BUDGET_RELEASE.record(before, *left, self.bytes);\n"
+         "            let (before, held) = (*left, self.bytes);\n"
+         "            ledger::release(budget.capacity, &mut *left, &mut self.bytes);\n"
+         "            crate::profile_meter::LOGICAL_BUDGET_RELEASE.record(before, *left, held);\n"
          "        } else {\n"
          "            crate::profile_meter::LOGICAL_UNBUDGETED_DROP.record(self.bytes, 0, self.bytes);\n"
          "        }"),

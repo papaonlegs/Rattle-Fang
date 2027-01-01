@@ -1,22 +1,22 @@
 //! Request body bytes that all connections of a concurrent server may hold together.
 
+mod ledger;
+
 use std::sync::Mutex;
 
-/// First reservation of a chunked body, whose length is not known in advance.
-const FIRST_STEP: usize = 1024;
-
 pub(super) struct BodyBudget {
+    /// All the bytes: those that are left and those that reservations hold.
+    capacity: usize,
     left: Mutex<usize>,
 }
 
 impl BodyBudget {
-    pub(super) fn new(bytes: usize) -> Self { Self { left: Mutex::new(bytes) } }
+    pub(super) fn new(bytes: usize) -> Self { Self { capacity: bytes, left: Mutex::new(bytes) } }
 
-    fn take(&self, bytes: usize) -> bool {
+    /// Raise a reservation that holds `held` to `bytes`. False leaves both as they are.
+    fn take(&self, held: &mut usize, bytes: usize) -> bool {
         let mut left = self.left.lock().unwrap();
-        if bytes > *left { return false; }
-        *left -= bytes;
-        true
+        ledger::hold(&mut *left, held, bytes)
     }
 
     #[cfg(test)]
@@ -39,23 +39,25 @@ impl<'a> Reservation<'a> {
     /// Hold at least `bytes`. False leaves the reservation unchanged.
     pub(super) fn hold(&mut self, bytes: usize) -> bool {
         if bytes <= self.bytes { return true; }
-        if let Some(budget) = self.budget {
-            if !budget.take(bytes - self.bytes) { return false; }
+        match self.budget {
+            Some(budget) => budget.take(&mut self.bytes, bytes),
+            None => { ledger::raise(&mut self.bytes, bytes); true }
         }
-        self.bytes = bytes;
-        true
     }
 
     /// Make room for the byte that follows `used` ones of a body with at most `limit`.
     /// The reservation doubles, so a long body asks rarely.
     pub(super) fn grow(&mut self, used: usize, limit: usize) -> bool {
-        used < self.bytes || self.hold(limit.min(FIRST_STEP.max(2 * self.bytes)))
+        used < self.bytes || self.hold(ledger::step(self.bytes, limit))
     }
 }
 
 impl<'a> Drop for Reservation<'a> {
     fn drop(&mut self) {
-        if let Some(budget) = self.budget { *budget.left.lock().unwrap() += self.bytes; }
+        if let Some(budget) = self.budget {
+            let mut left = budget.left.lock().unwrap();
+            ledger::release(budget.capacity, &mut *left, &mut self.bytes);
+        }
     }
 }
 
@@ -94,4 +96,149 @@ fn a_growing_reservation_doubles_up_to_the_body_limit() {
     drop(held);
     assert_eq!(budget.left(), 5000);
     assert!(Reservation::new(None).hold(usize::MAX));
+}
+
+/// One thing that a test does to one of three reservations.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum Event {
+    Hold(usize, usize),
+    /// Make room for the byte after `held - behind` ones of a body with a limit.
+    Grow(usize, usize, usize),
+    Drop(usize),
+}
+
+/// Every history of four events on three reservations leaves the budget and each reservation as a plain
+/// ledger says: what is left and what is held are always the capacity.
+#[test]
+fn every_short_history_keeps_the_ledger() {
+    const CAPACITY: usize = 5000;
+    let mut events = Vec::new();
+    for index in 0..3 {
+        for bytes in [0, 1, 1024, 3000, 5001] { events.push(Event::Hold(index, bytes)); }
+        events.push(Event::Grow(index, 0, 3000));
+        events.push(Event::Grow(index, 1, 3000));
+        events.push(Event::Drop(index));
+    }
+    let count = events.len();
+    for history in 0..count * count * count * count {
+        let budget = BodyBudget::new(CAPACITY);
+        let mut real = [Some(Reservation::new(Some(&budget))), Some(Reservation::new(Some(&budget))),
+            Some(Reservation::new(Some(&budget)))];
+        let mut left = CAPACITY;
+        let mut held = [0usize; 3];
+        let mut rest = history;
+        for _ in 0..4 {
+            let event = events[rest % count];
+            rest /= count;
+            // What the event asks its reservation to hold. A dropped reservation is not asked again.
+            let (index, wanted) = match event {
+                Event::Hold(index, bytes) => (index, Some(bytes)),
+                Event::Grow(index, behind, limit) => {
+                    let used = held[index].saturating_sub(behind);
+                    let step = if 2 * held[index] < 1024 { 1024 } else { 2 * held[index] };
+                    (index, Some(if used < held[index] { held[index] } else if step < limit { step } else { limit }))
+                }
+                Event::Drop(index) => (index, None),
+            };
+            match (real[index].as_mut(), wanted) {
+                (Some(reservation), Some(bytes)) => {
+                    let fits = bytes <= held[index] || bytes - held[index] <= left;
+                    let answer = match event {
+                        Event::Grow(_, behind, limit) => reservation.grow(held[index].saturating_sub(behind), limit),
+                        _ => reservation.hold(bytes),
+                    };
+                    assert_eq!(answer, fits);
+                    if fits && bytes > held[index] {
+                        left -= bytes - held[index];
+                        held[index] = bytes;
+                    }
+                }
+                (Some(_), None) => {
+                    real[index] = None;
+                    left += held[index];
+                    held[index] = 0;
+                }
+                (None, _) => {}
+            }
+            assert_eq!(budget.left(), left);
+            for index in 0..3 {
+                if let Some(reservation) = &real[index] { assert_eq!(reservation.bytes, held[index]); }
+            }
+            assert_eq!(left + held[0] + held[1] + held[2], CAPACITY);
+        }
+        drop(real);
+        assert_eq!(budget.left(), CAPACITY);
+    }
+}
+
+#[test]
+fn a_reservation_takes_exactly_what_is_left_and_a_refusal_takes_nothing() {
+    let budget = BodyBudget::new(100);
+    let mut first = Reservation::new(Some(&budget));
+    let mut second = Reservation::new(Some(&budget));
+    assert!(first.hold(40));
+    assert!(!second.hold(61));
+    assert_eq!((budget.left(), second.bytes), (60, 0));
+    assert!(second.hold(60));
+    assert_eq!((budget.left(), second.bytes), (0, 60));
+    // A reservation that holds enough asks for nothing, even when nothing is left.
+    assert!(second.hold(60));
+    assert!(second.hold(0));
+    assert!(!first.hold(41));
+    assert_eq!((budget.left(), first.bytes), (0, 40));
+    drop(second);
+    assert!(first.hold(100));
+    assert_eq!(budget.left(), 0);
+    drop(first);
+    assert_eq!(budget.left(), 100);
+}
+
+#[test]
+fn a_step_never_passes_the_limit_or_the_largest_number() {
+    assert_eq!(ledger::step(0, 3000), 1024);
+    assert_eq!(ledger::step(0, 1000), 1000);
+    assert_eq!(ledger::step(511, 3000), 1024);
+    assert_eq!(ledger::step(512, 3000), 1024);
+    assert_eq!(ledger::step(513, 3000), 1026);
+    assert_eq!(ledger::step(1024, 3000), 2048);
+    assert_eq!(ledger::step(2048, 3000), 3000);
+    assert_eq!(ledger::step(3000, 3000), 3000);
+    assert_eq!(ledger::step(usize::MAX / 2 + 1, usize::MAX), usize::MAX);
+    assert_eq!(ledger::step(usize::MAX, usize::MAX), usize::MAX);
+    assert_eq!(ledger::step(usize::MAX, 7), 7);
+    // A reservation without a budget grows the same way and never fails.
+    let mut free = Reservation::new(None);
+    assert!(free.grow(0, usize::MAX));
+    assert_eq!(free.bytes, 1024);
+    assert!(free.hold(usize::MAX));
+    assert!(free.grow(usize::MAX, usize::MAX));
+    assert_eq!(free.bytes, usize::MAX);
+}
+
+#[test]
+fn threads_never_hold_more_than_the_budget_together() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const CAPACITY: usize = 4096;
+    let budget = BodyBudget::new(CAPACITY);
+    let admitted = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for worker in 0..4usize {
+            let (budget, admitted) = (&budget, &admitted);
+            scope.spawn(move || {
+                for round in 0..2000usize {
+                    let bytes = 1 + (worker * 733 + round * 97) % 3000;
+                    let mut held = Reservation::new(Some(budget));
+                    if held.hold(bytes) {
+                        // The bytes are counted only while the reservation holds them.
+                        assert!(admitted.fetch_add(bytes, Ordering::SeqCst) + bytes <= CAPACITY);
+                        std::thread::yield_now();
+                        admitted.fetch_sub(bytes, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(admitted.load(Ordering::SeqCst), 0);
+    assert_eq!(budget.left(), CAPACITY);
 }

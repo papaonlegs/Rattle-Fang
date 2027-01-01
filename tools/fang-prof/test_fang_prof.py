@@ -76,10 +76,14 @@ class ProfileTests(unittest.TestCase):
     def test_logical_counter_anchors_observe_actual_mutation(self):
         self.assertEqual(tuple(name.lower() for name in prepare_core.LOGICAL_NAMES), exercise.LOGICAL_NAMES)
         take, hold, release = [new for _, new in prepare_core.LOGICAL_COUNTERS["src/body_budget.rt"]]
-        self.assertLess(take.index("*left -= bytes"), take.index("LOGICAL_BUDGET_ACQUIRE.record"))
-        self.assertLess(take.index("LOGICAL_BUDGET_REFUSE.record"), take.index("return false;"))
-        self.assertLess(hold.index("self.bytes = bytes"), hold.index("LOGICAL_UNBUDGETED_GROW.record"))
-        self.assertLess(release.index("*left += self.bytes"), release.index("LOGICAL_BUDGET_RELEASE.record"))
+        # Each record follows the one checked helper that changes the numbers, and reads them under the lock.
+        self.assertLess(take.index("ledger::hold(&mut *left, held, bytes)"), take.index("LOGICAL_BUDGET_ACQUIRE.record"))
+        self.assertLess(take.index("ledger::hold(&mut *left, held, bytes)"), take.index("LOGICAL_BUDGET_REFUSE.record"))
+        self.assertLess(take.index("(*left, bytes - *held)"), take.index("ledger::hold("))
+        self.assertLess(hold.index("ledger::raise(&mut self.bytes, bytes)"), hold.index("LOGICAL_UNBUDGETED_GROW.record"))
+        self.assertLess(release.index("ledger::release(budget.capacity, &mut *left, &mut self.bytes)"),
+                        release.index("LOGICAL_BUDGET_RELEASE.record"))
+        self.assertLess(release.index("(*left, self.bytes)"), release.index("ledger::release("))
         append = prepare_core.LOGICAL_COUNTERS["src/protocol.rt"][1][1]
         self.assertLess(append.index("wire.extend_from_slice(body)"), append.index("LOGICAL_SERIALIZED_BODY_COPY.record"))
         self.assertLess(append.index("LOGICAL_SERIALIZED_BODY_COPY.record"), append.index("LOGICAL_SERIALIZED_OUTPUT.record"))
@@ -105,6 +109,28 @@ class ProfileTests(unittest.TestCase):
                                         "before_bytes_sum": before, "after_bytes_sum": after}
             with self.assertRaises(RuntimeError):
                 exercise_logical.check_observed(observed, target)
+
+    def test_budget_records_are_placed_once_and_outside_the_checked_helpers(self):
+        source = (Path(__file__).resolve().parents[2] / "src/body_budget.rt").read_text(encoding="utf-8")
+        prepared = source
+        for old, new in prepare_core.LOGICAL_COUNTERS["src/body_budget.rt"]:
+            self.assertEqual(source.count(old), 1)
+            prepared = prepare_core.replace_once(prepared, old, new)
+        for name, count in (("BUDGET_ACQUIRE", 1), ("BUDGET_REFUSE", 1), ("BUDGET_NOOP", 1), ("BUDGET_RELEASE", 1),
+                            ("UNBUDGETED_NOOP", 1), ("UNBUDGETED_GROW", 1), ("UNBUDGETED_DROP", 1)):
+            self.assertEqual(prepared.count(f"LOGICAL_{name}.record("), count)
+        # Each helper is still called exactly where it was.
+        for call in ("ledger::hold(", "ledger::raise(", "ledger::step(", "ledger::release("):
+            self.assertEqual(source.count(call), prepared.count(call))
+        # The former bodies are refused, and so is a body that has a record already.
+        former = "        if bytes > *left { return false; }\n        *left -= bytes;\n        true"
+        with self.assertRaises(ValueError):
+            prepare_core.replace_once(source, former, former)
+        with self.assertRaises(ValueError):
+            prepare_core.replace_once(prepared + prepared, prepare_core.LOGICAL_COUNTERS["src/body_budget.rt"][0][0], "")
+        # No clock or counter goes into the checked module.
+        self.assertFalse(any(path.startswith("src/body_budget/") for path in
+                             prepare_core.INJECTIONS.keys() | prepare_core.LOGICAL_COUNTERS.keys()))
 
     def test_logical_target_checks_complete_rows_even_with_other_loss(self):
         counters = {name: {"complete": False} for name in exercise.LOGICAL_NAMES}

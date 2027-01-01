@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Budget
 pub mod ChunkBodies
 pub mod ChunkRuns
 pub mod Chunks
@@ -44,6 +45,7 @@ from Rattle.fang.specs.TrustedProxies use Spells
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
+pub from Rattle.core.specs.Lemmas.Auto use auto as body_budget-ledger-default_tactic
 from Rattle.core.specs.Lemmas.Auto use with_lists, with_powers
 from Rattle.core.specs.Lemmas.Traits.Listing use any_passes, items
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-default_tactic

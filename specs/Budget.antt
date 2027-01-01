@@ -1,0 +1,107 @@
+-- The shared budget of request body bytes as a ledger: the bytes that are left and the bytes that each
+-- reservation holds.
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.fang.types use body_budget-ledger-FIRST_STEP as FIRST_STEP
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- Whether a reservation that holds `held` gets at least `bytes` when `left` are left. It needs only the
+-- difference, and none when it holds as much already.
+abbrev pub admits : (left held bytes : ℕ) → Bool
+admits left held bytes = leb (bytes - held) left
+
+-- A reservation never shrinks.
+abbrev pub raised : (held bytes : ℕ) → ℕ
+raised held bytes = cond (leb bytes held) held bytes
+
+-- What is left after a reservation asks for `bytes`. A refusal takes nothing.
+abbrev pub left_after : (left held bytes : ℕ) → ℕ
+left_after left held bytes = cond (admits left held bytes) (left - (bytes - held)) left
+
+-- What the reservation holds then. A refusal leaves it as it was.
+abbrev pub held_after : (left held bytes : ℕ) → ℕ
+held_after left held bytes = cond (admits left held bytes) (raised held bytes) held
+
+-- What a reservation asks for when a body of at most `limit` bytes needs more: twice as much, the first
+-- step at least and the limit at most. The numbers are unbounded here.
+abbrev pub step : (held limit : ℕ) → ℕ
+step held limit = min (cond (ltb (2 * held) FIRST_STEP) FIRST_STEP (2 * held)) limit
+
+-- What is left after a reservation returns its bytes. More than the capacity is never left.
+abbrev pub returned : (capacity left held : ℕ) → ℕ
+returned capacity left held = min (left + held) capacity
+
+-- One thing that happens to a budget. Reservations are numbered from 0 in the order they open.
+pub data Event : Type 0 where
+  -- A new reservation, which holds nothing.
+  Open : Event
+  -- Reservation `i` asks to hold at least `bytes`.
+  Hold : (i bytes : ℕ) → Event
+  -- Reservation `i` makes room for the byte after `used` ones of a body of at most `limit`.
+  Grow : (i used limit : ℕ) → Event
+  -- Reservation `i` is dropped.
+  Release : (i : ℕ) → Event
+
+-- What reservation `i` holds. One that never opened holds nothing.
+abbrev pub holding : List ℕ → ℕ → ℕ
+holding [] i = 0
+holding (first ∷ others) zero = first
+holding (first ∷ others) (suc i) = holding others i
+
+abbrev pub opened : List ℕ → ℕ → Bool
+opened [] i = false
+opened (first ∷ others) zero = true
+opened (first ∷ others) (suc i) = opened others i
+
+-- The holdings with `bytes` for reservation `i`. Nothing changes for one that never opened.
+abbrev pub put : List ℕ → ℕ → ℕ → List ℕ
+put [] i bytes = []
+put (first ∷ others) zero bytes = bytes ∷ others
+put (first ∷ others) (suc i) bytes = first ∷ put others i bytes
+
+-- All the bytes that reservations hold.
+abbrev pub total : List ℕ → ℕ
+total [] = 0
+total (first ∷ others) = first + total others
+
+-- What a growing reservation asks for: no more while the `used` bytes leave room for another.
+abbrev pub asked : (held used limit : ℕ) → ℕ
+asked held used limit = cond (ltb used held) held (step held limit)
+
+-- What an event asks reservation `i` to hold.
+abbrev pub target : List ℕ → Event → ℕ
+target holdings Open = 0
+target holdings (Hold i bytes) = bytes
+target holdings (Grow i used limit) = asked (holding holdings i) used limit
+target holdings (Release i) = 0
+
+-- The bytes that are left after an event. An event for a reservation that never opened takes nothing.
+abbrev pub left_at : (capacity left : ℕ) (holdings : List ℕ) → Event → ℕ
+left_at capacity left holdings Open = left
+left_at capacity left holdings (Hold i bytes) =
+    cond (opened holdings i) (left_after left (holding holdings i) bytes) left
+left_at capacity left holdings (Grow i used limit) =
+    cond (opened holdings i)
+        (left_after left (holding holdings i) (target holdings (Grow i used limit))) left
+left_at capacity left holdings (Release i) = returned capacity left (holding holdings i)
+
+-- What the reservations hold after an event.
+abbrev pub holdings_at : (left : ℕ) (holdings : List ℕ) → Event → List ℕ
+holdings_at left holdings Open = holdings ++ (0 ∷ [])
+holdings_at left holdings (Hold i bytes) = put holdings i (held_after left (holding holdings i) bytes)
+holdings_at left holdings (Grow i used limit) =
+    put holdings i (held_after left (holding holdings i) (target holdings (Grow i used limit)))
+holdings_at left holdings (Release i) = put holdings i 0
+
+-- The bytes that are left after a history of events, the earliest first.
+abbrev pub left_after_all : (capacity left : ℕ) (holdings : List ℕ) → List Event → ℕ
+left_after_all capacity left holdings [] = left
+left_after_all capacity left holdings (event ∷ later) =
+    left_after_all capacity (left_at capacity left holdings event) (holdings_at left holdings event) later
+
+-- What the reservations hold after it.
+abbrev pub holdings_after_all : (capacity left : ℕ) (holdings : List ℕ) → List Event → List ℕ
+holdings_after_all capacity left holdings [] = holdings
+holdings_after_all capacity left holdings (event ∷ later) =
+    holdings_after_all capacity (left_at capacity left holdings event) (holdings_at left holdings event) later
