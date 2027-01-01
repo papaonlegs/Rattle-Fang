@@ -6,10 +6,12 @@ from Rattle.fang.crate.given use content_length-decode-given, context-slots-plac
     cors-field_list-impl-FieldList-contains_all-given, cors-field_list-impl-FieldList-contains_members-given,
     cors-lists-member_length-given, hpack_context-impl-Table-evict_to-given,
     html-escaping-escape-given, input_error-report-several-given, json_scan-plain_end-given, mime-lookup-last_extension-given,
-    protocol-head_lines-impl-Lines-run-given, protocol-unsigned-parse_u64-given, protocol-whitespace-trim_ows-given,
+    protocol-chunks-read_line-given, protocol-head_lines-impl-Lines-run-given,
+    protocol-unsigned-parse_u64-given, protocol-whitespace-trim_ows-given,
     text_input-values-all-given, text_input-values-optional-given, trusted_proxies-policy-last_entry-given,
     trusted_proxies-policy-impl-Networks-client_ip-given, trusted_proxies-policy-impl-Networks-contains-given
 from Rattle.fang.specs use capped_decimal, capped_number, hpack_trim
+from Rattle.fang.specs.Chunks use line, read
 from Rattle.fang.specs.ContextSlots use Refuses
 from Rattle.fang.crate.given use protocol-edges-split_once-given, protocol-line_bytes-field_value-given,
     protocol-line_bytes-method_token-given, protocol-line_bytes-target-given
@@ -38,6 +40,13 @@ content_length-decode = record {
   loop-byte = λ now.
       capped_decimal (MAX_STREAM_LIMIT + 1) now.size now.byte-iterator
       ≡ capped_decimal (MAX_STREAM_LIMIT + 1) 0 now.field.now;
+}
+
+-- Reading the rest of the line from the current place gives what reading the whole line does.
+abbrev pub protocol-chunks-read_line {𝓁} : protocol-chunks-read_line-given {𝓁, _}
+protocol-chunks-read_line = record {
+  loop-byte = λ now.
+      read now.left now.place now.size now.byte-iterator ≡ line now.left now.line.now;
 }
 
 abbrev pub protocol-edges-split_once {𝓁} : protocol-edges-split_once-given {𝓁, _}

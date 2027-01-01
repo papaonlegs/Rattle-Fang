@@ -1,6 +1,7 @@
 mod binary_headers;
 pub use self::binary_headers::BinaryHeaders;
 mod chunk_data;
+mod chunks;
 mod edges;
 mod framing;
 mod head_lines;
@@ -1383,85 +1384,16 @@ fn transfer_coding(value: &[u8]) -> Option<Coding> {
     }
 }
 
-const CHUNK_LINE_LIMIT: usize = 1024;
-const CHUNK_OVERHEAD_LIMIT: usize = 65536;
-/// Bodies that are allowed to be large may use one framing byte for this many body bytes.
-const BYTES_PER_OVERHEAD: usize = 16;
-
 pub(super) enum ChunkError { Malformed, TooLarge }
-
-fn chunk_size(line: &[u8], left: usize) -> Result<usize, ChunkError> {
-    let mut c = WireCursor { bytes: line, pos: 0 };
-    let mut size = Some(0);
-    while let Some(digit) = hex(c.peek()) {
-        if let Some(n) = size { size = crate::chunk_size::step(n, digit, left); }
-        c.pos += 1;
-    }
-    if c.pos == 0 { return Err(ChunkError::Malformed); }
-    while c.pos < line.len() {
-        c.space();
-        if !c.take(b';') { return Err(ChunkError::Malformed); }
-        c.space();
-        if !c.name() { return Err(ChunkError::Malformed); }
-        let end = c.pos;
-        c.space();
-        if c.take(b'=') {
-            c.space();
-            if !c.value() { return Err(ChunkError::Malformed); }
-        } else {
-            // BWS after a bare name belongs to the next ";" or is invalid.
-            c.pos = end;
-        }
-    }
-    size.ok_or(ChunkError::TooLarge)
-}
 
 enum ChunkState { Size, Data(usize), DataCr, DataLf, FinalCr, FinalLf }
 
+/// The decoder of one chunked body. Its checked steps are in `protocol::chunks`.
 pub(super) struct Chunks {
     state: ChunkState,
     line: Vec<u8>,
     overhead: usize,
     overhead_limit: usize,
-}
-
-impl Chunks {
-    pub(super) fn new(body_limit: usize) -> Self {
-        let overhead_limit = CHUNK_OVERHEAD_LIMIT.max(body_limit / BYTES_PER_OVERHEAD);
-        Self { state: ChunkState::Size, line: Vec::new(), overhead: 0, overhead_limit }
-    }
-
-    // `limit` covers `body` and the chunks to come. True consumes the final LF, never a byte of the next message.
-    pub(super) fn push(&mut self, b: u8, body: &mut Vec<u8>, limit: usize) -> Result<bool, ChunkError> {
-        if let ChunkState::Data(left) = self.state {
-            let Some(next) = chunk_data::consume(body, left, b) else { return Err(ChunkError::Malformed); };
-            self.state = if next == 0 { ChunkState::DataCr } else { ChunkState::Data(next) };
-            return Ok(false);
-        }
-        if self.overhead == self.overhead_limit { return Err(ChunkError::TooLarge); }
-        self.overhead += 1;
-        match self.state {
-            ChunkState::Size => {
-                if self.line.len() == CHUNK_LINE_LIMIT { return Err(ChunkError::TooLarge); }
-                if b == b'\n' {
-                    if self.line.pop() != Some(b'\r') { return Err(ChunkError::Malformed); }
-                    let size = chunk_size(&self.line, limit - body.len())?;
-                    self.line.clear();
-                    self.state = if size == 0 { ChunkState::FinalCr } else { ChunkState::Data(size) };
-                } else {
-                    if self.line.ends_with(b"\r") { return Err(ChunkError::Malformed); }
-                    self.line.push(b);
-                }
-            }
-            ChunkState::DataCr | ChunkState::DataLf => {
-                if !chunk_data::delimiter(&mut self.state, b) { return Err(ChunkError::Malformed); }
-            }
-            ChunkState::FinalCr if b == b'\r' => self.state = ChunkState::FinalLf,
-            ChunkState::FinalLf if b == b'\n' => return Ok(true),
-            _ => return Err(ChunkError::Malformed),
-        }
-        Ok(false)
-    }
 }
 
 pub(super) fn valid_host(value: &[u8]) -> bool {
@@ -1999,6 +1931,223 @@ fn chunk_sizes_and_delimiters_are_strict() {
     let Ok(Some(body)) = decode_chunks(&full, BODY_LIMIT) else { panic!("expected maximum body") };
     assert_eq!(body.len(), BODY_LIMIT);
     assert!(matches!(decode_chunks(b"10001\r\n", BODY_LIMIT), Err(ChunkError::TooLarge)));
+}
+
+/// A second reader of chunk lines for the tests. It walks a cursor over the grammar instead of one state per byte.
+/// Both readers share `hex`, `ows`, `token` and `chunk_size::step`, which have tests of their own.
+#[cfg(test)]
+fn reference_chunk_size(line: &[u8], left: usize) -> Result<usize, ChunkError> {
+    let mut c = WireCursor { bytes: line, pos: 0 };
+    let mut size = Some(0);
+    while let Some(digit) = hex(c.peek()) {
+        if let Some(n) = size { size = crate::chunk_size::step(n, digit, left); }
+        c.pos += 1;
+    }
+    if c.pos == 0 { return Err(ChunkError::Malformed); }
+    while c.pos < line.len() {
+        c.space();
+        if !c.take(b';') { return Err(ChunkError::Malformed); }
+        c.space();
+        if !c.name() { return Err(ChunkError::Malformed); }
+        let end = c.pos;
+        c.space();
+        if c.take(b'=') {
+            c.space();
+            if !c.value() { return Err(ChunkError::Malformed); }
+        } else {
+            c.pos = end;
+        }
+    }
+    size.ok_or(ChunkError::TooLarge)
+}
+
+/// What the decoder answers to a chunk line and its ending: the size, or the error at the final LF.
+#[cfg(test)]
+fn decoded_chunk_size(line: &[u8], left: usize) -> Result<usize, ChunkError> {
+    let mut chunks = Chunks::new(left);
+    let mut body = Vec::new();
+    for &byte in line {
+        assert!(matches!(chunks.push(byte, &mut body, left), Ok(false)), "{:?}", line);
+    }
+    assert!(matches!(chunks.push(b'\r', &mut body, left), Ok(false)), "{:?}", line);
+    let done = chunks.push(b'\n', &mut body, left)?;
+    assert!(!done && body.is_empty());
+    match chunks.state {
+        ChunkState::FinalCr => Ok(0),
+        ChunkState::Data(size) => Ok(size),
+        _ => panic!("no size after {:?}", line),
+    }
+}
+
+#[test]
+fn hex_digits_token_bytes_and_optional_whitespace_are_the_listed_ones() {
+    let tokens = b"!#$%&'*+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~";
+    for byte in 0..=u8::MAX {
+        let digit = b"0123456789abcdef".iter().position(|other| *other == byte)
+            .or(b"0123456789ABCDEF".iter().position(|other| *other == byte));
+        assert_eq!(hex(byte), digit.map(|value| value as u8));
+        assert_eq!(token(byte), tokens.contains(&byte));
+        assert_eq!(ows(byte), b" \t".contains(&byte));
+    }
+}
+
+#[test]
+fn every_short_chunk_line_is_read_the_same_by_both_readers() {
+    // One byte of each kind that the grammar tells apart, and one that it never allows outside quotes. The next test
+    // covers control bytes, which it doesn't allow in quotes either.
+    let alphabet = b"1c ;=x\"\\,";
+    let (mut sizes, mut malformed, mut large) = (0, 0, 0);
+    for length in 0..=6 {
+        let mut picks = vec![0; length];
+        loop {
+            let line: Vec<u8> = picks.iter().map(|pick| alphabet[*pick]).collect();
+            for left in [0x1c, 0x1b] {
+                match (decoded_chunk_size(&line, left), reference_chunk_size(&line, left)) {
+                    (Ok(size), Ok(reference)) if size == reference => sizes += 1,
+                    (Err(ChunkError::Malformed), Err(ChunkError::Malformed)) => malformed += 1,
+                    (Err(ChunkError::TooLarge), Err(ChunkError::TooLarge)) => large += 1,
+                    _ => panic!("another answer to {:?} with {} bytes left", line, left),
+                }
+            }
+            let Some(place) = picks.iter().rposition(|pick| *pick + 1 < alphabet.len()) else { break };
+            picks[place] += 1;
+            for later in place + 1..length { picks[later] = 0; }
+        }
+    }
+    assert!(sizes > 1000 && malformed > 1000 && large > 1000);
+}
+
+#[test]
+fn every_byte_at_every_place_of_a_chunk_line_is_read_the_same_by_both_readers() {
+    let line = b"0A \t;\tname \t=\t \"q\\\"\\\\\xff\" ; b = c;d";
+    for place in 0..=line.len() {
+        for byte in 0..=u8::MAX {
+            // A CR or LF can't be part of a line. The tests of the decoder's states cover them.
+            if byte == b'\r' || byte == b'\n' { continue; }
+            for replace in [false, true] {
+                if replace && place == line.len() { continue; }
+                let mut changed = line[..place].to_vec();
+                changed.push(byte);
+                changed.extend_from_slice(&line[if replace { place + 1 } else { place }..]);
+                for left in [9, 10, 4096] {
+                    let same = match (decoded_chunk_size(&changed, left), reference_chunk_size(&changed, left)) {
+                        (Ok(size), Ok(reference)) => size == reference,
+                        (Err(ChunkError::Malformed), Err(ChunkError::Malformed)) => true,
+                        (Err(ChunkError::TooLarge), Err(ChunkError::TooLarge)) => true,
+                        _ => false,
+                    };
+                    assert!(same, "another answer to {:?} with {} bytes left", changed, left);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_size_over_the_budget_is_malformed_when_the_rest_of_its_line_is() {
+    // Values around the budget, past the word size and with leading zeros.
+    let sizes: &[&[u8]] = &[b"11", b"000011", b"ffffffffffffffff", b"10000000000000000", b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"];
+    let good: &[&[u8]] = &[b"", b";a", b" ; a = b", b";a=\"\\\"\""];
+    let bad: &[&[u8]] = &[b" ", b"g", b";", b";a=", b";a ", b";a=\"", b";a=\"\\\"", b";a=\"b\"c", b",", b"=1"];
+    for &size in sizes {
+        for &rest in good {
+            let mut line = size.to_vec();
+            line.extend_from_slice(rest);
+            assert!(matches!(decoded_chunk_size(&line, 16), Err(ChunkError::TooLarge)), "{:?}", line);
+        }
+        for &rest in bad {
+            let mut line = size.to_vec();
+            line.extend_from_slice(rest);
+            assert!(matches!(decoded_chunk_size(&line, 16), Err(ChunkError::Malformed)), "{:?}", line);
+        }
+    }
+    assert!(matches!(decoded_chunk_size(b"0000000000000000000000010", 16), Ok(16)));
+}
+
+#[test]
+fn both_ways_to_store_a_body_end_at_the_same_byte_with_the_same_payload() {
+    // The sizes of the chunks.
+    let bodies: &[&[usize]] = &[&[], &[1], &[2, 1], &[1, 1, 1], &[17], &[3, 16, 2]];
+    for &sizes in bodies {
+        let mut wire = Vec::new();
+        let mut payload = Vec::new();
+        for &size in sizes {
+            match size {
+                17 => wire.extend_from_slice(b"11"),
+                16 => wire.extend_from_slice(b"010 ;last=\";\""),
+                _ => wire.push(b'0' + size as u8),
+            }
+            wire.extend_from_slice(b"\r\n");
+            for _ in 0..size {
+                // The payload holds the bytes that delimit chunks, so only the count can end one.
+                let byte = b"\r\n0;"[payload.len() % 4];
+                wire.push(byte);
+                payload.push(byte);
+            }
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        let end = wire.len();
+        wire.extend_from_slice(b"GET / HTTP/1.1\r\n");
+        for limit in 0..payload.len() + 3 {
+            // `read_chunks` keeps the whole body. `BodyReader` takes each byte out and lowers its limit instead.
+            let (mut whole, mut parts) = (Chunks::new(limit), Chunks::new(limit));
+            let (mut body, mut taken, mut left) = (Vec::new(), Vec::new(), limit);
+            let mut stopped = None;
+            for (index, &byte) in wire.iter().enumerate() {
+                let mut part = Vec::new();
+                let answer = whole.push(byte, &mut body, limit);
+                let same = match (&answer, parts.push(byte, &mut part, left)) {
+                    (Ok(done), Ok(other)) => *done == other,
+                    (Err(ChunkError::TooLarge), Err(ChunkError::TooLarge)) => true,
+                    _ => false,
+                };
+                assert!(same && part.len() <= 1 && body.len() <= limit);
+                left -= part.len();
+                taken.extend_from_slice(&part);
+                assert_eq!(body, taken);
+                if !matches!(answer, Ok(false)) {
+                    stopped = Some((index + 1, answer.is_ok()));
+                    break;
+                }
+            }
+            if payload.len() <= limit {
+                assert_eq!(stopped, Some((end, true)));
+                assert_eq!(body, payload);
+            } else {
+                // Refused at the end of the line that names too much, before any byte of that chunk.
+                let Some((index, false)) = stopped else { panic!("{} bytes within {}", payload.len(), limit) };
+                assert!(index < end && wire[index - 1] == b'\n' && payload.starts_with(&body));
+            }
+            // The production loops take payload in runs, as long as the input and the reservation allow.
+            for allowed in [1, 2, 3, 5, usize::MAX] {
+                let (mut runs, mut stored, mut next) = (Chunks::new(limit), Vec::new(), 0);
+                let ended = loop {
+                    let count = runs.take_payload(allowed.min(wire.len() - next));
+                    if count != 0 {
+                        assert!(count <= allowed);
+                        stored.extend_from_slice(&wire[next..next + count]);
+                        next += count;
+                        continue;
+                    }
+                    let before = stored.len();
+                    let answer = runs.push(wire[next], &mut stored, limit);
+                    assert_eq!(stored.len(), before);
+                    next += 1;
+                    match answer {
+                        Ok(false) => (),
+                        Ok(true) => break true,
+                        Err(error) => {
+                            assert!(matches!(error, ChunkError::TooLarge));
+                            break false;
+                        }
+                    }
+                };
+                assert_eq!(stopped, Some((next, ended)));
+                assert_eq!(stored, body);
+            }
+        }
+    }
 }
 
 #[test]

@@ -1,0 +1,400 @@
+-- The decoder completes exactly the correctly encoded bodies within its limits, each at its last line feed.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.fang.crate.proofs.Chunks use size_fits
+from Rattle.fang.specs.Chunks use Decoded, Encoded, Next, admitted, complete, encoded, joined, line, line_limit, plain,
+    push, read, returned, sized, start, step, with_payload
+from Rattle.fang.types use protocol-ChunkError as Error, protocol-ChunkState as State, protocol-Chunks as Chunks,
+    protocol-chunks-Place as Place
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from native.Bool use eqb
+from native.List use length, length-append, take, take_left
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev at_line : List ℕ → ℕ → ℕ → Chunks
+at_line text used budget = record { state = State.Size; line = text; overhead = used; overhead_limit = budget }
+
+abbrev in_state : State → ℕ → ℕ → Chunks
+in_state state used budget = record { state = state; line = []; overhead = used; overhead_limit = budget }
+
+last_byte : (text : List ℕ) (b : ℕ) → returned (text ++ (b ∷ [])) ≡ eqb b 13
+last_byte [] b = grind
+last_byte (a ∷ []) b = grind
+last_byte (a ∷ c ∷ text) b = grind (last_byte (c ∷ text) b, length-append (c ∷ text) (b ∷ []))
+
+-- No place in a line takes a carriage return or a line feed.
+no_ending : (p : Place) (b : ℕ) (next : Place) → step p b ≡ Some next → (eqb b 13 ≡ false) × (eqb b 10 ≡ false)
+no_ending Place.Start b next taken = grind
+no_ending Place.Digits b next taken = grind
+no_ending Place.Gap b next taken = grind
+no_ending Place.BeforeName b next taken = grind
+no_ending Place.Name b next taken = grind
+no_ending Place.AfterName b next taken = grind
+no_ending Place.BeforeValue b next taken = grind
+no_ending Place.Value b next taken = grind
+no_ending Place.Quoted b next taken = grind
+no_ending Place.Escaped b next taken = grind
+no_ending Place.Closed b next taken = grind
+
+abbrev Plain : List ℕ → Type 0
+Plain text = (left : ℕ) (p : Place) (size : Option ℕ) (n : ℕ) → read left p size text ≡ Ok n → plain text ≡ true
+
+plain_step : (left b : ℕ) (rest : List ℕ) (p : Place) (size : Option ℕ) (n : ℕ) (taken : Option Place)
+    → step p b ≡ taken
+    → elim taken [ None ↦ Err Error.Malformed | Some next ↦ read left next (sized left next size b) rest ] ≡ Ok n
+    → Plain rest → plain (b ∷ rest) ≡ true
+plain_step left b rest p size n None taken read_well later = absurd (grind only read_well)
+plain_step left b rest p size n (Some next) taken read_well later =
+    grind (no_ending p b next taken, later left next (sized left next size b) n read_well)
+
+a_line_is_plain : (text : List ℕ) → Plain text
+a_line_is_plain [] left p size n read_well = refl
+a_line_is_plain (b ∷ rest) left p size n read_well =
+    plain_step left b rest p size n (step p b) refl read_well (a_line_is_plain rest)
+
+-- The bytes of a line are kept until its ending.
+line_kept : (text before wire : List ℕ) (used budget left : ℕ)
+    → plain text ≡ true → returned before ≡ false
+    → length before + length text + 2 ≤ line_limit → used + length text ≤ budget
+    → complete (at_line before used budget) left (text ++ wire)
+    ≡ complete (at_line (before ++ text) (used + length text) budget) left wire
+line_kept [] before wire used budget left even unended short within = grind (append-nil before)
+line_kept (b ∷ text) before wire used budget left even unended short within =
+    grind (last_byte before b, append_assoc before (b ∷ []) text, length-append before (b ∷ []),
+        line_kept text (before ++ (b ∷ [])) wire (suc used) budget left)
+
+still_open : (text before : List ℕ) → plain text ≡ true → returned before ≡ false → returned (before ++ text) ≡ false
+still_open [] before even unended = grind (append-nil before)
+still_open (b ∷ text) before even unended =
+    grind (last_byte before b, append_assoc before (b ∷ []) text, still_open text (before ++ (b ∷ [])))
+
+line_ended : (text wire : List ℕ) (used budget left n : ℕ)
+    → returned text ≡ false → length text + 2 ≤ line_limit → used + 2 ≤ budget → line left text ≡ Ok n
+    → complete (at_line text used budget) left (13 ∷ 10 ∷ wire)
+    ≡ complete (in_state (cond (eqb n 0) State.FinalCr (State.Data n)) (used + 2) budget) left wire
+line_ended text wire used budget left n unended short within read_well =
+    grind (last_byte text 13, length-append text (13 ∷ []), take_left text (13 ∷ []))
+
+whole_line : (text wire : List ℕ) (used budget left n : ℕ) (state : State)
+    → length text + 2 ≤ line_limit → used + length text + 2 ≤ budget → line left text ≡ Ok n
+    → cond (eqb n 0) State.FinalCr (State.Data n) ≡ state
+    → complete (at_line [] used budget) left (text ++ (13 ∷ 10 ∷ wire))
+    ≡ complete (in_state state (used + length text + 2) budget) left wire
+whole_line text wire used budget left n state short within read_well chosen =
+    let even : plain text ≡ true = a_line_is_plain text left Place.Start (Some 0) n read_well in
+    line_kept text [] (13 ∷ 10 ∷ wire) used budget left even refl (omega only short) (omega only within)
+        ∙ line_ended text wire (used + length text) budget left n (still_open text [] even refl) short within read_well
+        ∙ ap (λ s. complete (in_state s (used + length text + 2) budget) left wire) chosen
+
+-- The data of a chunk goes to the body, whatever bytes it holds.
+data_stored : (bytes wire : List ℕ) (b used budget left : ℕ) → suc (length bytes) ≤ left
+    → complete (in_state (State.Data (suc (length bytes))) used budget) left (b ∷ (bytes ++ wire))
+    ≡ with_payload (b ∷ bytes) (complete (in_state State.DataCr used budget) (left - suc (length bytes)) wire)
+data_stored [] wire b used budget left room = grind
+data_stored (next ∷ bytes) wire b used budget left room = grind (data_stored bytes wire next used budget (left - 1))
+
+data_ended : (wire : List ℕ) (used budget left : ℕ) → used + 2 ≤ budget
+    → complete (in_state State.DataCr used budget) left (13 ∷ 10 ∷ wire)
+    ≡ complete (at_line [] (used + 2) budget) left wire
+data_ended wire used budget left within = grind
+
+body_ended : (rest : List ℕ) (used budget left : ℕ) → used + 2 ≤ budget
+    → complete (in_state State.FinalCr used budget) left (13 ∷ 10 ∷ rest) ≡ Some ([], rest)
+body_ended rest used budget left within = grind
+
+abbrev Decodes : Encoded → List ℕ → List ℕ → Type 0
+Decodes chunks last rest = (used budget room left : ℕ) → used + room ≤ budget → admitted left room chunks last
+    → complete (at_line [] used budget) left (encoded chunks last rest) ≡ Some (joined chunks, rest)
+
+no_more_chunks : (last rest : List ℕ) → Decodes [] last rest
+no_more_chunks last rest used budget room left within fitting =
+    whole_line last (13 ∷ 10 ∷ rest) used budget left 0 State.FinalCr fitting.1 (omega only (within, fitting.2))
+            fitting.0 (grind)
+        ∙ body_ended rest (used + length last + 2) budget left (omega only (within, fitting.2))
+
+one_more_chunk : (text bytes : List ℕ) (more : Encoded) (last rest : List ℕ)
+    → Decodes more last rest → Decodes ((text, bytes) ∷ more) last rest
+one_more_chunk text [] more last rest later used budget room left within fitting = absurd (omega only fitting.1)
+one_more_chunk text (b ∷ bytes) more last rest later used budget room left within fitting =
+    let after : List ℕ = encoded more last rest in
+    let framed : used + (length text + 4) ≤ budget = omega only (within, fitting.3) in
+    whole_line text (b ∷ (bytes ++ (13 ∷ 10 ∷ after))) used budget left (suc (length bytes))
+            (State.Data (suc (length bytes))) fitting.2 (omega only framed) fitting.0 (grind)
+        ∙ data_stored bytes (13 ∷ 10 ∷ after) b (used + length text + 2) budget left (size_fits left text _ fitting.0)
+        ∙ ap (with_payload (b ∷ bytes))
+            (data_ended after (used + length text + 2) budget (left - suc (length bytes)) (omega only framed)
+                ∙ later (used + length text + 2 + 2) budget (room - (length text + 4)) (left - suc (length bytes))
+                    (omega only (within, fitting.3)) fitting.4)
+
+every_body_decodes : (chunks : Encoded) (last rest : List ℕ) → Decodes chunks last rest
+every_body_decodes [] last rest = no_more_chunks last rest
+every_body_decodes (chunk ∷ more) last rest =
+    one_more_chunk chunk.0 chunk.1 more last rest (every_body_decodes more last rest)
+
+-- A correct body within its limits ends exactly at its last line feed, whatever follows it, and gives the data of
+-- its chunks in order.
+pub a_correct_body_is_decoded : (limit : ℕ) (chunks : Encoded) (last rest : List ℕ)
+    → admitted limit (start limit).overhead_limit chunks last
+    → complete (start limit) limit (encoded chunks last rest) ≡ Some (joined chunks, rest)
+a_correct_body_is_decoded limit chunks last rest fitting =
+    every_body_decodes chunks last rest 0 (start limit).overhead_limit (start limit).overhead_limit limit
+        (omega) fitting
+
+-- ---- The other direction: nothing else is accepted
+
+-- What bytes that begin a chunk say: whole chunks, a last line and what follows the body.
+abbrev Whole : ℕ → ℕ → List ℕ → List ℕ → List ℕ → Type 0
+Whole left room bytes payload rest =
+    (chunks : Encoded) × (last : List ℕ) × (bytes ≡ encoded chunks last rest) × (payload ≡ joined chunks)
+        × admitted left room chunks last
+
+-- What the rest of a body says from each state, when the decoder has taken it.
+abbrev Says : State → List ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ → Type 0
+Says State.Size text used budget left wire payload rest =
+    Whole left (budget - used + length text) (text ++ wire) payload rest
+Says (State.Data n) text used budget left wire payload rest =
+    (bytes : List ℕ) × (after : List ℕ) × (tail : List ℕ) × (length bytes ≡ n)
+        × (wire ≡ bytes ++ (13 ∷ 10 ∷ after)) × (payload ≡ bytes ++ tail) × (used + 2 ≤ budget)
+        × Whole (left - n) (budget - (used + 2)) after tail rest
+Says State.DataCr text used budget left wire payload rest =
+    (after : List ℕ) × (wire ≡ 13 ∷ 10 ∷ after) × (used + 2 ≤ budget)
+        × Whole left (budget - (used + 2)) after payload rest
+Says State.DataLf text used budget left wire payload rest =
+    (after : List ℕ) × (wire ≡ 10 ∷ after) × (used + 1 ≤ budget)
+        × Whole left (budget - (used + 1)) after payload rest
+Says State.FinalCr text used budget left wire payload rest =
+    (wire ≡ 13 ∷ 10 ∷ rest) × (payload ≡ []) × (used + 2 ≤ budget)
+Says State.FinalLf text used budget left wire payload rest =
+    (wire ≡ 10 ∷ rest) × (payload ≡ []) × (used + 1 ≤ budget)
+
+
+unpacked : (front : List ℕ) (result : Decoded) (payload rest : List ℕ)
+    → with_payload front result ≡ Some (payload, rest)
+    → (tail : List ℕ) × (result ≡ Some (tail, rest)) × (payload ≡ front ++ tail)
+unpacked front None payload rest same = absurd (grind only same)
+unpacked front (Some (tail, more)) payload rest same = (tail, grind only same, grind only same)
+
+-- A line whose last byte is a carriage return is what stands before it, and that byte.
+return_is_last : (text : List ℕ) → returned text ≡ true → take (length text - 1) text ++ (13 ∷ []) ≡ text
+return_is_last [] ends = absurd (grind only ends)
+return_is_last (a ∷ []) ends = grind
+return_is_last (a ∷ c ∷ text) ends = grind (return_is_last (c ∷ text))
+
+-- The last line and the end of the body after it.
+last_line_closes : (front : List ℕ) (used budget left : ℕ) (wire payload rest : List ℕ)
+    → length front + 2 ≤ line_limit → length front + 2 ≤ used → line left front ≡ Ok 0
+    → Says State.FinalCr [] used budget left wire payload rest
+    → Whole left (budget - used + (length front + 2)) (front ++ (13 ∷ 10 ∷ wire)) payload rest
+last_line_closes front used budget left wire payload rest short kept read_well (then, none, within) =
+    ([], front, ap (λ w. front ++ (13 ∷ 10 ∷ w)) then, none, (read_well, short, omega only (within, kept)))
+
+-- A size line, its data and what the bytes after them say.
+chunk_line_closes : (front : List ℕ) (used budget left : ℕ) (wire payload rest : List ℕ) (n : ℕ)
+    → 0 < n → length front + 2 ≤ line_limit → length front + 2 ≤ used → line left front ≡ Ok n
+    → Says (State.Data n) [] used budget left wire payload rest
+    → Whole left (budget - used + (length front + 2)) (front ++ (13 ∷ 10 ∷ wire)) payload rest
+chunk_line_closes front used budget left wire payload rest n some short kept read_well
+    (bytes, after, tail, long, then, stored, within, (chunks, last, follow, joins, fitting)) =
+    ((front, bytes) ∷ chunks, last, grind only (then, follow), grind only (stored, joins, append_assoc),
+        (grind only (read_well, long), omega only (some, long), short, omega only (within, kept),
+            subst (λ m. admitted (left - m) (budget - used + (length front + 2) - (length front + 4)) chunks last)
+                (sym long)
+                (subst (λ r. admitted (left - n) r chunks last) (omega only (within, kept)) fitting)))
+
+-- What a call says when it takes a byte of a size line.
+abbrev LineTaken : List ℕ → ℕ → ℕ → ℕ → ℕ → Chunks → Bool → Type 0
+LineTaken text b used budget left next done =
+    (used < budget) × (length text < line_limit) × (done ≡ false)
+        × ((next ≡ at_line (text ++ (b ∷ [])) (used + 1) budget)
+            ⊎ ((n : ℕ) × (b ≡ 10) × (returned text ≡ true) × (line left (take (length text - 1) text) ≡ Ok n)
+                × (next ≡ in_state (cond (eqb n 0) State.FinalCr (State.Data n)) (used + 1) budget)))
+
+line_taken : (text : List ℕ) (b used budget left : ℕ) (next : Chunks) (done : Bool)
+    → push (at_line text used budget) b left ≡ Ok (next, done) → LineTaken text b used budget left next done
+line_taken text b used budget left next done taken =
+    by_case (eqb b 10) (returned text) (line left (take (length text - 1) text)) refl refl refl
+    where
+    by_case : (feed back : Bool) (size : Result ℕ Error) → eqb b 10 ≡ feed → returned text ≡ back
+        → line left (take (length text - 1) text) ≡ size → LineTaken text b used budget left next done
+    by_case true true (Ok n) fed ended read_well =
+        (grind only (taken, fed, ended, read_well), grind only (taken, fed, ended, read_well),
+            grind only (taken, fed, ended, read_well),
+            inr (n, grind only fed, ended, read_well, grind only (taken, fed, ended, read_well)))
+    by_case true true (Err error) fed ended read_badly = absurd (grind only (taken, fed, ended, read_badly))
+    by_case true false size fed ended read_it = absurd (grind only (taken, fed, ended))
+    by_case false true size fed ended read_it = absurd (grind only (taken, fed, ended))
+    by_case false false size fed ended read_it =
+        (grind only (taken, fed, ended), grind only (taken, fed, ended), grind only (taken, fed, ended),
+            inl (grind only (taken, fed, ended)))
+
+-- The decoder in a state. Only the line state has bytes of a line.
+abbrev decoder : State → List ℕ → ℕ → ℕ → Chunks
+decoder State.Size text used budget = at_line text used budget
+decoder state text used budget = in_state state used budget
+
+abbrev Counted : State → List ℕ → ℕ → Type 0
+Counted State.Size text used = length text ≤ used
+Counted _ text used = 0 ≤ used
+
+abbrev Told : List ℕ → List ℕ → Type 0
+Told wire rest = (state : State) (text : List ℕ) (used budget left : ℕ) (payload : List ℕ) → Counted state text used
+    → complete (decoder state text used budget) left wire ≡ Some (payload, rest)
+    → Says state text used budget left wire payload rest
+
+same_whole : (left other room more : ℕ) (bytes wire payload stored rest : List ℕ)
+    → left ≡ other → room ≡ more → bytes ≡ wire → payload ≡ stored
+    → Whole left room bytes payload rest → Whole other more wire stored rest
+same_whole left other room more bytes wire payload stored rest limits rooms begins stores
+    (chunks, last, follow, joins, fitting) =
+    (chunks, last, sym begins ∙ follow, sym stores ∙ joins,
+        subst (λ l. admitted l more chunks last) limits (subst (λ r. admitted left r chunks last) rooms fitting))
+
+line_goes_on : (text : List ℕ) (b used budget left : ℕ) (wire payload rest : List ℕ) → Told wire rest
+    → length text ≤ used → used < budget
+    → complete (at_line (text ++ (b ∷ [])) (used + 1) budget) left wire ≡ Some (payload, rest)
+    → Whole left (budget - used + length text) (text ++ (b ∷ wire)) payload rest
+line_goes_on text b used budget left wire payload rest later kept within went =
+    let longer : length (text ++ (b ∷ [])) ≡ length text + 1 = length-append text (b ∷ []) in
+    same_whole left left (budget - (used + 1) + length (text ++ (b ∷ []))) (budget - used + length text)
+        ((text ++ (b ∷ [])) ++ wire) (text ++ (b ∷ wire)) payload payload rest
+        refl (omega only (longer, within)) (append_assoc text (b ∷ []) wire) refl
+        (later State.Size (text ++ (b ∷ [])) (used + 1) budget left payload (omega only (longer, kept)) went)
+
+line_is_read : (front : List ℕ) (used budget left : ℕ) (wire payload rest : List ℕ) (n : ℕ) → Told wire rest
+    → length front + 2 ≤ line_limit → length front + 2 ≤ used → line left front ≡ Ok n
+    → complete (in_state (cond (eqb n 0) State.FinalCr (State.Data n)) used budget) left wire ≡ Some (payload, rest)
+    → Whole left (budget - used + (length front + 2)) (front ++ (13 ∷ 10 ∷ wire)) payload rest
+line_is_read front used budget left wire payload rest zero later short kept read_well went =
+    last_line_closes front used budget left wire payload rest short kept read_well
+        (later State.FinalCr [] used budget left payload (omega) (grind only went))
+line_is_read front used budget left wire payload rest (suc n) later short kept read_well went =
+    chunk_line_closes front used budget left wire payload rest (suc n) (omega) short kept read_well
+        (later (State.Data (suc n)) [] used budget left payload (omega) (grind only went))
+
+line_ends : (text : List ℕ) (b used budget left : ℕ) (wire payload rest : List ℕ) (n : ℕ) → Told wire rest
+    → length text ≤ used → used < budget → length text < line_limit
+    → b ≡ 10 → returned text ≡ true → line left (take (length text - 1) text) ≡ Ok n
+    → complete (in_state (cond (eqb n 0) State.FinalCr (State.Data n)) (used + 1) budget) left wire
+    ≡ Some (payload, rest)
+    → Whole left (budget - used + length text) (text ++ (b ∷ wire)) payload rest
+line_ends text b used budget left wire payload rest n later kept within short feed ended read_well went =
+    let front : List ℕ = take (length text - 1) text in
+    let whole : front ++ (13 ∷ []) ≡ text = return_is_last text ended in
+    let long : length front + 1 ≡ length text = sym (length-append front (13 ∷ [])) ∙ ap length whole in
+    same_whole left left (budget - (used + 1) + (length front + 2)) (budget - used + length text)
+        (front ++ (13 ∷ 10 ∷ wire)) (text ++ (b ∷ wire)) payload payload rest
+        refl (omega only (long, within))
+        (sym (append_assoc front (13 ∷ []) (10 ∷ wire)) ∙ ap (λ t. t ++ (10 ∷ wire)) whole
+            ∙ ap (λ x. text ++ (x ∷ wire)) (sym feed)) refl
+        (line_is_read front (used + 1) budget left wire payload rest n later (omega only (long, short))
+            (omega only (long, kept)) read_well went)
+
+size_told : (text : List ℕ) (b used budget left : ℕ) (wire payload rest : List ℕ) (taken : Next) → Told wire rest
+    → length text ≤ used → push (at_line text used budget) b left ≡ taken
+    → elim taken [
+            Err _ ↦ None
+          | Ok next ↦ cond next.1 (Some ([], wire)) (with_payload [] (complete next.0 (left - 0) wire))
+        ] ≡ Some (payload, rest)
+    → Whole left (budget - used + length text) (text ++ (b ∷ wire)) payload rest
+size_told text b used budget left wire payload rest (Err error) later kept taken went = absurd (grind only went)
+size_told text b used budget left wire payload rest (Ok (next, true)) later kept taken went =
+    absurd (grind only ((line_taken text b used budget left next true taken).2))
+size_told text b used budget left wire payload rest (Ok (next, false)) later kept taken went =
+    go (unpacked [] (complete next (left - 0) wire) payload rest went)
+        (line_taken text b used budget left next false taken)
+    where
+    go : ((tail : List ℕ) × (complete next (left - 0) wire ≡ Some (tail, rest)) × (payload ≡ [] ++ tail))
+        → LineTaken text b used budget left next false
+        → Whole left (budget - used + length text) (text ++ (b ∷ wire)) payload rest
+    go (tail, went_on, stored) (within, short, more, inl goes) =
+        line_goes_on text b used budget left wire payload rest later kept within (grind only (went_on, stored, goes))
+    go (tail, went_on, stored) (within, short, more, inr (n, feed, ended, read_well, goes)) =
+        line_ends text b used budget left wire payload rest n later kept within short feed ended read_well
+            (grind only (went_on, stored, goes))
+
+data_told : (n b used budget left : ℕ) (wire payload rest : List ℕ) → Told wire rest
+    → complete (in_state (State.Data n) used budget) left (b ∷ wire) ≡ Some (payload, rest)
+    → Says (State.Data n) [] used budget left (b ∷ wire) payload rest
+data_told zero b used budget left wire payload rest later went = absurd (grind only went)
+data_told (suc zero) b used budget left wire payload rest later went =
+    go (unpacked (b ∷ []) (complete (in_state State.DataCr used budget) (left - 1) wire) payload rest (grind only went))
+    where
+    go : ((tail : List ℕ) × (complete (in_state State.DataCr used budget) (left - 1) wire ≡ Some (tail, rest))
+            × (payload ≡ (b ∷ []) ++ tail))
+        → Says (State.Data 1) [] used budget left (b ∷ wire) payload rest
+    go (tail, went_on, stored) =
+        let (after, then, within, whole) = later State.DataCr [] used budget (left - 1) tail (omega) went_on in
+        (b ∷ [], after, tail, refl, ap (λ w. b ∷ w) then, stored, within, whole)
+data_told (suc (suc n)) b used budget left wire payload rest later went =
+    go (unpacked (b ∷ []) (complete (in_state (State.Data (suc n)) used budget) (left - 1) wire) payload rest
+        (grind only went))
+    where
+    go : ((tail : List ℕ) × (complete (in_state (State.Data (suc n)) used budget) (left - 1) wire ≡ Some (tail, rest))
+            × (payload ≡ (b ∷ []) ++ tail))
+        → Says (State.Data (suc (suc n))) [] used budget left (b ∷ wire) payload rest
+    go (tail, went_on, stored) =
+        let (bytes, after, more, long, then, joins, within, whole) =
+            later (State.Data (suc n)) [] used budget (left - 1) tail (omega) went_on in
+        (b ∷ bytes, after, more, ap suc long, ap (λ w. b ∷ w) then, stored ∙ ap (λ t. b ∷ t) joins, within,
+            same_whole (left - 1 - suc n) (left - suc (suc n)) (budget - (used + 2)) (budget - (used + 2))
+                after after more more rest (omega) refl refl refl whole)
+
+return_told : (b used budget left : ℕ) (wire payload rest : List ℕ) → Told wire rest
+    → complete (in_state State.DataCr used budget) left (b ∷ wire) ≡ Some (payload, rest)
+    → Says State.DataCr [] used budget left (b ∷ wire) payload rest
+return_told b used budget left wire payload rest later went =
+    let (after, then, within, whole) = later State.DataLf [] (used + 1) budget left payload (omega) (grind only went) in
+    (after, grind only (went, then), omega only within,
+        same_whole left left (budget - (used + 1 + 1)) (budget - (used + 2)) after after payload payload rest
+            refl (omega) refl refl whole)
+
+feed_told : (b used budget left : ℕ) (wire payload rest : List ℕ) → Told wire rest
+    → complete (in_state State.DataLf used budget) left (b ∷ wire) ≡ Some (payload, rest)
+    → Says State.DataLf [] used budget left (b ∷ wire) payload rest
+feed_told b used budget left wire payload rest later went =
+    (wire, grind only went, grind only went,
+        same_whole left left (budget - (used + 1) + 0) (budget - (used + 1)) wire wire payload payload rest
+            refl (omega) refl refl
+            (later State.Size [] (used + 1) budget left payload (omega) (grind only went)))
+
+final_return_told : (b used budget left : ℕ) (wire payload rest : List ℕ) → Told wire rest
+    → complete (in_state State.FinalCr used budget) left (b ∷ wire) ≡ Some (payload, rest)
+    → Says State.FinalCr [] used budget left (b ∷ wire) payload rest
+final_return_told b used budget left wire payload rest later went =
+    let (then, none, within) = later State.FinalLf [] (used + 1) budget left payload (omega) (grind only went) in
+    (grind only (went, then), none, omega only within)
+
+final_feed_told : (b used budget left : ℕ) (wire payload rest : List ℕ)
+    → complete (in_state State.FinalLf used budget) left (b ∷ wire) ≡ Some (payload, rest)
+    → Says State.FinalLf [] used budget left (b ∷ wire) payload rest
+final_feed_told b used budget left wire payload rest went =
+    (grind only went, grind only went, grind only went)
+
+told : (wire rest : List ℕ) → Told wire rest
+told [] rest state text used budget left payload kept went = absurd (grind only went)
+told (b ∷ wire) rest State.Size text used budget left payload kept went =
+    size_told text b used budget left wire payload rest (push (at_line text used budget) b left) (told wire rest)
+        kept refl went
+told (b ∷ wire) rest (State.Data n) text used budget left payload kept went =
+    data_told n b used budget left wire payload rest (told wire rest) went
+told (b ∷ wire) rest State.DataCr text used budget left payload kept went =
+    return_told b used budget left wire payload rest (told wire rest) went
+told (b ∷ wire) rest State.DataLf text used budget left payload kept went =
+    feed_told b used budget left wire payload rest (told wire rest) went
+told (b ∷ wire) rest State.FinalCr text used budget left payload kept went =
+    final_return_told b used budget left wire payload rest (told wire rest) went
+told (b ∷ wire) rest State.FinalLf text used budget left payload kept went =
+    final_feed_told b used budget left wire payload rest went
+
+-- Whatever bytes arrive, a body that the decoder completes is a correct one within its limits, the payload is the
+-- data of its chunks in order, and `rest` is what follows its last line feed.
+pub only_a_correct_body_is_decoded : (limit : ℕ) (wire payload rest : List ℕ)
+    → complete (start limit) limit wire ≡ Some (payload, rest)
+    → (chunks : Encoded) × (last : List ℕ) × (wire ≡ encoded chunks last rest) × (payload ≡ joined chunks)
+        × admitted limit (start limit).overhead_limit chunks last
+only_a_correct_body_is_decoded limit wire payload rest went =
+    same_whole limit limit ((start limit).overhead_limit - 0 + 0) (start limit).overhead_limit wire wire payload payload
+        rest refl (omega) refl refl
+        (told wire rest State.Size [] 0 (start limit).overhead_limit limit payload (omega) went)

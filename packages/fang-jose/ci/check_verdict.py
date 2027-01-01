@@ -2141,6 +2141,7 @@ FANG_SOURCE_PATHS = [
     "src/protocol.rt",
     "src/protocol/binary_headers.rt",
     "src/protocol/chunk_data.rt",
+    "src/protocol/chunks.rt",
     "src/protocol/edges.rt",
     "src/protocol/framing.rt",
     "src/protocol/head_lines.rt",
@@ -3059,13 +3060,15 @@ def verify(value, provider, target, ledger, head):
         # proof/spec inventory, without claiming its whole runtime proved.
         fang_owner, fang_root = external_root("fang", "fang")
         fang_specs = tuple(fang_root + "specs/" + name for name in
-                           ("ContextSlots.antt", "Cors.antt", "Edges.antt", "Framing.antt", "HeadLines.antt",
-                            "Html.antt", "InputErrors.antt", "JsonStrings.antt", "Lib.antt", "LineBytes.antt",
-                            "Mime.antt", "RecordErrors.antt", "TextInput.antt", "TrustedProxies.antt", "Whitespace.antt"))
+                           ("Chunks.antt", "ContextSlots.antt", "Cors.antt", "Edges.antt", "Framing.antt",
+                            "HeadLines.antt", "Html.antt", "InputErrors.antt", "JsonStrings.antt", "Lib.antt",
+                            "LineBytes.antt", "Mime.antt", "RecordErrors.antt", "TextInput.antt",
+                            "TrustedProxies.antt", "Whitespace.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
-                            ("ContextSlots.antt", "Cors.antt", "Edges.antt", "Framing.antt", "HeadLines.antt",
-                             "Html.antt", "InputErrors.antt", "Invariants.antt", "JsonStrings.antt", "Lib.antt",
-                             "LineBytes.antt", "Mime.antt", "TextInput.antt", "TrustedProxies.antt", "Whitespace.antt"))
+                            ("ChunkBodies.antt", "ChunkRuns.antt", "Chunks.antt", "ContextSlots.antt", "Cors.antt",
+                             "Edges.antt", "Framing.antt", "HeadLines.antt", "Html.antt", "InputErrors.antt",
+                             "Invariants.antt", "JsonStrings.antt", "Lib.antt", "LineBytes.antt", "Mime.antt",
+                             "TextInput.antt", "TrustedProxies.antt", "Whitespace.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS
                                   if name != "src/lib.rt")
         fang_c, fang_t, fang_y = shared("fang", "fang", fang_owner, fang_root + "src/lib.rt",

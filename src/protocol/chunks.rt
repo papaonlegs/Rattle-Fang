@@ -1,0 +1,204 @@
+#![dialect(Rattle)]
+
+//! The HTTP/1 chunked coding: what a chunk line says, and what the decoder does with each byte of a body.
+//! Extensions are checked and ignored. Trailer fields are refused.
+
+use std::vec::Vec;
+use super::chunk_data;
+use super::line_bytes::token;
+use super::whitespace::ows;
+use super::{ChunkError, ChunkState, Chunks};
+use crate::chunk_size::{self, hex};
+
+/// The most bytes in a chunk line, with its line ending.
+const CHUNK_LINE_LIMIT: usize = 1024;
+/// The framing bytes that every body may use.
+const CHUNK_OVERHEAD_LIMIT: usize = 65536;
+/// Bodies that are allowed to be large may use one framing byte for this many body bytes.
+const BYTES_PER_OVERHEAD: usize = 16;
+
+/// Where a chunk line stands between two of its bytes.
+#[derive(Clone, Copy)]
+enum Place {
+    /// Before the first digit.
+    Start,
+    Digits,
+    /// In whitespace that only another extension may follow.
+    Gap,
+    BeforeName,
+    Name,
+    AfterName,
+    BeforeValue,
+    Value,
+    Quoted,
+    Escaped,
+    /// After the closing quote.
+    Closed,
+}
+
+#[total]
+fn quoted(byte: u8, escaped: bool) -> Option<Place>
+    ensures { result ≡ specs.chunks.quoted byte escaped }
+{
+    if byte != b'\t' && (byte < b' ' || byte == 127) { return None; }
+    if escaped { return Some(Place::Quoted); }
+    if byte == b'"' { return Some(Place::Closed); }
+    if byte == b'\\' { return Some(Place::Escaped); }
+    Some(Place::Quoted)
+}
+
+/// The place after one more byte. The specification chooses by place first. That would be a jump through a table
+/// for almost every byte of a short extension, and not every processor predicts those, so this looks at the byte
+/// first and then asks whether the place allows it.
+#[total]
+fn step(place: Place, byte: u8) -> Option<Place>
+    ensures { result ≡ specs.chunks.step place byte }
+{
+    if matches!(place, Place::Quoted | Place::Escaped) { return quoted(byte, matches!(place, Place::Escaped)); }
+    if byte == b';' {
+        if matches!(place, Place::Start | Place::BeforeName | Place::BeforeValue) { return None; }
+        return Some(Place::BeforeName);
+    }
+    if byte == b'=' {
+        if matches!(place, Place::Name | Place::AfterName) { return Some(Place::BeforeValue); }
+        return None;
+    }
+    if ows(byte) {
+        if matches!(place, Place::Start) { return None; }
+        if matches!(place, Place::BeforeName | Place::BeforeValue) { return Some(place); }
+        if matches!(place, Place::Name | Place::AfterName) { return Some(Place::AfterName); }
+        return Some(Place::Gap);
+    }
+    if matches!(place, Place::Start | Place::Digits) {
+        if hex(byte).is_some() { return Some(Place::Digits); }
+        return None;
+    }
+    if byte == b'"' {
+        if matches!(place, Place::BeforeValue) { return Some(Place::Quoted); }
+        return None;
+    }
+    if !token(byte) { return None; }
+    if matches!(place, Place::BeforeName | Place::Name) { return Some(Place::Name); }
+    if matches!(place, Place::BeforeValue | Place::Value) { return Some(Place::Value); }
+    None
+}
+
+/// Whether a name, a value or a quoted text simply goes on. Most bytes of an extension do that, so they skip
+/// the choice in `step`.
+#[total]
+fn continues(place: Place, byte: u8) -> bool
+    ensures { result ≡ specs.chunks.continues place byte }
+{
+    match place {
+        Place::Name | Place::Value => token(byte),
+        Place::Quoted => byte != b'"' && byte != b'\\' && (byte == b'\t' || (byte >= b' ' && byte != 127)),
+        _ => false,
+    }
+}
+
+/// The value of a further digit of the size.
+#[total]
+fn size_digit(place: Place, byte: u8) -> Option<u8>
+    ensures { result ≡ specs.chunks.size_digit place byte }
+{
+    if matches!(place, Place::Start | Place::Digits) { hex(byte) } else { None }
+}
+
+/// The size with one more digit. None once it is more than `left`.
+#[total]
+fn grown(size: Option<usize>, digit: u8, left: usize) -> Option<usize>
+    ensures { result ≡ specs.chunks.grown left size digit }
+{
+    let Some(n) = size else { return None; };
+    chunk_size::step(n, digit, left)
+}
+
+/// The size that a chunk line without its line ending declares. The whole line is checked before a size
+/// of more than `left` is refused, so a line that is wrong as well is malformed.
+#[total]
+fn read_line(line: &[u8], left: usize) -> Result<usize, ChunkError>
+    ensures { result ≡ specs.chunks.line left line.now }
+{
+    let mut place = Place::Start;
+    let mut size = Some(0);
+    for &byte in line {
+        if continues(place, byte) { continue; }
+        if let Some(digit) = size_digit(place, byte) {
+            size = grown(size, digit, left);
+            place = Place::Digits;
+            continue;
+        }
+        let Some(next) = step(place, byte) else { return Err(ChunkError::Malformed); };
+        place = next;
+    }
+    if !matches!(place, Place::Digits | Place::Name | Place::Value | Place::Closed) {
+        return Err(ChunkError::Malformed);
+    }
+    match size {
+        Some(size) => Ok(size),
+        None => Err(ChunkError::TooLarge),
+    }
+}
+
+impl Chunks {
+    #[total]
+    pub(crate) fn new(body_limit: usize) -> Chunks
+        ensures { result ≡ specs.chunks.start body_limit }
+    {
+        let scaled = body_limit / BYTES_PER_OVERHEAD;
+        let overhead_limit = if scaled > CHUNK_OVERHEAD_LIMIT { scaled } else { CHUNK_OVERHEAD_LIMIT };
+        Chunks { state: ChunkState::Size, line: Vec::new(), overhead: 0, overhead_limit }
+    }
+
+    /// Take one byte of a chunked body. `limit` covers `body` and the chunks to come. True means that the
+    /// byte was the last one of the body, so the next byte belongs to another message. A `body` that is already
+    /// longer than `limit` gets no more payload. After an error the decoder must not be used again.
+    #[total]
+    pub(crate) fn push(&mut self, byte: u8, body: &mut Vec<u8>, limit: usize) -> Result<bool, ChunkError>
+        ensures { specs.chunks.Answers (specs.chunks.push self.old byte (limit - length body.old)) result self.new }
+        ensures payload { body.new ≡ body.old ++ specs.chunks.added self.old byte }
+    {
+        if let ChunkState::Data(left) = self.state {
+            let Some(next) = chunk_data::consume(body, left, byte) else { return Err(ChunkError::Malformed); };
+            self.state = if next == 0 { ChunkState::DataCr } else { ChunkState::Data(next) };
+            return Ok(false);
+        }
+        if self.overhead >= self.overhead_limit { return Err(ChunkError::TooLarge); }
+        self.overhead += 1;
+        match self.state {
+            // A line feed reads the line on a branch of its own. In a separate function, the compiler would put
+            // `read_line` into that function and call the whole of it for every byte of a line.
+            ChunkState::Size => {
+                let len = self.line.len();
+                if len >= CHUNK_LINE_LIMIT { return Err(ChunkError::TooLarge); }
+                let returned = len > 0 && self.line[len - 1] == b'\r';
+                if byte == b'\n' {
+                    if !returned { return Err(ChunkError::Malformed); }
+                    let _ = self.line.pop();
+                    let used = body.len();
+                    let left = if used < limit { limit - used } else { 0 };
+                    let size = match read_line(&self.line, left) {
+                        Ok(size) => size,
+                        Err(error) => return Err(error),
+                    };
+                    self.line.clear();
+                    self.state = if size == 0 { ChunkState::FinalCr } else { ChunkState::Data(size) };
+                } else {
+                    if returned { return Err(ChunkError::Malformed); }
+                    self.line.push(byte);
+                }
+                Ok(false)
+            }
+            ChunkState::DataCr | ChunkState::DataLf => {
+                if chunk_data::delimiter(&mut self.state, byte) { Ok(false) } else { Err(ChunkError::Malformed) }
+            }
+            ChunkState::FinalCr => {
+                if byte != b'\r' { return Err(ChunkError::Malformed); }
+                self.state = ChunkState::FinalLf;
+                Ok(false)
+            }
+            ChunkState::FinalLf => if byte == b'\n' { Ok(true) } else { Err(ChunkError::Malformed) },
+            ChunkState::Data(_) => Err(ChunkError::Malformed),
+        }
+    }
+}

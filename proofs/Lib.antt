@@ -1,6 +1,9 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod ChunkBodies
+pub mod ChunkRuns
+pub mod Chunks
 pub mod ContextSlots
 pub mod Cors
 pub mod Edges
@@ -47,6 +50,8 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-d
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-delimiter-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-impl-Chunks-take_payload-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-step-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-hex-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-line_bytes-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as context-slots-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
@@ -67,6 +72,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-length24-d
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-stream31-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-frame_end-default_tactic
 
+pub ruleset protocol-chunks-default_tactic = (auto, append-nil)
 pub ruleset protocol-edges-default_tactic = (auto, get_elem?-eq-none)
 
 pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs

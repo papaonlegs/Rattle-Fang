@@ -17,6 +17,10 @@ impl Chunks {
             (self.new.line ≡ self.old.line) × (self.new.overhead ≡ self.old.overhead)
                 × (self.new.overhead_limit ≡ self.old.overhead_limit)
         }
+        ensures run {
+            (result ≡ specs.chunks.run_length self.old available)
+                × (self.new ≡ specs.chunks.after_run self.old result)
+        }
     {
         let ChunkState::Data(left) = self.state else { return 0; };
         let count = left.min(available);
