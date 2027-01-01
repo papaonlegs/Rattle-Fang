@@ -1012,69 +1012,6 @@ fn returned_rows() -> io::Result<()> {
     Ok(())
 }
 
-fn consume_named(stream: &mut TcpStream, hit: bool) -> io::Result<()> {
-    let tags: &[u8] = if hit { b"BDES" } else { b"CPBDES" };
-    for tag in tags {
-        let mut header = [0; 5];
-        stream.read_exact(&mut header)?;
-        assert_eq!(header[0], *tag);
-        let mut body = vec![0; u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize - 4];
-        stream.read_exact(&mut body)?;
-        match *tag {
-            b'C' => assert_eq!(body.as_slice(), b"Sfang_a\0"),
-            b'P' => assert_eq!(body.as_slice(), b"fang_a\0INSERT INTO items VALUES(1)\0\0\0"),
-            b'B' => assert_eq!(body.as_slice(), b"\0fang_a\0\0\0\0\0\0\x01\0\x01"),
-            _ => (),
-        }
-    }
-    Ok(())
-}
-
-// A prepared insert does not change what a lost COMMIT means.
-fn prepared_lost_commit() -> io::Result<()> {
-    const INSERTED: &[u8] = b"2\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0Z\0\0\0\x05T";
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    let t = thread::spawn(move || -> io::Result<()> {
-        let mut stream = peer(listener, AUTHENTICATED_IDLE)?;
-        for hit in [false, true] {
-            consume_query(&mut stream, BEGIN_WRITE)?;
-            stream.write_all(BEGUN)?;
-            consume_named(&mut stream, hit)?;
-            if !hit { stream.write_all(b"3\0\0\0\x041\0\0\0\x04")?; }
-            stream.write_all(INSERTED)?;
-            consume_query(&mut stream, b"\0COMMIT\0\0\0")?;
-            stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0bCOMMIT\0")?;
-            if !hit { stream.write_all(b"Z\0\0\0\x05I")?; }
-        }
-        stream.shutdown(std::net::Shutdown::Write)?;
-        let mut byte = [0; 1];
-        assert_eq!(stream.read(&mut byte)?, 0);
-        Ok(())
-    });
-    let timeout = Duration::from_secs(2);
-    let pool = Pool::loopback_trust(port, "fang", "fang", 1, timeout).unwrap()
-        .with_controlled_reads(&["SELECT 1"], 1).unwrap()
-        .with_scoped_inserts(&["INSERT INTO items VALUES(1)"]).unwrap().with_prepared_inserts(1).unwrap();
-    for (parses, hits) in [(1, 0), (1, 1)] {
-        let report = pool.checkout(timeout).unwrap().settle_transaction(TransactionMode::ScopedReadCommittedWrite,
-            timeout, &AtomicBool::new(false), |tx| {
-                tx.execute_many("INSERT INTO items VALUES(1)", &[&[]])?;
-                Ok(Settlement::<(), ()>::Commit(()))
-            });
-        let inserts = report.inserts.unwrap();
-        assert_eq!((inserts.parses, inserts.hits), (parses, hits));
-        if hits == 0 {
-            assert_eq!((report.outcome, report.disposition), (TransactionOutcome::Committed(()), Disposition::Returned));
-        } else {
-            assert_eq!((report.outcome, report.disposition), (TransactionOutcome::CommitUnknown(Error::Io), Disposition::Retired));
-        }
-    }
-    t.join().unwrap()?;
-    println!("Prepared inserts keep an unknown commit and retire the session");
-    Ok(())
-}
-
 fn main() -> io::Result<()> {
     refuse(b"R\0\0\0\x08\0\0\0\x03", Error::AuthenticationRequired)?;
     refuse(b"R\xff\xff\xff\xff", Error::Limit)?;
@@ -1094,7 +1031,6 @@ fn main() -> io::Result<()> {
     settled_retirement()?;
     pipelined_replies()?;
     returned_rows()?;
-    prepared_lost_commit()?;
     println!("Malformed peer, deadline and pool reset tests passed");
     Ok(())
 }

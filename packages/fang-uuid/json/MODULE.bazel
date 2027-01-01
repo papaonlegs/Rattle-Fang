@@ -10,5 +10,5 @@ git_override(
 
 bazel_dep(name = "fang_uuid", version = "0.1.0")
 local_path_override(module_name = "fang_uuid", path = "..")
-bazel_dep(name = "fang", version = "0.2.0")
+bazel_dep(name = "fang", version = "0.2.1")
 local_path_override(module_name = "fang", path = "../../..")

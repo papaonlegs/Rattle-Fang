@@ -199,8 +199,11 @@ Even the 100-connection case has only one active client.
 ### Start a transaction with its first read
 
 A scoped transaction that begins with a registered read can send both in one
-exchange. This opt-in saves one round trip. No measurement supports a gain in
-latency or CPU yet. `settle_transaction` stays the default and the control.
+exchange. This opt-in saves one round trip. On one shared runner a read and an
+insert finished 24% more transactions per second with one connection and 17%
+more with 100, and [P99 fell by 16% and 14%](../../benchmarks/optional/postgres.md#opt-in-variants).
+A read before a batch of 100 rows showed no clear difference.
+`settle_transaction` stays the default and the control.
 
 ```rust
 let report = scoped.checkout(wait)?.settle_transaction_with_read(COUNT, &[], wait, &stop, |tx, first| {
@@ -354,27 +357,9 @@ For a dedicated writer pool, chain `with_controlled_inserts(templates)` after `w
 For repositories using `SessionOperations` and `CountedSessionOperations`, choose `with_scoped_inserts(inserts)` **instead of** `with_controlled_inserts(inserts)` after `with_controlled_reads(reads, slots)`. The dedicated pool, exact registration and audit requirements above still apply. The generic traits and the default pool keep their existing signatures.
 
 1. Start on a clean lease with `query_command_with_timeout`. Send exactly `BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE`, no parameters, tag `BEGIN`, expected state `InTransaction`. Ordinary `begin()` still selects strict reset.
-2. Run only registered reads and inserts. For one counted insert, use `query_dml_with_timeout` with `DmlPolicy::InsertOne` and `InTransaction`. Check the provisional count, including zero on a conflict. The caller still owns authorization, collision checks, cancellation and transaction-local settings. By default, only reads stay prepared.
+2. Run only registered reads and inserts. For one counted insert, use `query_dml_with_timeout` with `DmlPolicy::InsertOne` and `InTransaction`. Check the provisional count, including zero on a conflict. The caller still owns authorization, collision checks, cancellation and transaction-local settings. The cache holds prepared reads only.
 3. Finish with the exact `COMMIT` or `ROLLBACK` command, matching tag, no parameters and expected state `Idle`. A synchronized failed insert requires rollback. A failed declared commit retires the transport even on local validation failure. Never replay a write with an unknown outcome.
 4. Release only after confirmation. A lease left in a transaction closes on release or drop. Unregistered reads and writes inside a scoped transaction fail locally. An earlier strict operation makes the entire lease strict.
-
-### Keep registered inserts prepared
-
-A scoped pool parses every insert as an unnamed statement. Call `with_prepared_inserts(slots)` after `with_scoped_inserts` to keep 1–16 of them prepared on each connection. This opt-in applies to `execute_many`, `execute` and `query_dml_with_timeout` with a registered insert. The number of exchanges and all results stay the same. No measurement supports a gain yet. Compare both settings on your workload.
-
-```rust
-let scoped = dedicated_pool.with_controlled_reads(&[COUNT], 1)?
-    .with_scoped_inserts(&[INSERT])?
-    .with_prepared_inserts(1)?;
-```
-
-* The key is the exact template and the ordered parameter types, including those of typed nulls. The inserts have their own LRU and names, so they do not evict a prepared read.
-* A miss closes the name, then parses it. An entry stays only after its whole batch succeeds. After an error, the next use parses again.
-* A confirmed rollback keeps the entries. A strict reset clears them, and a new connection starts without any. As for prepared reads, drain and recreate the pool for a migration that changes the audited assumptions.
-* `execute_returning` always parses an unnamed statement.
-* `lease.insert_stats()` returns the parses, the hits and the request bytes of registered inserts for this physical session, also without this opt-in. `SettlementReport::inserts` holds the final values. Read hits stay in `SessionStats::cache_hits`.
-
-[`transaction_bench.py`](tests/transaction_bench.py) compares the two settings with the arguments `prepared single batch mixed` after the executable. The [secure probe](../fang-postgres-secure/README.md) has the mode `prepared-write`, with `scoped-write` as its control. Both print the insert counters to standard error.
 
 See the [typed write test](tests/backend.rt) for a commit, rollback, duplicate insert and the strict fallback. [The peer test](tests/peer.rt) drops the final ready message after a counted insert and COMMIT.
 

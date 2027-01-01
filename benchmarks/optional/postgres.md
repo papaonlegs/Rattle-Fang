@@ -50,23 +50,67 @@ Hosted artifacts expire after 30 days.
 
 ## Opt-in variants
 
-The `postgres-variants` profile measures the two opt-ins of
-[#809](https://github.com/hvckfy/Rattle-Fang/issues/809) separately. There is
-no result yet. The baseline is the managed scoped transaction. One arm adds
-[prepared inserts](../../packages/fang-postgres/README.md#keep-registered-inserts-prepared),
-the other sends
-[BEGIN with the first read](../../packages/fang-postgres/README.md#start-a-transaction-with-its-first-read).
-A control repeats the baseline in both arms. Six pairs alternate the order for
-pools of 1 and 100. The driver checks the exchanges, resets, read hits, insert
-parses and insert reuses of every sample. It records each latency, the CPU time
-of the client and of the whole PostgreSQL container, the request bytes of the
-inserts and the peak client memory.
+[#809](https://github.com/hvckfy/Rattle-Fang/issues/809) asked for a separate
+measurement of two opt-ins of the managed scoped transaction:
 
-The rule is fixed before the first run. An opt-in **gains** in a cell if
+- **Pipelined.** [BEGIN with the first read](../../packages/fang-postgres/README.md#start-a-transaction-with-its-first-read)
+  in one exchange.
+- **Prepared.** Registered inserts that stay prepared on each connection.
+
+A control repeats the baseline in both arms. Six pairs alternate the order for
+pools of 1 and 100. The driver checks the exchanges, resets and read hits of
+every sample. It records each latency, the CPU time of the client and of the
+whole PostgreSQL container and the peak client memory.
+
+The rule was fixed before the run. An opt-in **gains** in a cell if
 throughput rises, or client and server CPU together fall, in all six pairs with
 a median beyond the largest change of the control. It **regresses** if
 throughput falls or P99 rises by more than 3% in the median and in at least
 five pairs, again beyond the control. An opt-in without a gain in any cell
-is removed. A combined arm follows only if both gain. The
-[TLS probe](../../packages/fang-postgres-secure/README.md#measure-synchronization)
-counts TLS reads for the same variants on a real server.
+is removed. A combined arm follows only if both gain.
+
+[Hosted run 53000698267, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/53000698267)
+measured the [recorded checkout](runs.csv) on one Ubuntu 24.04 VM with four
+CPUs of an Intel Xeon Platinum 8573C. All 168 samples with 168,000 timed
+transactions completed. Each change is the median of six paired changes. CPU
+adds the client and the PostgreSQL container.
+
+| Pool | Change | Work | Tx/s before / after | Tx/s | Pairs up | CPU | Pairs down | P50 | P99 |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | control | single | 2,564 / 2,574 | +1.0% | 3/6 | −1.6% | 4/6 | −1.4% | +1.5% |
+| 1 | control | mixed | 2,109 / 2,138 | +0.9% | 3/6 | −1.1% | 4/6 | +0.1% | −0.9% |
+| 1 | prepared | single | 2,591 / 2,637 | +2.6% | 5/6 | −8.6% | 5/6 | −3.5% | −3.8% |
+| 1 | prepared | batch | 1,160 / 1,183 | +0.8% | 4/6 | −0.5% | 4/6 | −1.5% | −2.9% |
+| 1 | prepared | mixed | 2,236 / 2,157 | −2.7% | 2/6 | +7.3% | 2/6 | +4.1% | −3.8% |
+| 1 | pipelined | mixed | 2,097 / 2,569 | **+24.1%** | 6/6 | −21.8% | 6/6 | −19.2% | −16.3% |
+| 1 | pipelined | mixed-batch | 1,036 / 1,093 | +9.4% | 5/6 | +10.0% | 3/6 | −6.8% | −6.2% |
+| 100 | control | single | 2,422 / 2,384 | −2.1% | 2/6 | +24.9% | 0/6 | +2.5% | +1.2% |
+| 100 | control | mixed | 1,996 / 1,986 | −1.0% | 2/6 | +1.1% | 2/6 | +1.5% | +2.9% |
+| 100 | prepared | single | 2,417 / 2,476 | +1.7% | 4/6 | −0.1% | 3/6 | −1.4% | −5.7% |
+| 100 | prepared | batch | 1,078 / 1,079 | +1.9% | 3/6 | −3.3% | 6/6 | −3.7% | −2.8% |
+| 100 | prepared | mixed | 1,955 / 2,038 | +4.8% | 6/6 | −4.6% | 4/6 | −4.8% | −2.3% |
+| 100 | pipelined | mixed | 1,966 / 2,303 | **+17.4%** | 6/6 | −4.5% | 6/6 | −15.2% | −14.0% |
+| 100 | pipelined | mixed-batch | 944 / 1,029 | +9.0% | 5/6 | −1.0% | 4/6 | −5.8% | −6.6% |
+
+- **Pipelined gains** for a read and one insert at both pool sizes: three
+  exchanges instead of four, and throughput up in all six pairs. Before a batch
+  of 100 rows throughput rose in five pairs, which is no gain under the rule.
+- **Prepared gains nowhere,** so the driver no longer has it. It saved up to
+  51% of the request bytes of a single insert, but the exchanges stay the same.
+  The closest cell is mixed work with a pool of 100. Its median of +4.80% is
+  just below the largest change of the mixed control, 4.84%.
+- Neither meets the rule for a regression. Peak client memory did not change.
+- The control moves by up to 9.9% in throughput and 53% in CPU within one pair.
+  Only one client is active, and the database runs on the same four CPUs.
+  Treat the size of the effect as a value for this runner.
+
+The profile now measures the pipelined opt-in with a control for the same work.
+On a real server with TLS the [probe](../../packages/fang-postgres-secure/README.md#measure-synchronization)
+counted 40 TLS reads for ten managed transactions and 30 for ten pipelined
+ones, both with the buffered reader and with
+[either OpenSSL provider](https://github.com/hvckfy/Rattle-Fang/actions/runs/53000734318).
+
+[All 168 sample summaries](postgres-variants.csv) retain the pairing. The
+artifact `measurements-postgres-variants-53000698267-1` has each latency.
+SHA-256 of its `samples.jsonl` is
+`8bb1c80ae818b27ac0784a48d491d4f2d666cd3e4f31bcfd1fcce5ec882e70c6`.

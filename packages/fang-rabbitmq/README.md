@@ -4,7 +4,7 @@ A standalone bounded synchronous AMQP 0-9-1 client for RabbitMQ. Native package 
 
 ## Install and use
 
-Use `bazel_dep(name = "fang_rabbitmq", version = "0.1.0")` with local override to this checkout package until a separate registry release exists. Select Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1; the [independent Fang consumer](tests/fang-consumer/MODULE.bazel) also pins local Fang 0.2.0. The optional [TLS adapter](tls/README.md) is a separate module using the previously reviewed OpenSSL adapter. No new FFI is introduced. Use verified peer-authenticated TLS for remote endpoints; `connect_loopback` deliberately refuses non-loopback plaintext and is for isolated local fixtures only.
+Use `bazel_dep(name = "fang_rabbitmq", version = "0.1.0")` with local override to this checkout package until a separate registry release exists. Select Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1; the [independent Fang consumer](tests/fang-consumer/MODULE.bazel) also pins local Fang 0.2.1. The optional [TLS adapter](tls/README.md) is a separate module using the previously reviewed OpenSSL adapter. No new FFI is introduced. Use verified peer-authenticated TLS for remote endpoints; `connect_loopback` deliberately refuses non-loopback plaintext and is for isolated local fixtures only.
 
 ```rattle
 use fang_rabbitmq::{Credentials, Options, PublishOutcome};

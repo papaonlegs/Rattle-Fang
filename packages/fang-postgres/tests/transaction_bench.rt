@@ -69,7 +69,6 @@ fn main() -> Result<(), Error> {
     let pool = if scoped {
         pool.with_controlled_reads(&[READ], 1)?.with_scoped_inserts(&[INSERT])?
     } else { pool };
-    let pool = if api == "prepared" { pool.with_prepared_inserts(1)? } else { pool };
     let mode = if scoped { TransactionMode::ScopedReadCommittedWrite } else { TransactionMode::ReadCommittedWrite };
     let mut setup = pool.checkout(WAIT)?;
     setup.query("CREATE TABLE public.transaction_probe(n int)", &[])?;
@@ -92,18 +91,6 @@ fn main() -> Result<(), Error> {
             }
         }
     }
-    // Include the warmup wave. The columns above stay the same for every API.
-    let (mut parses, mut hits, mut bytes) = (0, 0, 0);
-    let mut leases = Vec::new();
-    for _ in 0..capacity { leases.push(pool.checkout(WAIT)?); }
-    for db in leases {
-        let inserts = db.insert_stats().ok_or(Error::Closed)?;
-        parses += inserts.parses;
-        hits += inserts.hits;
-        bytes += inserts.request_bytes;
-        db.release()?;
-    }
-    eprintln!("registered inserts: {} parses, {} hits, {} request bytes", parses, hits, bytes);
     let mut end = pool.checkout(WAIT)?;
     end.query("DROP TABLE public.transaction_probe", &[])?;
     end.release()

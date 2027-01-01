@@ -11,9 +11,9 @@ import sys
 import tempfile
 
 
-def child(args, notes=None):
+def child(args):
     with tempfile.TemporaryFile() as output:
-        with subprocess.Popen(args, stdout=output, stderr=notes) as proc:
+        with subprocess.Popen(args, stdout=output) as proc:
             _, status, usage = os.wait4(proc.pid, 0)
             proc.returncode = os.waitstatus_to_exitcode(status)
             if proc.returncode:
@@ -46,26 +46,18 @@ def variants(exe, arm, case):
     """One opt-in of the managed scoped transaction, or the control that repeats the baseline."""
     pool, change, work = case
     api = change if arm == "changed" and change != "control" else "managed"
-    with tempfile.TemporaryFile() as notes:
-        before = server_cpu_us()
-        rows, sample = child([exe, pool, "scoped", api, work], notes)
-        server = server_cpu_us() - before
-        notes.seek(0)
-        parses, reused, size = map(int, re.fullmatch(
-            rb"registered inserts: (\d+) parses, (\d+) hits, (\d+) request bytes\n", notes.read()).groups())
+    before = server_cpu_us()
+    rows, sample = child([exe, pool, "scoped", api, work])
+    server = server_cpu_us() - before
     assert len(rows) == 1000 and all(len(row) == 4 for row in rows)
     exchanges, resets, hits, times = zip(*rows)
     begin, read = 1, work.startswith("mixed")
     # BEGIN, the insert or its batch, COMMIT, and the read unless BEGIN carries it.
     assert set(exchanges) == {begin + 2 + (read and api != "pipelined")}, set(exchanges)
     assert sum(resets) == 0 and sum(hits) == 1000 * read
-    # The warmup wave is included, and a batch parses once. Prepared inserts parse once on each connection.
-    assert parses + reused == 1000 + int(pool)
-    assert parses == (int(pool) if api == "prepared" else 1000 + int(pool)), parses
     ordered = sorted(times)
-    sample.update(api=api, exchanges=sum(exchanges), hits=sum(hits), insert_parses=parses, insert_hits=reused,
-                  insert_request_bytes=size, server_cpu_us=server, server_cpu_us_op=server / len(times),
-                  latency_ns=times, p50_us=ordered[499] / 1000, p95_us=ordered[949] / 1000,
+    sample.update(api=api, exchanges=sum(exchanges), hits=sum(hits), server_cpu_us=server,
+                  server_cpu_us_op=server / len(times), latency_ns=times, p50_us=ordered[499] / 1000, p95_us=ordered[949] / 1000,
                   p99_us=ordered[989] / 1000, completed=len(times), ops_s=len(times) * 1e9 / sum(times))
     return sample
 
@@ -125,8 +117,7 @@ def main(name, exe):
             ["1", "100"], ["strict", "scoped"], ["single", "batch", "mixed"])),
         "postgres-variants": (variants, ["baseline", "changed"], [
             (pool, change, work) for pool in ("1", "100") for change, works in (
-                ("control", ("single", "mixed")), ("prepared", ("single", "batch", "mixed")),
-                ("pipelined", ("mixed", "mixed-batch"))) for work in works]),
+                ("control", ("mixed", "mixed-batch")), ("pipelined", ("mixed", "mixed-batch"))) for work in works]),
         "workers": (workers, ["local", "executor"], itertools.product(
             ["1", "4", "16"], ["steady", "saturated"])),
         "secrets": (secrets, ["local", "owned"], [("96",)]),

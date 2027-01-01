@@ -2,7 +2,7 @@
 
 Optional, independently versioned package for compact signed JWTs. Adding Fang alone does not pull in this package, OpenSSL, network I/O or a clock. This is **one explicitly configured HS256 profile**, not a general JOSE implementation. It delegates the entire MAC operation and fixed-length comparison to the existing `fang-crypto` provider. No cryptographic primitive is implemented here.
 
-The provider chain selects the already-shared optional [OpenSSL backend](../fang-openssl-backend/README.md): source-pinned private OpenSSL 3.5.10 by default, or explicit system mode at build configuration. This package introduces no additional backend, FFI contract or runtime selection. The hosted consumer uses Fang's current module version (0.2.0) with a local source override; it does not represent a published JOSE release.
+The provider chain selects the already-shared optional [OpenSSL backend](../fang-openssl-backend/README.md): source-pinned private OpenSSL 3.5.10 by default, or explicit system mode at build configuration. This package introduces no additional backend, FFI contract or runtime selection. The hosted consumer uses Fang's current module version (0.2.1) with a local source override; it does not represent a published JOSE release.
 
 ## Trust boundary
 

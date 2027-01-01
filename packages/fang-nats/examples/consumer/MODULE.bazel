@@ -1,6 +1,6 @@
 module(name = "fang_nats_consumer")
 
-bazel_dep(name = "fang", version = "0.2.0")
+bazel_dep(name = "fang", version = "0.2.1")
 bazel_dep(name = "fang_nats", version = "0.1.0")
 bazel_dep(name = "rattle")
 

@@ -1071,117 +1071,6 @@ fn returning_writes() -> Result<(), Error> {
     Ok(())
 }
 
-const PREPARED: &str = "SELECT name, statement FROM pg_catalog.pg_prepared_statements ORDER BY name COLLATE \"C\"";
-const ADD_ONCE: &str = "INSERT INTO public.prepared_items VALUES ($1) ON CONFLICT DO NOTHING";
-const ADD_NEW: &str = "INSERT INTO public.prepared_items VALUES ($1)";
-const ADD_LATER: &str = "INSERT INTO public.prepared_later VALUES ($1)";
-
-// The counts of one batch and the parses, hits and exchanges that it added.
-fn prepared_batch(pool: &Pool, sql: &str, rows: &[&[Parameter<'_>]], commit: bool) -> Result<(Vec<u64>, [u64; 3]), Error> {
-    let lease = pool.checkout(TIMEOUT)?;
-    let (before, inserts) = (lease.stats().unwrap(), lease.insert_stats().unwrap());
-    let report = lease.settle_transaction(TransactionMode::ScopedReadCommittedWrite, TIMEOUT, &AtomicBool::new(false), |tx| {
-        let counts = tx.execute_many(sql, rows)?;
-        if commit { Ok(Settlement::Commit(counts)) } else { Ok(Settlement::Refuse(counts)) }
-    });
-    assert_eq!((report.failure, report.cleanup, report.disposition), (None, Ok(()), Disposition::Returned));
-    let (after, total) = (report.stats.unwrap(), report.inserts.unwrap());
-    assert_eq!((after.resets, after.cache_hits), (before.resets, before.cache_hits));
-    assert!(total.request_bytes > inserts.request_bytes);
-    let counts = match report.outcome {
-        TransactionOutcome::Committed(counts) if commit => counts,
-        TransactionOutcome::Refused(counts) if !commit => counts,
-        _ => panic!("unexpected outcome"),
-    };
-    Ok((counts, [total.parses - inserts.parses, total.hits - inserts.hits, after.exchanges - before.exchanges]))
-}
-
-fn prepared_names(pool: &Pool, expected: &[(&str, &str)]) -> Result<(), Error> {
-    let mut lease = pool.checkout(TIMEOUT)?;
-    let rows = lease.query(PREPARED, &[])?.rows;
-    lease.release()?;
-    assert_eq!(rows.len(), expected.len());
-    for (row, (name, sql)) in rows.iter().zip(expected.iter()) {
-        assert_eq!(row, &vec![Field::Text(name.as_bytes().to_vec()), Field::Text(sql.as_bytes().to_vec())]);
-    }
-    Ok(())
-}
-
-fn prepared_inserts() -> Result<(), Error> {
-    let mut observer = connect()?;
-    observer.query("CREATE TABLE public.prepared_items(n int PRIMARY KEY)", &[])?;
-    let stop = AtomicBool::new(false);
-    let scoped = |reads: usize| -> Result<Pool, Error> {
-        Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?
-            .with_controlled_reads(&[PREPARED, BACKEND], reads)?.with_scoped_inserts(&[ADD_ONCE, ADD_NEW, ADD_LATER])
-    };
-    let control = scoped(0)?;
-    let pool = scoped(0)?.with_prepared_inserts(2)?;
-    let (one, two): (&[Parameter<'_>], &[Parameter<'_>]) = (&[Parameter::I32(1)], &[Parameter::I32(2)]);
-    const PARSE: [u64; 3] = [1, 0, 3];
-    const HIT: [u64; 3] = [0, 1, 3];
-
-    // Same results and exchanges with and without named inserts. A rollback
-    // removes the row, not the statement.
-    for (pool, again) in [(&control, PARSE), (&pool, HIT)] {
-        assert_eq!(prepared_batch(pool, ADD_ONCE, &[one], false)?, (vec![1], PARSE));
-        assert_eq!(prepared_batch(pool, ADD_ONCE, &[one, two, one], true)?, (vec![1, 1, 0], again));
-        assert_eq!(prepared_batch(pool, ADD_ONCE, &[one], true)?, (vec![0], again));
-        observer.query("TRUNCATE public.prepared_items", &[])?;
-    }
-    prepared_names(&control, &[])?;
-    prepared_names(&pool, &[("fang_a", ADD_ONCE)])?;
-
-    // Parameter types are part of the key, and the oldest entry leaves first.
-    let long: &[Parameter<'_>] = &[Parameter::I64(3)];
-    assert_eq!(prepared_batch(&pool, ADD_ONCE, &[long], true)?, (vec![1], PARSE));
-    assert_eq!(prepared_batch(&pool, ADD_NEW, &[&[Parameter::I32(4)]], true)?, (vec![1], PARSE));
-    prepared_names(&pool, &[("fang_a", ADD_NEW), ("fang_b", ADD_ONCE)])?;
-    assert_eq!(prepared_batch(&pool, ADD_ONCE, &[long], true)?, (vec![0], HIT));
-    assert_eq!(prepared_batch(&pool, ADD_ONCE, &[one], true)?, (vec![1], PARSE));
-    prepared_names(&pool, &[("fang_a", ADD_ONCE), ("fang_b", ADD_ONCE)])?;
-
-    // A rejected Bind or Parse leaves the session usable after the rollback.
-    let mut lease = pool.checkout(TIMEOUT)?;
-    let pid = backend_pid(&lease.query(BACKEND, &[])?.rows);
-    lease.release()?;
-    let five: &[Parameter<'_>] = &[Parameter::I32(5)];
-    assert_eq!(prepared_batch(&pool, ADD_NEW, &[five], true)?, (vec![1], PARSE));
-    for (sql, code) in [(ADD_NEW, *b"23505"), (ADD_LATER, *b"42P01")] {
-        let report = pool.checkout(TIMEOUT)?.transaction(TransactionMode::ScopedReadCommittedWrite, TIMEOUT, &stop, |tx| {
-            tx.execute_many(sql, &[five])?;
-            Ok(Decision::<(), ()>::Commit(()))
-        });
-        assert_eq!((report.outcome, report.release), (TransactionOutcome::Failed(Error::Database(code)), Ok(())));
-    }
-    observer.query("CREATE TABLE public.prepared_later(n int)", &[])?;
-    assert_eq!(prepared_batch(&pool, ADD_NEW, &[&[Parameter::I32(6)]], true)?, (vec![1], PARSE));
-    assert_eq!(prepared_batch(&pool, ADD_LATER, &[five], true)?, (vec![1], PARSE));
-    assert_eq!(prepared_batch(&pool, ADD_NEW, &[&[Parameter::I32(7)]], true)?, (vec![1], HIT));
-    let mut lease = pool.checkout(TIMEOUT)?;
-    assert_eq!(backend_pid(&lease.query(BACKEND, &[])?.rows), pid);
-
-    // A strict statement resets the session and its names.
-    let parses = lease.insert_stats().unwrap().parses;
-    lease.query("SELECT 1", &[])?;
-    lease.release()?;
-    prepared_names(&pool, &[])?;
-    assert_eq!(prepared_batch(&pool, ADD_ONCE, &[one], true)?, (vec![0], PARSE));
-    assert_eq!(pool.checkout(TIMEOUT)?.insert_stats().unwrap().parses, parses + 1);
-    // Dropping that lease retired the session. Another one starts empty.
-    assert_eq!(pool.checkout(TIMEOUT)?.insert_stats().unwrap().parses, 0);
-    assert_eq!(prepared_batch(&pool, ADD_ONCE, &[one], true)?, (vec![0], PARSE));
-
-    // Reads and inserts have separate names and slots.
-    let both = scoped(1)?.with_prepared_inserts(1)?;
-    prepared_batch(&both, ADD_ONCE, &[one], true)?;
-    for _ in 0..2 { prepared_names(&both, &[("fang_A", PREPARED), ("fang_a", ADD_ONCE)])?; }
-    assert_eq!(prepared_batch(&both, ADD_ONCE, &[one], true)?, (vec![0], HIT));
-    assert_eq!(both.checkout(TIMEOUT)?.stats().unwrap().cache_hits, 1);
-    observer.query("DROP TABLE public.prepared_items, public.prepared_later", &[])?;
-    Ok(())
-}
-
 fn atomic_insert_batch() -> Result<(), Error> {
     let mut conn = connect()?;
     conn.query("CREATE TEMP TABLE batch_items(n int PRIMARY KEY)", &[])?;
@@ -1220,7 +1109,6 @@ fn main() -> Result<(), Error> {
     settled_leases()?;
     pipelined_reads()?;
     returning_writes()?;
-    prepared_inserts()?;
     controlled_reads()?;
     changed_result_type_retires_cached_session()?;
     atomic_insert_batch()?;

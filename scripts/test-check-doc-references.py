@@ -48,6 +48,8 @@ with tempfile.TemporaryDirectory() as directory:
     ]:
         git(remote, "update-ref", reference, target)
 
+    module = 'module(\n    name = "fang",\n    version = "1.1.0",\n)\n'
+    (root / "MODULE.bazel").write_text(module, encoding="utf-8")
     page = root / "README.md"
     page.touch()
     (root / "docs" / "guide").mkdir(parents=True)
@@ -59,6 +61,8 @@ with tempfile.TemporaryDirectory() as directory:
         (f"[Tag]({WEB}/blob/v1.0.0/docs/README.md) at {tagged}", []),
         (f"[Commit]({WEB}/commit/{pulled}) and [file]({WEB}/blob/{merged[:10]}/a.md#part)", []),
         (f"[Changes]({WEB}/compare/v1.0.0...{default})", []),
+        (f"[Declared version]({WEB}/blob/v1.1.0/docs/README.md)", []),
+        (f"[Other version]({WEB}/blob/v1.2.0/README.md)", ["link to a branch: v1.2.0/README.md"]),
         (f"[Pull request]({WEB}/pull/7/commits/{pulled}) and [run]({WEB}/actions/runs/12345678)", []),
         ("SHA-256 `" + "a" * 64 + "`, other project `" + "b" * 40 + "`, number 1234567", []),
         ("See `docs/guide` and docs/guide/page.md, a spare part.", []),

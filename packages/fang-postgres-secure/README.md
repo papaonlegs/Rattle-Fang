@@ -19,7 +19,7 @@ The transport drains any pending plaintext first, without reading the clock. Wit
 Build `//:sync_probe` with the same provider as the secure backend test. Use the disposable TLS fixture on loopback port 15434. Pass the password file and CA file as paths. Select one operation and one reader per process.
 
 ```sh
-for mode in strict controlled strict-write scoped-write prepared-write managed-write pipelined-write single batch; do
+for mode in strict controlled strict-write scoped-write managed-write pipelined-write single batch; do
   for reader in direct buffered; do
     ./bazel-bin/sync_probe "$password_file" "$ca_file" "$mode" "$reader"
   done
@@ -32,11 +32,8 @@ Each invocation checks ten transactions on a single connection after authenticat
 | --- | --- |
 | `strict`, `controlled` | Stream and validate 100 integers with `query_each` |
 | `strict-write`, `scoped-write` | Insert a typed value, verify the count and commit through the same command interface |
-| `prepared-write` | `scoped-write` with one prepared insert per connection |
 | `single`, `batch` | Insert 100 rows individually or in a batch with the same temporary table, validation, commit and strict reset |
 | `managed-write`, `pipelined-write` | Read a count, insert a value and commit through `settle_transaction`, with BEGIN and the read in two exchanges or in one |
-
-The scoped modes also print the parses, hits and request bytes of their registered insert to standard error.
 
 Use only the disposable database. The typed write modes create and drop `public.fang_scoped_probe` outside the timed interval. Run one probe at a time. The [Linux workflow](../../.github/workflows/fang-postgres-secure.yml) reverses reader order in the second round and saves `sync-probe.txt` for each OpenSSL provider. Use the paired counters for diagnostics. Shared runners and a single connection cannot establish application throughput.
 

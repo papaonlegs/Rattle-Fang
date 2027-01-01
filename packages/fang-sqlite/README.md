@@ -4,7 +4,7 @@
 
 ## Use
 
-Add a `bazel_dep(name = "fang_sqlite", version = "0.1.0")` with a local override to this directory in a checkout, until a registry release exists. The consuming root must choose Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1, and the same foreign-image nightly toolchain from this package's MODULE.bazel and .bazelrc. The [hosted workflow](../../.github/workflows/sqlite.yml) shows the exact `--override_module=rattle=$RATTLE_WORKSPACE` invocation and the [independent Fang consumer](tests/fang-consumer/MODULE.bazel) pins Fang 0.2.0 via local override. Link the explicit conditional foreign-contract boundary:
+Add a `bazel_dep(name = "fang_sqlite", version = "0.1.0")` with a local override to this directory in a checkout, until a registry release exists. The consuming root must choose Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1, and the same foreign-image nightly toolchain from this package's MODULE.bazel and .bazelrc. The [hosted workflow](../../.github/workflows/sqlite.yml) shows the exact `--override_module=rattle=$RATTLE_WORKSPACE` invocation and the [independent Fang consumer](tests/fang-consumer/MODULE.bazel) pins Fang 0.2.1 via local override. Link the explicit conditional foreign-contract boundary:
 
 ```starlark
 rattle_binary(

@@ -2,7 +2,8 @@
 
 A commit stays available on GitHub while the default branch, a tag or a pull
 request contains it. Markdown must not name a branch, link to one, or name a
-commit that only a branch contains.
+commit that only a branch contains. A release change links its own tag before
+the tag exists, so the version that MODULE.bazel declares counts as a tag.
 """
 
 import re
@@ -25,6 +26,8 @@ LINK = re.compile(
     r"|raw\.githubusercontent\.com/" + REPOSITORY + r")/([^\s)>\]\"'`#?]+)",
     re.IGNORECASE,
 )
+
+DECLARED = re.compile(r'^module\(\s*name = "fang",\s*version = "(\d+\.\d+\.\d+)"', re.MULTILINE)
 
 
 def git(*arguments, cwd):
@@ -87,6 +90,9 @@ def main():
     paths = {parent.as_posix() for name in files for parent in Path(name).parents} | set(files)
     with tempfile.TemporaryDirectory() as directory:
         history = History(remote, directory)
+    declared = DECLARED.search(Path("MODULE.bazel").read_text(encoding="utf-8"))
+    if declared:
+        history.tags.add(f"v{declared[1]}")
     # A name without a slash can be an ordinary word, and a tracked path is not a branch.
     names = sorted(
         (name for name in history.branches if "/" in name and name not in paths),

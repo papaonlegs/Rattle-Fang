@@ -1,6 +1,6 @@
 # Serve a private bare repository over Git Smart HTTP
 
-`fang_git_http` 0.1.0 is a checkout-only experimental module. It mounts Git Smart HTTP discovery, clone, fetch and push on Fang 0.2.0. Its target environment is x86-64 Linux, glibc 2.34+, system Git 2.31+ at `/usr/bin/git` with `git http-backend`, Bazel 9.3.1 and Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`. These versions and HTTP/1.1 over plaintext or authenticated TLS still need hosted verification. Fang's default build has no Git, process or TLS dependency.
+`fang_git_http` 0.1.0 is a checkout-only experimental module. It mounts Git Smart HTTP discovery, clone, fetch and push on Fang 0.2.1. Its target environment is x86-64 Linux, glibc 2.34+, system Git 2.31+ at `/usr/bin/git` with `git http-backend`, Bazel 9.3.1 and Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`. These versions and HTTP/1.1 over plaintext or authenticated TLS still need hosted verification. Fang's default build has no Git, process or TLS dependency.
 
 Initialize [rattle_process 0.2.0](../../README.md#optional-external-process-library-checkout).
 Use the same checkout of [fang_process_stream](../fang-process-stream/README.md)

@@ -1,5 +1,5 @@
 module(name = "fang_files_ready", version = "0.1.0")
-bazel_dep(name = "fang", version = "0.2.0")
+bazel_dep(name = "fang", version = "0.2.1")
 local_path_override(module_name = "fang", path = "../../..")
 bazel_dep(name = "fang_files", version = "0.1.0")
 local_path_override(module_name = "fang_files", path = "..")

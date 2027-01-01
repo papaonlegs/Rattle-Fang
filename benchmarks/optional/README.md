@@ -37,7 +37,7 @@ Failed and interrupted runs can contain partial observations.
 | Profile | Workload | Scope |
 | --- | --- | --- |
 | [postgres](postgres.md) | Explicit transaction commands and managed transactions | Single active client, identical SQL, 1 or 100 connection leases |
-| [postgres-variants](postgres.md#opt-in-variants) | Managed transactions with prepared inserts, or with BEGIN and the first read in one exchange | Request this profile explicitly. Each opt-in alone against the same baseline, with a control of two equal arms |
+| [postgres-variants](postgres.md#opt-in-variants) | Managed transactions with BEGIN and the first read in one exchange | Request this profile explicitly. The opt-in against the managed baseline, with a control of two equal arms |
 | [workers](workers.md) | Local FIFO and executor | Equivalent synthetic offers with one millisecond of work, fixed 8 workers and 32 queue slots |
 | [jobs](jobs.md) | SQLite leases on fresh databases | Homogeneous and mixed queues with 1, 4 and 16 workers |
 | [secrets](secrets.md) | Local array and owned storage | Synthetic 96-byte buffers, a separate calibrated Rattle allocation observation |

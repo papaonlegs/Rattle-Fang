@@ -44,7 +44,6 @@ fn main() -> Result<(), Error> {
     let scoped = writes && mode != "strict-write";
     let db = pool(config, 1, timeout)?.with_controlled_reads(&[PAGE, COUNT], 1)?;
     let db = if scoped { db.with_scoped_inserts(&[WRITE])? } else { db };
-    let db = if mode == "prepared-write" { db.with_prepared_inserts(1)? } else { db };
     if writes {
         let mut setup = db.checkout(timeout)?;
         setup.query("CREATE TABLE public.fang_scoped_probe(n int PRIMARY KEY)", &[])?;
@@ -67,7 +66,7 @@ fn main() -> Result<(), Error> {
                 assert_eq!(n, 100);
                 assert!(page.rows.is_empty());
             }
-            "strict-write" | "scoped-write" | "prepared-write" => {
+            "strict-write" | "scoped-write" => {
                 let active = TransactionStatus::InTransaction;
                 lease.query_command_with_timeout(BEGIN_WRITE, &[], b"BEGIN", active, timeout)?;
                 let inserted = lease.query_dml_with_timeout(WRITE, &[Parameter::I32(i)],
@@ -129,7 +128,7 @@ fn main() -> Result<(), Error> {
     let retained = mode == "controlled" || scoped;
     assert_eq!(exchanges, match mode.as_str() {
         "controlled" => 30,
-        "strict" | "scoped-write" | "prepared-write" => 40,
+        "strict" | "scoped-write" => 40,
         "strict-write" => 50,
         "batch" => 60,
         "managed-write" => 40,
@@ -139,11 +138,6 @@ fn main() -> Result<(), Error> {
     assert_eq!(hits, if retained { 9 } else { 0 });
     assert_eq!(resets, if retained { 0 } else { 10 });
     assert!(reads > 0 && exchange_ns > 0);
-    if scoped {
-        let inserts = lease.insert_stats().ok_or(Error::Closed)?;
-        assert_eq!((inserts.parses, inserts.hits), if mode == "prepared-write" { (1, 9) } else { (10, 0) });
-        eprintln!("registered inserts: {} parses, {} hits, {} request bytes", inserts.parses, inserts.hits, inserts.request_bytes);
-    }
     println!("{} {} {} {} {} {} {} {}", mode, buffered, exchanges, hits, resets, reads, elapsed, exchange_ns);
     Ok(())
 }

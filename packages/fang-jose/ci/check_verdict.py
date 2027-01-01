@@ -2118,11 +2118,13 @@ FANG_SOURCE_PATHS = [
     "src/http2_state.rt",
     "src/http2_state/admission.rt",
     "src/input_error.rt",
+    "src/input_error/list.rt",
     "src/input_error/report.rt",
     "src/json.rt",
     "src/json_bounds.rt",
     "src/json_record.rt",
     "src/json_record/summary.rt",
+    "src/json_scan.rt",
     "src/json_tree.rt",
     "src/lib.rt",
     "src/mime.rt",
@@ -3058,12 +3060,12 @@ def verify(value, provider, target, ledger, head):
         fang_owner, fang_root = external_root("fang", "fang")
         fang_specs = tuple(fang_root + "specs/" + name for name in
                            ("ContextSlots.antt", "Cors.antt", "Edges.antt", "Framing.antt", "HeadLines.antt",
-                            "Html.antt", "InputErrors.antt", "Lib.antt", "LineBytes.antt", "Mime.antt",
-                            "RecordErrors.antt", "TextInput.antt", "TrustedProxies.antt", "Whitespace.antt"))
+                            "Html.antt", "InputErrors.antt", "JsonStrings.antt", "Lib.antt", "LineBytes.antt",
+                            "Mime.antt", "RecordErrors.antt", "TextInput.antt", "TrustedProxies.antt", "Whitespace.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
                             ("ContextSlots.antt", "Cors.antt", "Edges.antt", "Framing.antt", "HeadLines.antt",
-                             "Html.antt", "InputErrors.antt", "Invariants.antt", "Lib.antt", "LineBytes.antt",
-                             "Mime.antt", "TextInput.antt", "TrustedProxies.antt", "Whitespace.antt"))
+                             "Html.antt", "InputErrors.antt", "Invariants.antt", "JsonStrings.antt", "Lib.antt",
+                             "LineBytes.antt", "Mime.antt", "TextInput.antt", "TrustedProxies.antt", "Whitespace.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS
                                   if name != "src/lib.rt")
         fang_c, fang_t, fang_y = shared("fang", "fang", fang_owner, fang_root + "src/lib.rt",

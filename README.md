@@ -1,16 +1,16 @@
 # Fang
 
-[Documentation website](https://hvckfy.github.io/Rattle-Fang/) · [Source release v0.2.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.0) · [Roadmap](PLAN.md)
+[Documentation website](https://hvckfy.github.io/Rattle-Fang/) · [Source release v0.2.1](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.1) · [Roadmap](PLAN.md)
 
 Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropics/rattle) with explicit resource limits. It serves HTTP/1 requests and includes routing, middleware and application helpers. The API is unstable. Fang and Rattle are unsuitable for production use.
 
-These docs follow `master`. For `v0.2.0`, download the source archive and SHA-256 manifest from the release page. Check [release status](docs/STATUS.md#release-and-installation) for independent reproduction, [compatibility](docs/VERSIONING.md) for version guarantees and the [changelog](CHANGELOG.md) for unreleased changes.
+These docs follow `master`. For `v0.2.1`, download the source archive and SHA-256 manifest from the release page. Check [release status](docs/STATUS.md#release-and-installation) for independent reproduction, [compatibility](docs/VERSIONING.md) for version guarantees and the [changelog](CHANGELOG.md) for unreleased changes.
 
 ## Quick start
 
 Choose one [installation channel](docs/GETTING_STARTED.md#installation):
 
-- **Source archive `v0.2.0`**, the latest release: extract the archive and use Bazel's `local_path_override`.
+- **Source archive `v0.2.1`**, the latest release: extract the archive and use Bazel's `local_path_override`.
 - **Community registry `0.1.0`**, an older version: use `bazel_dep(name = "fang", version = "0.1.0")` with the unofficial registry.
 - **Checkout of `master`**, unreleased development: use `local_path_override`, as in the [hosted consumer module](tests/consumer/MODULE.bazel). Fang CI verifies this arrangement, not a registry-resolved build.
 

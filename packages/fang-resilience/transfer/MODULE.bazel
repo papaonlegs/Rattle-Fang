@@ -1,5 +1,5 @@
 module(name = "resilience_transfer_consumer", version = "0.1.0")
-bazel_dep(name = "fang", version = "0.2.0")
+bazel_dep(name = "fang", version = "0.2.1")
 local_path_override(module_name = "fang", path = "../../..")
 bazel_dep(name = "rattle_process", version = "0.2.0")
 local_path_override(module_name = "rattle_process", path = "../../rattle-process")

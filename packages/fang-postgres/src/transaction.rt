@@ -2,7 +2,7 @@
 //! transaction boundary, release or reconnect capability.
 
 use crate::connection::Deadline;
-use crate::{DmlPolicy, Error, InsertStats, MAX_ROWS, Parameter, QueryResult, SessionLease, SessionStats,
+use crate::{DmlPolicy, Error, MAX_ROWS, Parameter, QueryResult, SessionLease, SessionStats,
     TransactionStatus, Transport, Type, dml, pool, protocol, wire};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -159,7 +159,6 @@ pub struct SettlementReport<V, R> {
     pub cleanup: Result<(), Error>,
     pub disposition: Disposition,
     pub stats: Option<SessionStats>,
-    pub inserts: Option<InsertStats>,
 }
 
 fn unfinished<V, R>(error: StatementError) -> TransactionOutcome<V, R> {
@@ -367,7 +366,6 @@ impl<'pool, T: Transport + Send + 'static> SessionLease<'pool, T> {
 
     fn conclude<V, R>(mut self, work: Attempt<V, R>) -> SettlementReport<V, R> {
         let rolled_back = self.roll_back(work.rollback);
-        let inserts = self.insert_stats();
         if work.retire || work.failure.is_some() || rolled_back.is_err() {
             // Drop closes the session without a reset and frees the slot.
             let cleanup = match (rolled_back, self.transaction_status()) {
@@ -377,11 +375,11 @@ impl<'pool, T: Transport + Send + 'static> SessionLease<'pool, T> {
                 (Ok(()), None) => Err(Error::Closed),
             };
             return SettlementReport { outcome: work.outcome, failure: work.failure, cleanup,
-                disposition: Disposition::Retired, stats: self.stats(), inserts };
+                disposition: Disposition::Retired, stats: self.stats() };
         }
         let (cleanup, stats) = self.settle();
         let disposition = if cleanup.is_ok() { Disposition::Returned } else { Disposition::Retired };
-        SettlementReport { outcome: work.outcome, failure: work.failure, cleanup, disposition, stats, inserts }
+        SettlementReport { outcome: work.outcome, failure: work.failure, cleanup, disposition, stats }
     }
 
     /// Like `transaction`, but the callback can also ask to close the physical

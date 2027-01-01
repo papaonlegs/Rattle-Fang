@@ -2,7 +2,7 @@ module(name = "fang_https_openssl", version = "0.1.0")
 bazel_dep(name = "fang_openssl_backend", version = "0.1.0")
 local_path_override(module_name = "fang_openssl_backend", path = "../fang-openssl-backend")
 bazel_dep(name = "rattle")
-bazel_dep(name = "fang", version = "0.2.0")
+bazel_dep(name = "fang", version = "0.2.1")
 local_path_override(module_name = "fang", path = "../..")
 git_override(
     module_name = "rattle",

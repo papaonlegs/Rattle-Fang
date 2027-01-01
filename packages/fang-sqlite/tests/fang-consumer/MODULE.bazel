@@ -50,7 +50,7 @@ register_toolchains(
 
 
 
-bazel_dep(name = "fang", version = "0.2.0")
+bazel_dep(name = "fang", version = "0.2.1")
 bazel_dep(name = "fang_sqlite", version = "0.1.0")
 local_path_override(module_name = "fang", path = "../../../..")
 local_path_override(module_name = "fang_sqlite", path = "../..")

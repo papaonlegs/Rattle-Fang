@@ -280,7 +280,7 @@ The parser passes the names and strings that a caller does not ask for without d
 - the end is the same wherever the input is split;
 - a walk that takes one such byte and the UTF-8 continuation bytes after it never leaves the run, so the scan stops where the decoding path stops. This does not depend on valid UTF-8.
 
-Not proved: the loop around the scan, the escape decoder that both paths share, the limits and the document grammar ([#100](https://github.com/hvckfy/Rattle-Fang/issues/100)), and the round trip of quoting and decoding ([#101](https://github.com/hvckfy/Rattle-Fang/issues/101)). A native test compares acceptance and position of both paths for every string of up to four bytes from an alphabet of twelve, and for each kind of end at 18 distances. Decoded text and the comparison of names still use the decoding path. [check_json_bounds_proofs.py](../tests/check_json_bounds_proofs.py) plants four mistakes that the contract must refuse. The [string measurements](../benchmarks/json-strings/README.md) have no result yet, so no gain is claimed.
+Not proved: the loop around the scan, the escape decoder that both paths share, the limits and the document grammar ([#100](https://github.com/hvckfy/Rattle-Fang/issues/100)), and the round trip of quoting and decoding ([#101](https://github.com/hvckfy/Rattle-Fang/issues/101)). A native test compares acceptance and position of both paths for every string of up to four bytes from an alphabet of twelve, and for each kind of end at 18 distances. Decoded text and the comparison of names still use the decoding path. [check_json_bounds_proofs.py](../tests/check_json_bounds_proofs.py) plants four mistakes that the contract must refuse. The [string measurements](../benchmarks/json-strings/README.md#result) show less CPU on every measured page. They say nothing about correctness.
 
 ### HPACK compression context: candidate contracts
 
@@ -405,8 +405,7 @@ not run the separate proof mutation checks. Actual observation order, applicatio
 database semantics, scheduling, returning callbacks and transport cleanup
 remain assumptions. No proof covers the complete transaction trace.
 
-`settle_transaction`, `execute_returning`, prepared inserts and the combined BEGIN and first read
-have runtime checks only. The [backend](../packages/fang-postgres/tests/backend.rt),
+`settle_transaction`, `execute_returning` and the combined BEGIN and first read have runtime checks only. The [backend](../packages/fang-postgres/tests/backend.rt),
 [peer](../packages/fang-postgres/tests/peer.rt) and [wire](../packages/fang-postgres/src/connection.rt)
 scenarios cover retirement, returned tags and shapes, slot reuse, partial replies and unknown commits.
 `verify_lease` observes one backend at one moment. No theorem covers the retirement policy, SQL

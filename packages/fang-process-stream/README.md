@@ -1,6 +1,6 @@
 # Stream a prepared child into a response
 
-`fang_process_stream` 0.1.0 is an experimental checkout-only adapter for Fang 0.2.0. It targets x86-64 Linux with glibc 2.34 or later, Bazel 9.3.1 and Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`. The library uses the [pinned optional rattle_process 0.2.0 checkout](../../README.md#optional-external-process-library-checkout) and its existing foreign calls. Fang's default build has no process dependency. The HTTPS dependency belongs to the test executable.
+`fang_process_stream` 0.1.0 is an experimental checkout-only adapter for Fang 0.2.1. It targets x86-64 Linux with glibc 2.34 or later, Bazel 9.3.1 and Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`. The library uses the [pinned optional rattle_process 0.2.0 checkout](../../README.md#optional-external-process-library-checkout) and its existing foreign calls. Fang's default build has no process dependency. The HTTPS dependency belongs to the test executable.
 
 ## Construct a response
 

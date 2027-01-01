@@ -2,7 +2,7 @@
 
 Start with [a health endpoint](GETTING_STARTED.md) or go straight to the [API reference](DESIGN.md#api-reference-unstable). For measured throughput and P99 latency, start with the [four-server results](benchmarks.md#latest-verified-results).
 
-The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`. Fang is experimental and the API can change. For a tagged checkout, use the docs at that tag. The latest release is the source-only [v0.2.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.0). The unofficial community registry lists only 0.1.0. See [installation](GETTING_STARTED.md#installation) for each channel.
+The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`. Fang is experimental and the API can change. For a tagged checkout, use the docs at that tag. The latest release is the source-only [v0.2.1](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.1). The unofficial community registry lists only 0.1.0. See [installation](GETTING_STARTED.md#installation) for each channel.
 
 ## Index
 
@@ -29,7 +29,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | [RSS diagnostics](../benchmarks/rss-diagnostic.md) | Candidate manual diagnostic of one recorded peak-memory difference; not a performance result or gate. |
 | [Strike comparison](../benchmarks/strike/README.md) | Optional diagnostic against an external Strike build with proofs disabled; not equivalent proof coverage or a default comparator. |
 | [Sync operations](../benchmarks/sync/README.md) | Compare JSON writers, HTTP completion bodies and four PostgreSQL operations. |
-| [JSON string diagnostics](../benchmarks/json-strings/README.md) | Unread and borrowed strings on pages of 1, 10 and 100 records. No result yet. |
+| [JSON string diagnostics](../benchmarks/json-strings/README.md) | CPU, latency and heap requests of unread and borrowed strings on pages of 1, 10 and 100 records. |
 | [JSON codec diagnostics](../benchmarks/json-codec/README.md) | Matched default codec and candidate-only large buffered HTTP/1 profiles; exact hosted evidence pending. |
 | [WebSocket diagnostics](../benchmarks/websocket/README.md) | Matched echo/session measurements and limits. |
 | [Ordinary request path budget](../tools/hot-path/README.md) | Emulated count of the machine code, instructions and stack of one ordinary request. Version 1 is checked against a reviewed budget. Version 2 is a separate diagnostic without one. |

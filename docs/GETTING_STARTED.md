@@ -81,7 +81,7 @@ Fang is available through three separate channels. Each one has its own version,
 
 | Channel | Version | Bazel dependency |
 | --- | --- | --- |
-| [Source archive](#source-archive) on GitHub, the canonical release | `v0.2.0` | `local_path_override` to the extracted archive |
+| [Source archive](#source-archive) on GitHub, the canonical release | `v0.2.1` | `local_path_override` to the extracted archive |
 | [Community registry](#community-registry), unofficial | `0.1.0` only | `bazel_dep` with the registry configuration |
 | [Checkout](#checkout-of-master) of `master` | Unreleased | `local_path_override` to the checkout |
 
@@ -91,11 +91,11 @@ With every channel, supply the pinned Rattle module with its prebuilt compiler u
 
 ### Source archive
 
-The [v0.2.0 release](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.0) provides `fang-v0.2.0.tar.gz` and `SHA256SUMS`, not a compiler or executable. Download both files to one directory, check the digest and extract the archive:
+The [v0.2.1 release](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.1) provides `fang-v0.2.1.tar.gz` and `SHA256SUMS`, not a compiler or executable. Download both files to one directory, check the digest and extract the archive:
 
 ```sh
 sha256sum --check --strict SHA256SUMS
-tar -xzf fang-v0.2.0.tar.gz
+tar -xzf fang-v0.2.1.tar.gz
 ```
 
 Point your project's `MODULE.bazel` at the extracted directory:
@@ -106,7 +106,7 @@ bazel_dep(name = "rattle")
 
 local_path_override(
     module_name = "fang",
-    path = "third_party/fang-v0.2.0",
+    path = "third_party/fang-v0.2.1",
 )
 ```
 
@@ -114,7 +114,7 @@ The path is an example. The [release workflow](../.github/workflows/release.yml)
 
 ### Community registry
 
-The [unofficial community Rattle Registry](https://rattle.onle.gs/) is maintained independently of Fang's releases. Its [version list](https://rattle.onle.gs/modules/fang/metadata.json) contains only `0.1.0`; `v0.2.0` is not available there. Add the registries to your project's `.bazelrc`, in this order as documented by the [registry maintainers](https://github.com/papaonlegs/rattle-registry#use-it):
+The [unofficial community Rattle Registry](https://rattle.onle.gs/) is maintained independently of Fang's releases. Its [version list](https://rattle.onle.gs/modules/fang/metadata.json) contains only `0.1.0`; later versions are not available there. Add the registries to your project's `.bazelrc`, in this order as documented by the [registry maintainers](https://github.com/papaonlegs/rattle-registry#use-it):
 
 ```text
 common --registry=https://rattle.onle.gs

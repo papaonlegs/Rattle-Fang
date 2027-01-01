@@ -11,7 +11,7 @@ Before 1.0:
 - A minor version, such as `0.2.0` after `0.1.x`, may break the public API and documented behavior.
 - A patch version, such as `0.1.1` after `0.1.0`, is meant to fix defects without breaking code that compiled against the previous patch. The release notes and the [changelog](../CHANGELOG.md) name any exception, such as a security fix.
 - An item can be removed without a deprecation period, so read the changelog section of each minor version.
-- A minor version may add variants to public enums, such as `Status` and `ApplicationError`, so an exhaustive `match` can stop compiling. A patch version adds none.
+- A minor version may add variants to public enums, such as `Status` and `ApplicationError`, so an exhaustive `match` can stop compiling. A patch version adds none. The one exception is [v0.2.1](#v021-accumulated-changes).
 
 **Planned:** 1.0 requires the [v1.0.0 milestone](../PLAN.md#release-milestones): the readiness checks of [#292](https://github.com/hvckfy/Rattle-Fang/issues/292), the Fang Contracts coverage of [#297](https://github.com/hvckfy/Rattle-Fang/issues/297), [#222](https://github.com/hvckfy/Rattle-Fang/issues/222), and explicit maintainer approval of the supported surface. From 1.0, versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html) for that **supported surface**: the public API that the 1.0 documentation selects and lists as supported. It does not automatically include every export of the crate root, APIs documented as experimental, `fang::testing`, or the independently versioned optional packages, which state their own versioning. Within the supported surface:
 
@@ -55,6 +55,19 @@ The [API inventory workflow](../.github/workflows/api-inventory.yml) reports add
 ## Toolchain
 
 Each Fang version builds with one exact Rattle revision and one Bazel version. The revision is the one the [Rattle baseline](STATUS.md#rattle-baseline) records at the tagged commit, and the Bazel version is in [`.bazelversion`](../.bazelversion). The [changelog](../CHANGELOG.md) names both for each version. Moving to another Rattle revision needs at least a new minor version before 1.0, even when the Fang API stays the same, because a new toolchain can reject code that compiled before. After 1.0, a toolchain change that breaks supported consumers is a breaking change, as above.
+
+## v0.2.1 accumulated changes
+
+[Fang v0.2.1](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.1) is an experimental, source-only release for Linux with the toolchain of v0.2.0: Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel `9.3.1`. It collects the changes since v0.2.0 and completes no later milestone: encrypted HTTP/2 stays with v0.3.0. The [changelog](../CHANGELOG.md) lists every change. The [release status](STATUS.md#release-and-installation) records publication and reproduction.
+
+This patch version is an exception to the rules above, because an upgrade from v0.2.0 can require changes to code or build files:
+
+- **Core:** `Status` has the new variant `PartialContent`. Add an arm for it, or a `_` arm, to each `match` that lists every status.
+- **OpenSSL packages:** `fang_tls_openssl`, `fang_https_openssl`, `fang_crypto`, `fang_postgres_secure`, `fang_redis_tls` and `fang_nats_tls` select OpenSSL through `fang_openssl_backend`. Add a direct `bazel_dep` on that module, with an override from the same Fang revision. The default builds OpenSSL 3.5.10 from source; see [the backend reference](../packages/fang-openssl-backend/README.md).
+- **PostgreSQL:** `fang_postgres` decodes a UUID column as `Field::Uuid` instead of `Field::Raw`. `Type`, `Parameter` and `Field` have the new variant `Uuid`.
+- **Profiler:** a `Sample` of `fang_prof` borrows its meter, so code that stores one must carry its lifetime.
+
+These optional packages still declare version 0.1.0. Take them from the same Fang tag as the core, because their version does not show the change.
 
 ## v0.2.0 service foundations
 
@@ -113,4 +126,4 @@ Pin a release tag or an exact commit, together with the archive digest, and use 
 
 ## Planned
 
-- Independently reproduce both published `v0.2.0` assets as tracked in [#255](https://github.com/hvckfy/Rattle-Fang/issues/255). The [release status](STATUS.md#release-and-installation) records publication and reproduction separately.
+- Independently reproduce the published assets of `v0.2.0`, as tracked in [#255](https://github.com/hvckfy/Rattle-Fang/issues/255), and of `v0.2.1`. The [release status](STATUS.md#release-and-installation) records publication and reproduction separately.

@@ -15,7 +15,6 @@ pub struct SessionPool<T: Transport + Send + 'static> {
     reads: &'static [&'static str],
     inserts: &'static [&'static str],
     cache_slots: usize,
-    insert_slots: usize,
     scoped_writes: bool,
     state: Mutex<Slots<Session<T>>>,
     room: Condvar,
@@ -75,7 +74,7 @@ impl<T: Transport + Send + 'static> SessionPool<T> {
     where F: Fn(Duration) -> Result<Session<T>, Error> + Send + Sync + 'static {
         Deadline::new(operation_timeout)?;
         Ok(Self {
-            connector: Box::new(connector), operation_timeout, reads: &[], inserts: &[], cache_slots: 0, insert_slots: 0, scoped_writes: false,
+            connector: Box::new(connector), operation_timeout, reads: &[], inserts: &[], cache_slots: 0, scoped_writes: false,
             state: Mutex::new(state), room: Condvar::new(),
         })
     }
@@ -123,15 +122,6 @@ impl<T: Transport + Send + 'static> SessionPool<T> {
         let mut pool = self.with_controlled_inserts(inserts)?;
         pool.scoped_writes = true;
         Ok(pool)
-    }
-
-    /// Keep up to 16 registered inserts prepared on each connection, apart
-    /// from the slots of the reads. Requires with_scoped_inserts. Without this
-    /// call every insert parses an unnamed statement.
-    pub fn with_prepared_inserts(mut self, slots: usize) -> Result<Self, Error> {
-        if !self.scoped_writes || self.insert_slots != 0 || slots == 0 || slots > 16 { return Err(Error::InvalidInput); }
-        self.insert_slots = slots;
-        Ok(self)
     }
 
     /// Wait for a slot until the exact monotonic checkout deadline, without
@@ -192,13 +182,6 @@ impl Mode {
     fn active(self) -> bool { matches!(self, Self::Transaction | Self::Scoped) }
 }
 
-fn template(list: &'static [&'static str], sql: &str) -> Option<&'static str> {
-    for &template in list {
-        if template == sql { return Some(template); }
-    }
-    None
-}
-
 pub(crate) const SCOPED_BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE";
 
 /// Exclusive lease of one PostgreSQL session. Call release to reset and reuse
@@ -246,18 +229,18 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
     }
 
     fn registered(&self, sql: &str) -> Option<&'static str> {
-        if self.mode != Mode::Strict { template(self.pool.reads, sql) } else { None }
+        if self.mode != Mode::Strict {
+            for &template in self.pool.reads {
+                if template == sql { return Some(template); }
+            }
+        }
+        None
     }
 
     /// Per-session totals across checkouts. Compare with release_with_stats
     /// on this lease to include the final reset.
     pub fn stats(&self) -> Option<crate::SessionStats> {
         self.connection.as_ref().map(|session| session.stats())
-    }
-
-    /// Per-session totals of the registered inserts. They survive a reset.
-    pub fn insert_stats(&self) -> Option<crate::InsertStats> {
-        self.connection.as_ref().map(|session| session.insert_stats())
     }
 
     pub fn transaction_status(&self) -> Option<TransactionStatus> {
@@ -298,9 +281,9 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
         if !self.mode.active() {
             return self.connection()?.execute_many_in_transaction(sql, rows, timeout);
         }
-        let template = template(self.pool.inserts, sql).ok_or(Error::InvalidInput)?;
-        self.connection.as_mut().ok_or(Error::Closed)?
-            .registered_batch(template, rows, timeout, self.pool.insert_slots)
+        if !self.pool.inserts.contains(&sql) { return Err(Error::InvalidInput); }
+        self.connection.as_mut().ok_or(Error::Closed)?.insert_batch(sql, rows, timeout,
+            TransactionStatus::InTransaction, true)
     }
 
     /// Borrow the session for one strict command. If the declared exact tag
@@ -827,14 +810,6 @@ fn controlled_registration_is_explicit_and_bounded() {
     assert!(fresh().with_controlled_reads(READS, 1).unwrap().with_scoped_inserts(INSERTS).is_ok());
     assert!(fresh().with_controlled_reads(READS, 1).unwrap()
         .with_controlled_inserts(INSERTS).unwrap().with_scoped_inserts(INSERTS).is_err());
-    let scoped = || fresh().with_controlled_reads(READS, 1).unwrap().with_scoped_inserts(INSERTS).unwrap();
-    assert!(fresh().with_prepared_inserts(1).is_err());
-    assert!(fresh().with_controlled_reads(READS, 1).unwrap()
-        .with_controlled_inserts(INSERTS).unwrap().with_prepared_inserts(1).is_err());
-    assert!(scoped().with_prepared_inserts(0).is_err());
-    assert!(scoped().with_prepared_inserts(17).is_err());
-    assert!(scoped().with_prepared_inserts(16).is_ok());
-    assert!(scoped().with_prepared_inserts(1).unwrap().with_prepared_inserts(1).is_err());
     let pool = fresh().with_controlled_reads(READS, 0).unwrap();
     assert!(pool.with_controlled_reads(READS, 1).is_err());
 }
